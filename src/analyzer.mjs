@@ -24,7 +24,8 @@ export const DEFAULT_OPTIONS = Object.freeze({
   maxTokens: 250000,
   idleRescueMinutes: 15,
   desktopNotifications: true,
-  autoMergeSubagents: true
+  autoMergeSubagents: true,
+  pirtenRedactionEnabled: true
 });
 
 export function normalizeOptions(raw = {}) {
@@ -48,6 +49,7 @@ export function normalizeOptions(raw = {}) {
     idleRescueMinutes: num(raw.idleRescueMinutes, DEFAULT_OPTIONS.idleRescueMinutes, 1),
     desktopNotifications: raw.desktopNotifications !== false,
     autoMergeSubagents: raw.autoMergeSubagents !== false,
+    pirtenRedactionEnabled: raw.pirtenRedactionEnabled !== false,
     archivedSessions: Array.isArray(raw.archivedSessions) ? raw.archivedSessions.map(String) : [],
     splitSessionIds: Array.isArray(raw.splitSessionIds) ? raw.splitSessionIds.map(String) : [],
     mergeSessionMap:

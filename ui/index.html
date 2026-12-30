@@ -100,6 +100,13 @@
         </div>
         <div class="checkbox-row">
           <label>
+            <input type="checkbox" id="optPirtenRedaction" />
+            启用 Pirten 发前敏感凭据脱敏（只改请求副本；不改历史、会话 ID 与请求头；含 compaction 的请求原样透传）
+          </label>
+          <span class="session-meta" id="redactionAutoSaveHint"></span>
+        </div>
+        <div class="checkbox-row">
+          <label>
             <input type="checkbox" id="optDesktopNotifications" />
             开启 Windows 系统桌面弹窗提醒（78条目 / 180K / 重要风险时触发）
           </label>

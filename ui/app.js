@@ -54,6 +54,7 @@
     el("optIdleRescueMinutes").value = opts.idleRescueMinutes;
     el("optDesktopNotifications").checked = opts.desktopNotifications !== false;
     el("optAutoMergeSubagents").checked = opts.autoMergeSubagents !== false;
+    el("optPirtenRedaction").checked = opts.pirtenRedactionEnabled !== false;
   }
 
   function renderBanners(vm) {
@@ -575,9 +576,20 @@
         minQualifyRounds: Number(el("optMinQualifyRounds").value) || 15,
         idleRescueMinutes: Number(el("optIdleRescueMinutes").value) || 15,
         desktopNotifications: el("optDesktopNotifications").checked,
-        autoMergeSubagents: el("optAutoMergeSubagents").checked
+        autoMergeSubagents: el("optAutoMergeSubagents").checked,
+        pirtenRedactionEnabled: el("optPirtenRedaction").checked
       });
       el("settingsDrawer").classList.add("hidden");
+    });
+
+    // 脱敏开关：点选即自动保存，无需再点「保存设置」；下一个请求即可生效。
+    el("optPirtenRedaction").addEventListener("change", async function () {
+      const enabled = el("optPirtenRedaction").checked;
+      await persistOptionsAndRender({ pirtenRedactionEnabled: enabled });
+      const hint = el("redactionAutoSaveHint");
+      if (hint) {
+        hint.textContent = enabled ? "已自动保存，下一个发往 Pirten 的请求生效" : "已关闭并自动保存，下一个请求起不再脱敏";
+      }
     });
 
     el("btnResetSettings").addEventListener("click", async function () {
@@ -596,7 +608,8 @@
         maxTokens: 250000,
         idleRescueMinutes: 15,
         desktopNotifications: true,
-        autoMergeSubagents: true
+        autoMergeSubagents: true,
+        pirtenRedactionEnabled: true
       };
       populateSettingsForm(resetPatch);
       await persistOptionsAndRender(resetPatch);

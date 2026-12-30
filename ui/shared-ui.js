@@ -45,6 +45,7 @@
     idleRescueMinutes: 15,
     desktopNotifications: true,
     autoMergeSubagents: true,
+    pirtenRedactionEnabled: true,
     archivedSessions: [],
     splitSessionIds: [],
     mergeSessionMap: {},

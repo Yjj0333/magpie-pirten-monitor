@@ -27,6 +27,7 @@
   "magpie": {
     "name": "Pirten 开发者监控台",
     "hooks": "./pirten.hooks.mjs",
+    "middleware": "./pirten.redaction.middleware.mjs",
     "page": {
       "title": "Pirten 监控台",
       "file": "ui/index.html"
@@ -61,7 +62,8 @@
       "maxTokens": 250000,
       "idleRescueMinutes": 15,
       "desktopNotifications": true,
-      "autoMergeSubagents": true
+      "autoMergeSubagents": true,
+      "pirtenRedactionEnabled": true
     }
   }
 }
