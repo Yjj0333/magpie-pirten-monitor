@@ -65,13 +65,16 @@ export function createPirtenHooksRuntime(config = {}) {
       const now = clock();
       const opts = syncOptionsFromCtx(ctx);
       const res = recordGatewayRequest(state, body, ctx, opts, now);
-      if (res.tracked) {
-        if (res.requestId && ctx && typeof ctx === "object") {
-          ctxRequestMap.set(ctx, res.requestId);
-        }
-        // 网关中间件之前先预演一次同规则脱敏，只记录“是否/会脱敏几处”用于面板可视化
-        if (res.requestId) recordRedactionPreview(state, body, ctx, opts, now);
+      if (res.tracked && res.requestId && ctx && typeof ctx === "object") {
+        ctxRequestMap.set(ctx, res.requestId);
+      }
+      // 网关中间件之前先预演一次同规则脱敏，只记录“是否/会脱敏几处”用于面板可视化。
+      // 与中间件一致，固定只看 provider 是否为 pirten，不随面板 providerId 设置变化。
+      const redactionPreview = recordRedactionPreview(state, body, ctx, opts, now);
+      if (res.tracked || redactionPreview.recorded) {
         persistStateAndSnapshot(state, opts, rootDir, now);
+      }
+      if (res.tracked) {
         dispatchDesktopNotifications(res.notifications, {
           desktopNotifications: opts.desktopNotifications,
           customTransport: notifyTransport

@@ -89,6 +89,15 @@ test("与中间件同一套跳过条件：非 pirten、关闭开关、/compact�
   assert.equal(state.redaction.checkedRequests, 0);
 });
 
+test("面板 providerId 改成别的值，不影响 pirten 脱敏可视化统计（与中间件 gate 一致）", () => {
+  const state = createInitialState(1000);
+  const secretBody = { model: "pirten/gpt-6.3-astra", input: [{ role: "user", content: "Authorization: Bearer " + sample }] };
+  const r = recordRedactionPreview(state, secretBody, hookCtx(), { providerId: "shu" }, 2000);
+  assert.equal(r.recorded, true);
+  assert.equal(r.changed, true);
+  assert.equal(state.redaction.redactedRequests, 1);
+});
+
 test("跨天重置今日计数，累计值保留；非法字段被规范化", () => {
   const state = createInitialState(1000);
   const secretBody = { model: "pirten/gpt-6.3-astra", input: [{ role: "user", content: "Authorization: Bearer " + sample }] };
