@@ -214,9 +214,26 @@ function evaluateSessionStatus(session, options = {}, now = Date.now()) {
     const activeSessions = conversations.filter(s => !s.archived);
     const backgroundSessions = recomputed.filter(s => s.kind === "background_memory" && !s.archived);
     const archivedSessions = recomputed.filter(s => s.archived);
+    const rawRedaction = rawVm && rawVm.redaction && typeof rawVm.redaction === "object" ? rawVm.redaction : {};
+    const redaction = Object.assign(
+      {
+        checkedRequests: 0,
+        redactedRequests: 0,
+        redactedEntries: 0,
+        todayCheckedRequests: 0,
+        todayRedactedRequests: 0,
+        lastCheckedAt: 0,
+        lastRedactedAt: 0,
+        lastTotal: 0,
+        lastCounts: {}
+      },
+      rawRedaction,
+      { enabled: opts.pirtenRedactionEnabled !== false }
+    );
     return {
       generatedAt: rawVm && rawVm.generatedAt || now,
       options: opts,
+      redaction: redaction,
       sessions: sourceList,
       allGlobalAlerts: rawVm && (rawVm.allGlobalAlerts || rawVm.globalAlerts) || [],
       globalAlerts: (rawVm && (rawVm.allGlobalAlerts || rawVm.globalAlerts) || []).filter(a => a.provider === opts.providerId && !(opts.clearBeforeTimestamp > 0 && a.timestamp <= opts.clearBeforeTimestamp)),

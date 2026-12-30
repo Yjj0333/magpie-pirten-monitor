@@ -486,6 +486,71 @@
     container.appendChild(table);
   }
 
+  const REDACTION_KIND_LABELS = {
+    API_KEY: "API Key",
+    TOKEN: "Token",
+    PASSWORD: "密码",
+    PRIVATE_KEY: "私钥",
+    HEADER: "认证头",
+    PIRTEN_REF: "pirten_ref"
+  };
+
+  function formatRedactionCounts(counts) {
+    const entries = Object.entries(counts || {}).filter(([, n]) => Number(n) > 0);
+    if (!entries.length) return "";
+    return entries.map(([kind, n]) => (REDACTION_KIND_LABELS[kind] || kind) + "×" + n).join("、");
+  }
+
+  function formatClockTime(ts) {
+    const d = new Date(ts);
+    return (
+      String(d.getHours()).padStart(2, "0") +
+      ":" +
+      String(d.getMinutes()).padStart(2, "0") +
+      ":" +
+      String(d.getSeconds()).padStart(2, "0")
+    );
+  }
+
+  function renderRedactionStatus(vm) {
+    const strip = el("redactionStrip");
+    if (!strip) return;
+    const r = vm.redaction || {};
+    const enabled = r.enabled !== false;
+    const badge = el("redactionBadge");
+    const detail = el("redactionDetail");
+    const cumulative = el("redactionCumulative");
+    strip.classList.toggle("redaction-off", !enabled);
+    strip.classList.toggle("redaction-hit", enabled && Number(r.lastTotal) > 0);
+    if (!enabled) {
+      badge.textContent = "发前脱敏：已关闭";
+      detail.textContent = "发往 pirten 的请求当前不做脱敏改写，原始内容会直接发出。";
+      cumulative.textContent = "";
+      return;
+    }
+    badge.textContent = "发前脱敏：已开启 · 仅 pirten";
+    if (!r.lastCheckedAt) {
+      detail.textContent = "等待首个 pirten 请求…";
+      cumulative.textContent = "累计检查 0 次 · 已脱敏 0 次";
+      return;
+    }
+    const lastWhen = formatClockTime(r.lastCheckedAt);
+    if (Number(r.lastTotal) > 0) {
+      const breakdown = formatRedactionCounts(r.lastCounts);
+      detail.textContent =
+        "最近一次请求 " + lastWhen + "：已脱敏 " + r.lastTotal + " 处" + (breakdown ? "（" + breakdown + "）" : "");
+    } else {
+      detail.textContent = "最近一次请求 " + lastWhen + "：未发现敏感凭据，原样发出";
+    }
+    const parts = [
+      "累计检查 " + (r.checkedRequests || 0) + " 次",
+      "已脱敏 " + (r.redactedRequests || 0) + " 次 / " + (r.redactedEntries || 0) + " 处",
+      "今日已脱敏 " + (r.todayRedactedRequests || 0) + " 次"
+    ];
+    if (r.lastRedactedAt) parts.push("最近脱敏 " + formatClockTime(r.lastRedactedAt));
+    cumulative.textContent = parts.join(" · ");
+  }
+
   function renderDashboard() {
     const vm = UI.projectViewModelWithOptions(rawSnapshot, userOptions);
 
@@ -503,6 +568,7 @@
     el("statAlertCount").textContent = String(vm.summary.alertCount);
 
     renderBanners(vm);
+    renderRedactionStatus(vm);
 
     const activeContainer = el("activeSessionList");
     activeContainer.textContent = "";

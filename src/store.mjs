@@ -8,7 +8,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createInitialState, buildDashboardViewModel, classifySessionKind } from "./analyzer.mjs";
+import { createInitialState, buildDashboardViewModel, classifySessionKind, normalizeRedactionState } from "./analyzer.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const PLUGIN_ROOT = path.resolve(__dirname, "..");
@@ -63,6 +63,7 @@ export function loadPersistedState(customRoot = PLUGIN_ROOT, now = Date.now()) {
   }
   parsed.globalAlerts = Array.isArray(parsed.globalAlerts) ? parsed.globalAlerts : [];
   parsed.rawToRoot = parsed.rawToRoot && typeof parsed.rawToRoot === "object" ? parsed.rawToRoot : {};
+  parsed.redaction = normalizeRedactionState(parsed.redaction);
   return parsed;
 }
 
@@ -77,7 +78,8 @@ export function persistStateAndSnapshot(state, options = {}, customRoot = PLUGIN
     updatedAt: now,
     globalAlerts: state.globalAlerts ?? [],
     sessions: state.sessions ?? {},
-    rawToRoot: state.rawToRoot ?? {}
+    rawToRoot: state.rawToRoot ?? {},
+    redaction: normalizeRedactionState(state.redaction)
   };
   atomicWriteFileSync(stateFile, JSON.stringify(persistPayload, null, 2));
 

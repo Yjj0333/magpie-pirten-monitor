@@ -54,7 +54,7 @@ function extractNativeMarkers(text) {
   return matches && matches.length > 0 ? matches.join(" ") : "";
 }
 
-function redactPirtenBody(body) {
+function sanitizePirtenBody(body) {
   const counts = Object.create(null);
   function mark(kind) {
     counts[kind] = (counts[kind] || 0) + 1;
@@ -163,10 +163,28 @@ function redactPirtenBody(body) {
     if (result === body) result = { ...body };
     result[field] = updated;
   }
-  if (result !== body && typeof console !== "undefined" && typeof console.log === "function") {
-    console.log("[pirten-monitor] pirten redacted: " + JSON.stringify(counts));
+  return { result, counts };
+}
+
+/**
+ * 与 onProvider 同一套规则的“预演”：
+ * 供 Bun 钩子（在网关中间件之前拿到原始请求体）统计本次请求会被脱敏成什么样，
+ * 不写日志、不修改原对象。返回 { changed, total, counts }。
+ */
+export function previewPirtenRedaction(body) {
+  try {
+    if (!body || typeof body !== "object") return { changed: false, total: 0, counts: {} };
+    const { result, counts } = sanitizePirtenBody(body);
+    const plain = {};
+    let total = 0;
+    for (const key of Object.keys(counts)) {
+      plain[key] = counts[key];
+      total += counts[key];
+    }
+    return { changed: result !== body, total, counts: plain };
+  } catch {
+    return { changed: false, total: 0, counts: {} };
   }
-  return result;
 }
 
 export function onProvider(body, ctx) {
@@ -182,8 +200,12 @@ export function onProvider(body, ctx) {
     if (ctx && typeof ctx.path === "string" && /\/compact\/?$/.test(ctx.path)) return undefined;
     if (Array.isArray(body.input) && body.input.some(item => item && item.type === "compaction")) return undefined;
 
-    const sanitized = redactPirtenBody(body);
-    return sanitized !== body ? sanitized : undefined;
+    const { result, counts } = sanitizePirtenBody(body);
+    if (result === body) return undefined;
+    if (typeof console !== "undefined" && typeof console.log === "function") {
+      console.log("[pirten-monitor] pirten redacted: " + JSON.stringify(counts));
+    }
+    return result;
   } catch {
     // 严守零干扰：中间件内部任何异常都不影响请求原样发出。
     return undefined;

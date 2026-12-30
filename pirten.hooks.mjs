@@ -10,6 +10,7 @@ import {
   normalizeOptions,
   recordGatewayRequest,
   recordGatewayResponse,
+  recordRedactionPreview,
   applyUserOptionMutations
 } from "./src/analyzer.mjs";
 import {
@@ -68,6 +69,8 @@ export function createPirtenHooksRuntime(config = {}) {
         if (res.requestId && ctx && typeof ctx === "object") {
           ctxRequestMap.set(ctx, res.requestId);
         }
+        // 网关中间件之前先预演一次同规则脱敏，只记录“是否/会脱敏几处”用于面板可视化
+        if (res.requestId) recordRedactionPreview(state, body, ctx, opts, now);
         persistStateAndSnapshot(state, opts, rootDir, now);
         dispatchDesktopNotifications(res.notifications, {
           desktopNotifications: opts.desktopNotifications,

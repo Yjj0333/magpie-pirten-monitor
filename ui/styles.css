@@ -241,6 +241,58 @@ body {
   color: var(--red-ink);
 }
 
+/* 发前脱敏状态条 */
+.redaction-strip {
+  margin-top: 12px;
+  padding: 9px 14px;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-line);
+  border-radius: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.redaction-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.redaction-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-weight: 600;
+  font-size: 12px;
+  background-color: var(--green-bg);
+  color: var(--green-ink);
+}
+
+.redaction-strip.redaction-off .redaction-badge {
+  background-color: var(--bg-surface);
+  color: var(--ink-secondary);
+  border: 1px solid var(--border-line);
+}
+
+.redaction-strip.redaction-hit .redaction-badge {
+  background-color: var(--accent-blue-soft);
+  color: var(--accent-blue);
+}
+
+.redaction-detail {
+  color: var(--ink-primary);
+}
+
+.redaction-cumulative {
+  color: var(--ink-secondary);
+}
+
 /* 一键交接指令工具条 */
 .handoff-bar {
   margin-top: 14px;

@@ -8,6 +8,7 @@
  */
 
 import crypto from "node:crypto";
+import { previewPirtenRedaction } from "../pirten.redaction.middleware.mjs";
 
 export const DEFAULT_OPTIONS = Object.freeze({
   providerId: "pirten",
@@ -66,6 +67,91 @@ export function normalizeOptions(raw = {}) {
   return opts;
 }
 
+export function createInitialRedactionState() {
+  return {
+    checkedRequests: 0,
+    redactedRequests: 0,
+    redactedEntries: 0,
+    todayKey: "",
+    todayCheckedRequests: 0,
+    todayRedactedRequests: 0,
+    lastCheckedAt: 0,
+    lastRedactedAt: 0,
+    lastTotal: 0,
+    lastCounts: {}
+  };
+}
+
+const REDACTION_COUNT_KEYS = [
+  "checkedRequests",
+  "redactedRequests",
+  "redactedEntries",
+  "todayCheckedRequests",
+  "todayRedactedRequests",
+  "lastCheckedAt",
+  "lastRedactedAt",
+  "lastTotal"
+];
+
+export function normalizeRedactionState(raw) {
+  const out = createInitialRedactionState();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const key of REDACTION_COUNT_KEYS) {
+    const n = Number(raw[key]);
+    if (Number.isFinite(n) && n >= 0) out[key] = Math.floor(n);
+  }
+  out.todayKey = typeof raw.todayKey === "string" ? raw.todayKey : "";
+  out.lastCounts =
+    raw.lastCounts && typeof raw.lastCounts === "object" && !Array.isArray(raw.lastCounts) ? { ...raw.lastCounts } : {};
+  return out;
+}
+
+export function localDayKey(now = Date.now()) {
+  const d = new Date(now);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+/**
+ * 记录一次“发前脱敏预演”结果（钩子在网关中间件之前运行，看到的是原始请求体）。
+ * 只有真正会发给 pirten 且会被中间件处理的请求才计入；与中间件同一套 gate 条件。
+ */
+export function recordRedactionPreview(state, body = {}, ctx = {}, rawOptions = {}, now = Date.now()) {
+  try {
+    const opts = normalizeOptions(rawOptions);
+    if (opts.pirtenRedactionEnabled === false) return { recorded: false, changed: false, total: 0 };
+    const route = parseModelRoute(body, ctx);
+    if (route.provider !== "pirten") return { recorded: false, changed: false, total: 0 };
+    if (ctx && typeof ctx.path === "string" && /\/compact\/?$/.test(ctx.path)) return { recorded: false, changed: false, total: 0 };
+    if (Array.isArray(body.input) && body.input.some((item) => item && item.type === "compaction")) {
+      return { recorded: false, changed: false, total: 0 };
+    }
+
+    const preview = previewPirtenRedaction(body);
+    if (!state.redaction) state.redaction = createInitialRedactionState();
+    const r = state.redaction;
+    const dayKey = localDayKey(now);
+    if (r.todayKey !== dayKey) {
+      r.todayKey = dayKey;
+      r.todayCheckedRequests = 0;
+      r.todayRedactedRequests = 0;
+    }
+    r.checkedRequests += 1;
+    r.todayCheckedRequests += 1;
+    r.lastCheckedAt = now;
+    r.lastTotal = preview.total;
+    r.lastCounts = { ...preview.counts };
+    if (preview.changed) {
+      r.redactedRequests += 1;
+      r.todayRedactedRequests += 1;
+      r.redactedEntries += preview.total;
+      r.lastRedactedAt = now;
+    }
+    return { recorded: true, changed: preview.changed, total: preview.total };
+  } catch {
+    return { recorded: false, changed: false, total: 0 };
+  }
+}
+
 export function createInitialState(now = Date.now()) {
   return {
     version: 1,
@@ -74,7 +160,8 @@ export function createInitialState(now = Date.now()) {
     globalAlerts: [],
     sessions: {},
     rawToRoot: {},
-    inFlightRequests: {}
+    inFlightRequests: {},
+    redaction: createInitialRedactionState()
   };
 }
 
@@ -1309,11 +1396,32 @@ export function buildDashboardViewModel(state, rawOptions = {}, now = Date.now()
       maxTokens: opts.maxTokens,
       idleRescueMinutes: opts.idleRescueMinutes,
       desktopNotifications: opts.desktopNotifications,
-      autoMergeSubagents: opts.autoMergeSubagents
+      autoMergeSubagents: opts.autoMergeSubagents,
+      pirtenRedactionEnabled: opts.pirtenRedactionEnabled
     },
     sessions: allSessions,
     allGlobalAlerts: state.globalAlerts || [],
     globalAlerts: (state.globalAlerts || []).filter(a => a.provider === opts.providerId).sort((a, b) => b.timestamp - a.timestamp),
+    redaction: (() => {
+      const r = normalizeRedactionState(state.redaction);
+      const dayKey = localDayKey(now);
+      if (r.todayKey !== dayKey) {
+        r.todayCheckedRequests = 0;
+        r.todayRedactedRequests = 0;
+      }
+      return {
+        enabled: opts.pirtenRedactionEnabled !== false,
+        checkedRequests: r.checkedRequests,
+        redactedRequests: r.redactedRequests,
+        redactedEntries: r.redactedEntries,
+        todayCheckedRequests: r.todayCheckedRequests,
+        todayRedactedRequests: r.todayRedactedRequests,
+        lastCheckedAt: r.lastCheckedAt,
+        lastRedactedAt: r.lastRedactedAt,
+        lastTotal: r.lastTotal,
+        lastCounts: r.lastCounts
+      };
+    })(),
     summary: {
       todayTotal: todaySessions.length,
       todayReady,
