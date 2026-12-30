@@ -29,10 +29,16 @@ export function createPirtenHooksRuntime(config = {}) {
   let latestOptions = normalizeOptions(config.initialOptions || {});
   const state = loadPersistedState(rootDir, clock());
   const ctxRequestMap = new WeakMap();
+  // 最近一次 pirten 请求的可视化预览（仅存内存、只写进 ui/live-state.js 快照，不写 state.json）
+  let lastRequestPreview = null;
+
+  function writeSnapshot(opts, now) {
+    return persistStateAndSnapshot(state, opts, rootDir, now, { lastRequest: lastRequestPreview });
+  }
 
   // 启动时立即生成一份最新前端快照，确保刚打开 Magpie 面板就有初始状态可读
   try {
-    persistStateAndSnapshot(state, latestOptions, rootDir, clock());
+    writeSnapshot(latestOptions, clock());
   } catch {
     // ignore startup snapshot write failure
   }
@@ -43,7 +49,7 @@ export function createPirtenHooksRuntime(config = {}) {
     idleTimer = setInterval(() => {
       try {
         if (Object.keys(state.sessions || {}).length > 0) {
-          persistStateAndSnapshot(state, latestOptions, rootDir, clock());
+          writeSnapshot(latestOptions, clock());
         }
       } catch {
         // ignore periodic snapshot error
@@ -71,8 +77,9 @@ export function createPirtenHooksRuntime(config = {}) {
       // 网关中间件之前先预演一次同规则脱敏，只记录“是否/会脱敏几处”用于面板可视化。
       // 与中间件一致，固定只看 provider 是否为 pirten，不随面板 providerId 设置变化。
       const redactionPreview = recordRedactionPreview(state, body, ctx, opts, now);
+      if (redactionPreview && redactionPreview.requestPreview) lastRequestPreview = redactionPreview.requestPreview;
       if (res.tracked || redactionPreview.recorded) {
-        persistStateAndSnapshot(state, opts, rootDir, now);
+        writeSnapshot(opts, now);
       }
       if (res.tracked) {
         dispatchDesktopNotifications(res.notifications, {
@@ -95,7 +102,7 @@ export function createPirtenHooksRuntime(config = {}) {
       ctxRequestMap.delete(ctx);
       const res = recordGatewayResponse(state, reply, ctx, opts, now, boundReqId);
       if (res.tracked) {
-        persistStateAndSnapshot(state, opts, rootDir, now);
+        writeSnapshot(opts, now);
         dispatchDesktopNotifications(res.notifications, {
           desktopNotifications: opts.desktopNotifications,
           customTransport: notifyTransport

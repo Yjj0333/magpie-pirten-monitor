@@ -54,11 +54,18 @@ function extractNativeMarkers(text) {
   return matches && matches.length > 0 ? matches.join(" ") : "";
 }
 
-function sanitizePirtenBody(body) {
+// mode:
+// - "redacted"：真正发往 pirten 的替换结果，占位符为 [REDACTED_<KIND>]
+// - "hidden"  ：仅用于面板里“原始请求”的可视化预览，占位符为 [HIDDEN_<KIND>]，同样不回显明文
+function sanitizePirtenBody(body, mode = "redacted") {
   const counts = Object.create(null);
+  const tokenPrefix = mode === "hidden" ? "HIDDEN" : "REDACTED";
+  function label(kind) {
+    return "[" + tokenPrefix + "_" + kind + "]";
+  }
   function mark(kind) {
     counts[kind] = (counts[kind] || 0) + 1;
-    return "[REDACTED_" + kind + "]";
+    return label(kind);
   }
   function maskOrPreserve(raw, kind) {
     const markers = extractNativeMarkers(raw);
@@ -81,11 +88,11 @@ function sanitizePirtenBody(body) {
       })
       .replace(AUTH_HEADER_LITERAL, literal => literal[0] + maskOrPreserve(literal, "HEADER") + literal[0])
       .replace(AUTH_ASSIGNMENT, match => maskOrPreserve(match, "HEADER"))
-      .replace(/\b(?:Bearer|Basic)[ \t]+(?:\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}|[a-z0-9._~+\/=\-]{6,}|\[REDACTED_[A-Z_]+\]|<[^>\r\n]+>|\*+)/gi, match => maskOrPreserve(match, "TOKEN"))
+      .replace(/\b(?:Bearer|Basic)[ \t]+(?:\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}|[a-z0-9._~+\/=\-]{6,}|\[(?:REDACTED|HIDDEN)_[A-Z0-9_]+\]|<[^>\r\n]+>|\*+)/gi, match => maskOrPreserve(match, "TOKEN"))
       .replace(/\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[\w-]{35}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[\w-]{12,}|eyJ[\w-]{6,}\.[\w-]+\.[\w-]+)/g, value => mark(value.startsWith("sk-") ? "API_KEY" : "TOKEN"))
       .replace(/(\b(?:[\w-]+[_-])?(?:api[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?)?token|secret(?:[_-]?access[_-]?key)?|password|passwd|pwd)["']?[ \t]*[:=][ \t]*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|(\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}|[^\s,;"'&}\]]+))/gi, (match, prefix, double, single, plain) => {
         const value = double ?? single ?? plain;
-        if (!value || /^(?:\[REDACTED_|\$|process\.env\.|os\.environ|<|\*+$)/.test(value) || MAGPIE_NATIVE_MARKER_ONLY.test(value)) return match;
+        if (!value || /^(?:\[(?:REDACTED|HIDDEN)_|\$|process\.env\.|os\.environ|<|\*+$)/.test(value) || MAGPIE_NATIVE_MARKER_ONLY.test(value)) return match;
         const quote = double !== undefined ? '"' : single !== undefined ? "'" : "";
         const kind = /pass|pwd/i.test(prefix) ? "PASSWORD" : /api[_-]?key/i.test(prefix) ? "API_KEY" : "TOKEN";
         return prefix + quote + maskOrPreserve(value, kind) + quote;
@@ -105,7 +112,7 @@ function sanitizePirtenBody(body) {
       }
       if (value && /(?:^|[_-])(?:api[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?)?token|password|passwd|pwd|secret(?:[_-]?access[_-]?key)?|private[_-]?key)$/i.test(field)) {
         const trimmed = value.trim();
-        if (MAGPIE_NATIVE_MARKER_ONLY.test(trimmed) || /^\[REDACTED_[A-Z_]+\]$/.test(trimmed)) return value;
+        if (MAGPIE_NATIVE_MARKER_ONLY.test(trimmed) || /^\[(?:REDACTED|HIDDEN)_[A-Z0-9_]+\]$/.test(trimmed)) return value;
         return maskOrPreserve(value, /pass|pwd/i.test(field) ? "PASSWORD" : /private/i.test(field) ? "PRIVATE_KEY" : /api/i.test(field) ? "API_KEY" : "TOKEN");
       }
       return clean(value);
@@ -125,7 +132,7 @@ function sanitizePirtenBody(body) {
         const markers = extractNativeMarkers(typeof rawVal === "string" ? rawVal : "");
         mark("HEADER");
         if (markers) {
-          retained.push(Array.isArray(entry) ? ["[REDACTED_HEADER]", markers] : { ...entry, ...(entry.name !== undefined ? { name: "[REDACTED_HEADER]" } : { key: "[REDACTED_HEADER]" }), value: markers });
+          retained.push(Array.isArray(entry) ? [label("HEADER"), markers] : { ...entry, ...(entry.name !== undefined ? { name: label("HEADER") } : { key: label("HEADER") }), value: markers });
         }
       }
       if (headerChanged) value = retained;
@@ -140,10 +147,10 @@ function sanitizePirtenBody(body) {
         delete next[key];
         mark("HEADER");
         if (markers) {
-          let placeholderKey = "[REDACTED_HEADER]";
+          let placeholderKey = label("HEADER");
           let suffix = 1;
           while (Object.prototype.hasOwnProperty.call(next, placeholderKey)) {
-            placeholderKey = `[REDACTED_HEADER_${++suffix}]`;
+            placeholderKey = label("HEADER").replace(/\]$/, "_" + ++suffix + "]");
           }
           next[placeholderKey] = markers;
         }
@@ -170,18 +177,35 @@ function sanitizePirtenBody(body) {
  * 与 onProvider 同一套规则的“预演”：
  * 供 Bun 钩子（在网关中间件之前拿到原始请求体）统计本次请求会被脱敏成什么样，
  * 不写日志、不修改原对象。返回 { changed, total, counts }。
+ *
+ * options.includeBodies = true 时额外返回：
+ * - afterBody：脱敏后的请求体（即真正会发往 pirten 的副本）
+ * - beforeBody：把命中敏感值换成 [HIDDEN_*] 的原始请求体（仅用于本地可视化，不含明文秘密）
  */
-export function previewPirtenRedaction(body) {
+export function previewPirtenRedaction(body, options = {}) {
   try {
     if (!body || typeof body !== "object") return { changed: false, total: 0, counts: {} };
-    const { result, counts } = sanitizePirtenBody(body);
+    const { result, counts } = sanitizePirtenBody(body, "redacted");
     const plain = {};
     let total = 0;
     for (const key of Object.keys(counts)) {
       plain[key] = counts[key];
       total += counts[key];
     }
-    return { changed: result !== body, total, counts: plain };
+    const preview = { changed: result !== body, total, counts: plain };
+    if (options && options.includeBodies) {
+      preview.afterBody = result;
+      let beforeBody = body;
+      if (result !== body) {
+        try {
+          beforeBody = sanitizePirtenBody(body, "hidden").result;
+        } catch {
+          beforeBody = body;
+        }
+      }
+      preview.beforeBody = beforeBody;
+    }
+    return preview;
   } catch {
     return { changed: false, total: 0, counts: {} };
   }

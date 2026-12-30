@@ -293,6 +293,122 @@ body {
   color: var(--ink-secondary);
 }
 
+/* 最近一次请求数据面板 */
+.request-panel {
+  margin-top: 12px;
+  padding: 12px 14px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-line);
+  border-radius: 8px;
+}
+
+.request-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.request-panel-title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.request-panel .section-title {
+  margin: 0;
+  font-size: 14px;
+}
+
+.request-meta {
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.request-tabs {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.request-tab.is-active {
+  border-color: var(--accent-blue);
+  color: var(--accent-blue);
+  background-color: var(--accent-blue-soft);
+  font-weight: 600;
+}
+
+.request-hint {
+  margin: 8px 0 10px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.request-items {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 460px;
+  overflow-y: auto;
+}
+
+.req-item {
+  border: 1px solid var(--border-line);
+  border-radius: 6px;
+  background-color: var(--bg-subtle);
+  overflow: hidden;
+}
+
+.req-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 9px;
+  border-bottom: 1px solid var(--border-line);
+}
+
+.req-item-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  word-break: break-all;
+}
+
+.req-item-len {
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.req-item-text {
+  margin: 0;
+  padding: 8px 9px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 260px;
+  overflow: auto;
+}
+
+.req-redacted-token {
+  padding: 0 3px;
+  border-radius: 3px;
+  background-color: var(--amber-bg);
+  color: var(--amber-ink);
+  font-weight: 600;
+}
+
+.req-more {
+  font-size: 12px;
+  color: var(--ink-muted);
+  padding: 2px 2px 0;
+}
+
 /* 一键交接指令工具条 */
 .handoff-bar {
   margin-top: 14px;

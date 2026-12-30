@@ -7,6 +7,8 @@
   let rawSnapshot = window.__PIRTEN_LIVE_STATE__ || null;
   let userOptions = {};
   let toastTimer = null;
+  let currentViewModel = null;
+  let requestViewMode = "after";
 
   function el(id) {
     return document.getElementById(id);
@@ -551,8 +553,115 @@
     cumulative.textContent = parts.join(" · ");
   }
 
+  function appendHighlightedRequestText(container, text) {
+    const re = /\[(?:REDACTED|HIDDEN)_[A-Z0-9_]+\]/g;
+    let lastIndex = 0;
+    let match;
+    while ((match = re.exec(text)) !== null) {
+      if (match.index > lastIndex) {
+        container.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+      }
+      const span = document.createElement("span");
+      span.className = "req-redacted-token";
+      span.textContent = match[0];
+      container.appendChild(span);
+      lastIndex = re.lastIndex;
+    }
+    if (lastIndex < text.length) {
+      container.appendChild(document.createTextNode(text.slice(lastIndex)));
+    }
+  }
+
+  function renderRequestPreview(vm) {
+    const panel = el("requestPanel");
+    if (!panel) return;
+    const meta = el("requestMeta");
+    const hint = el("requestHint");
+    const itemsBox = el("requestItems");
+    const btnAfter = el("btnReqViewAfter");
+    const btnBefore = el("btnReqViewBefore");
+    if (!meta || !hint || !itemsBox || !btnAfter || !btnBefore) return;
+
+    const redactionEnabled = !vm.redaction || vm.redaction.enabled !== false;
+    const lr = vm.lastRequest || null;
+    itemsBox.textContent = "";
+    btnAfter.classList.toggle("is-active", requestViewMode === "after");
+    btnBefore.classList.toggle("is-active", requestViewMode === "before");
+    btnAfter.disabled = !redactionEnabled || !lr;
+    btnBefore.disabled = !redactionEnabled || !lr;
+
+    if (!redactionEnabled) {
+      meta.textContent = "发前脱敏已关闭";
+      hint.textContent = "脱敏关闭时不生成请求数据预览（避免把未脱敏的凭据写进本地快照）。重新开启并发送请求后再查看。";
+      return;
+    }
+    if (!lr || !Array.isArray(lr.items)) {
+      meta.textContent = "尚无请求预览";
+      hint.textContent = "发送一条 pirten 请求后，这里会显示它的结构化内容（只保留最近一次，且敏感值会先替换为占位符再写入快照）。";
+      return;
+    }
+
+    const sizeText = lr.bytes >= 1024 ? (lr.bytes / 1024).toFixed(1) + " KB" : (lr.bytes || 0) + " B";
+    meta.textContent = [
+      formatClockTime(lr.capturedAt),
+      lr.path || "/v1/responses",
+      lr.model || "pirten",
+      lr.stream ? "stream" : "非流式",
+      sizeText,
+      (lr.itemCount || 0) + " 段内容"
+    ].join(" · ");
+
+    if (lr.changed) {
+      const breakdown = formatRedactionCounts(lr.redactedCounts);
+      hint.textContent =
+        "本次请求命中脱敏 " + lr.redactedTotal + " 处" +
+        (breakdown ? "（" + breakdown + "）" : "") +
+        "。「脱敏后」是实际发往 pirten 的内容；「原始请求」只把敏感值换成 [HIDDEN_*] 占位，不回显明文。";
+    } else {
+      hint.textContent = "本次请求未命中敏感凭据，两个视图内容一致。";
+    }
+
+    const useAfter = requestViewMode === "after";
+    for (const item of lr.items || []) {
+      const block = document.createElement("div");
+      block.className = "req-item";
+      const head = document.createElement("div");
+      head.className = "req-item-head";
+
+      const label = document.createElement("span");
+      label.className = "req-item-label";
+      label.textContent = item.label || "内容";
+      head.appendChild(label);
+
+      const text = (useAfter ? item.afterText : item.beforeText) || "";
+      const fullLength = useAfter ? item.afterLength : item.beforeLength;
+      const truncated = useAfter ? item.afterTruncated : item.beforeTruncated;
+      const lenInfo = document.createElement("span");
+      lenInfo.className = "req-item-len";
+      lenInfo.textContent =
+        (fullLength != null ? fullLength : text.length) + " 字符" +
+        (truncated ? " · 仅显示前 " + text.length + " 字符" : "");
+      head.appendChild(lenInfo);
+
+      const pre = document.createElement("pre");
+      pre.className = "req-item-text";
+      appendHighlightedRequestText(pre, text);
+
+      block.appendChild(head);
+      block.appendChild(pre);
+      itemsBox.appendChild(block);
+    }
+    if (lr.omittedItems > 0) {
+      const more = document.createElement("div");
+      more.className = "req-more";
+      more.textContent = "另有 " + lr.omittedItems + " 段内容因预览体积上限未展示（仅影响面板展示，不影响实际发送）。";
+      itemsBox.appendChild(more);
+    }
+  }
+
   function renderDashboard() {
     const vm = UI.projectViewModelWithOptions(rawSnapshot, userOptions);
+    currentViewModel = vm;
 
     el("providerModelTag").textContent =
       "只读旁路监控 · " + vm.options.providerId + " / " + vm.options.targetModel;
@@ -569,6 +678,7 @@
 
     renderBanners(vm);
     renderRedactionStatus(vm);
+    renderRequestPreview(vm);
 
     const activeContainer = el("activeSessionList");
     activeContainer.textContent = "";
@@ -619,6 +729,16 @@
     el("btnCopyAgentsMd").addEventListener("click", async function () {
       const res = await UI.copyTextSafe(UI.TEMPLATES.agentsMd);
       showCopyFeedback("开发与交接规范", res);
+    });
+
+    el("btnReqViewAfter").addEventListener("click", function () {
+      requestViewMode = "after";
+      if (currentViewModel) renderRequestPreview(currentViewModel);
+    });
+
+    el("btnReqViewBefore").addEventListener("click", function () {
+      requestViewMode = "before";
+      if (currentViewModel) renderRequestPreview(currentViewModel);
     });
 
     el("btnToggleSettings").addEventListener("click", function () {

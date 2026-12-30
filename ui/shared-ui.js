@@ -230,10 +230,12 @@ function evaluateSessionStatus(session, options = {}, now = Date.now()) {
       rawRedaction,
       { enabled: opts.pirtenRedactionEnabled !== false }
     );
+    const rawLastRequest = rawVm && rawVm.lastRequest && typeof rawVm.lastRequest === "object" ? rawVm.lastRequest : null;
     return {
       generatedAt: rawVm && rawVm.generatedAt || now,
       options: opts,
       redaction: redaction,
+      lastRequest: rawLastRequest,
       sessions: sourceList,
       allGlobalAlerts: rawVm && (rawVm.allGlobalAlerts || rawVm.globalAlerts) || [],
       globalAlerts: (rawVm && (rawVm.allGlobalAlerts || rawVm.globalAlerts) || []).filter(a => a.provider === opts.providerId && !(opts.clearBeforeTimestamp > 0 && a.timestamp <= opts.clearBeforeTimestamp)),
