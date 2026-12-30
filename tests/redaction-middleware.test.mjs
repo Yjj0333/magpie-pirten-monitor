@@ -36,6 +36,10 @@ test("无敏感内容或选择关闭时原样放行", () => {
   assert.equal(onProvider(secret, ctx({ pirtenRedactionEnabled: false })), undefined);
   assert.equal(onProvider(secret, { provider: { id: "other" }, options: {} }), undefined);
   assert.equal(onProvider(secret, { provider: { id: "openminds" }, options: {} }), undefined);
+  // 固定只匹配 pirten 供应商：面板 providerId 改掉或为空时，仍只对 provider.id === pirten 脱敏
+  assert.equal(onProvider(secret, ctx({ providerId: "shu" })) !== undefined, true);
+  assert.equal(onProvider(secret, { provider: { id: "shu" }, options: { providerId: "pirten" } }), undefined);
+  assert.equal(onProvider(secret, { options: {} }), undefined);
 });
 
 test("/compact 与含 compaction 项的请求 100% 原样透传", () => {

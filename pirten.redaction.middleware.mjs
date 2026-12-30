@@ -2,7 +2,7 @@
  * magpie-pirten-monitor 本地扩展：Pirten 发前敏感凭据脱敏中间件
  *
  * 边界（严格对齐 Pirten 合规要求）：
- * - 只处理发往目标供应商（默认 pirten）的请求副本，绝不修改本地会话记录。
+ * - 只处理发往 pirten 供应商的请求副本，绝不修改本地会话记录。
  * - 只做发前脱敏：清理 API Key、Token、密码、PEM 私钥、认证头及误复制的 pirten_ref: 引用。
  * - 绝不折叠历史、不改写会话 ID / prompt_cache_key / 请求头、不注入提醒。
  * - `/compact` 与含 `compaction` 项的 Responses 请求 100% 原样透传。
@@ -12,7 +12,8 @@
  * 脱敏规则与 magpie-turn-guard 的 Pirten 合规保护保持同一套标准（MIT）。
  */
 
-const DEFAULT_PROVIDER_ID = "pirten";
+// 固定只匹配 pirten 供应商：不随面板里的 providerId 设置变动，其他供应商一律原样透传。
+const PIRTEN_PROVIDER_ID = "pirten";
 
 function normalizeProviderId(value) {
   return typeof value === "string" ? value.trim().toLowerCase() : "";
@@ -174,9 +175,8 @@ export function onProvider(body, ctx) {
     const options = ctx && ctx.options && typeof ctx.options === "object" ? ctx.options : {};
     if (options.pirtenRedactionEnabled === false) return undefined;
 
-    const target = normalizeProviderId(options.providerId) || DEFAULT_PROVIDER_ID;
     const providerId = readProviderId(ctx);
-    if (!providerId || providerId !== target) return undefined;
+    if (providerId !== PIRTEN_PROVIDER_ID) return undefined;
 
     // `/compact` 与含 compaction 项的 Responses 请求原样透传，避免破坏服务端 vault 引用。
     if (ctx && typeof ctx.path === "string" && /\/compact\/?$/.test(ctx.path)) return undefined;
