@@ -1,0 +1,20 @@
+# Local runtime telemetry & snapshots (never commit user session state)
+data/
+ui/live-state.js
+
+# Dependencies & build artifacts
+node_modules/
+bun.lock
+bun.lockb
+package-lock.json
+
+# Environment & logs
+.env
+.env.*
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

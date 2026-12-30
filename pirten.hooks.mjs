@@ -1,0 +1,138 @@
+/**
+ * Magpie 异步请求旁路观察钩子入口 (magpie.hooks)
+ *
+ * 铁律：
+ * - onRequest 与 onResponse 永远返回 undefined，绝不修改请求体、模型、头部或流式输出
+ * - 任何内部异常全部就地吞掉降级，确保对 Codex -> Magpie -> Pirten 主链路零干扰
+ */
+
+import {
+  normalizeOptions,
+  recordGatewayRequest,
+  recordGatewayResponse,
+  applyUserOptionMutations
+} from "./src/analyzer.mjs";
+import {
+  PLUGIN_ROOT,
+  loadPersistedState,
+  persistStateAndSnapshot
+} from "./src/store.mjs";
+import { dispatchDesktopNotifications } from "./src/notifier.mjs";
+
+export function createPirtenHooksRuntime(config = {}) {
+  const rootDir = config.rootDir || PLUGIN_ROOT;
+  const clock = typeof config.now === "function" ? config.now : () => Date.now();
+  const notifyTransport = config.notifyTransport;
+  const disableBackgroundTick = Boolean(config.disableBackgroundTick);
+
+  let latestOptions = normalizeOptions(config.initialOptions || {});
+  const state = loadPersistedState(rootDir, clock());
+  const ctxRequestMap = new WeakMap();
+
+  // 启动时立即生成一份最新前端快照，确保刚打开 Magpie 面板就有初始状态可读
+  try {
+    persistStateAndSnapshot(state, latestOptions, rootDir, clock());
+  } catch {
+    // ignore startup snapshot write failure
+  }
+
+  // 每 30 秒静默刷新一次快照时间戳，以便「未满 15 轮闲置超 15 分钟抢救提醒」在无新请求时也能自动浮现
+  let idleTimer = null;
+  if (!disableBackgroundTick) {
+    idleTimer = setInterval(() => {
+      try {
+        if (Object.keys(state.sessions || {}).length > 0) {
+          persistStateAndSnapshot(state, latestOptions, rootDir, clock());
+        }
+      } catch {
+        // ignore periodic snapshot error
+      }
+    }, 30_000);
+    idleTimer.unref?.();
+  }
+
+  function syncOptionsFromCtx(ctx) {
+    if (ctx && ctx.options && typeof ctx.options === "object") {
+      latestOptions = normalizeOptions(ctx.options);
+      applyUserOptionMutations(state, latestOptions, clock());
+    }
+    return latestOptions;
+  }
+
+  async function onRequest(body, ctx) {
+    try {
+      const now = clock();
+      const opts = syncOptionsFromCtx(ctx);
+      const res = recordGatewayRequest(state, body, ctx, opts, now);
+      if (res.tracked) {
+        if (res.requestId && ctx && typeof ctx === "object") {
+          ctxRequestMap.set(ctx, res.requestId);
+        }
+        persistStateAndSnapshot(state, opts, rootDir, now);
+        dispatchDesktopNotifications(res.notifications, {
+          desktopNotifications: opts.desktopNotifications,
+          customTransport: notifyTransport
+        });
+      }
+    } catch {
+      // 严守零干扰原则：钩子内部任何异常绝不向外抛出
+    }
+    return undefined;
+  }
+
+  async function onResponse(reply, ctx) {
+    try {
+      const now = clock();
+      const opts = syncOptionsFromCtx(ctx);
+      const boundReqId = ctx && typeof ctx === "object" ? ctxRequestMap.get(ctx) || null : null;
+      if (!boundReqId) return undefined;
+      ctxRequestMap.delete(ctx);
+      const res = recordGatewayResponse(state, reply, ctx, opts, now, boundReqId);
+      if (res.tracked) {
+        persistStateAndSnapshot(state, opts, rootDir, now);
+        dispatchDesktopNotifications(res.notifications, {
+          desktopNotifications: opts.desktopNotifications,
+          customTransport: notifyTransport
+        });
+      }
+    } catch {
+      // 严守零干扰原则
+    }
+    return undefined;
+  }
+
+  function dispose() {
+    if (idleTimer) {
+      clearInterval(idleTimer);
+      idleTimer = null;
+    }
+  }
+
+  return {
+    state,
+    onRequest,
+    onResponse,
+    dispose
+  };
+}
+
+let defaultRuntime = null;
+function getDefaultRuntime() {
+  if (!defaultRuntime) {
+    defaultRuntime = createPirtenHooksRuntime();
+  }
+  return defaultRuntime;
+}
+
+// 在非 node --test 环境下（即真实被 Magpie Bun 插件宿主加载时），预初始化以立即生成初始快照
+if (!process.env.NODE_TEST_CONTEXT && !process.execArgv.includes("--test") && !process.argv.includes("--test")) {
+  getDefaultRuntime();
+}
+
+export async function onRequest(body, ctx) {
+  return getDefaultRuntime().onRequest(body, ctx);
+}
+
+export async function onResponse(reply, ctx) {
+  return getDefaultRuntime().onResponse(reply, ctx);
+}

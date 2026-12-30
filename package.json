@@ -1,0 +1,67 @@
+{
+  "name": "magpie-pirten-monitor",
+  "version": "0.1.3",
+  "description": "Read-only Magpie monitor dashboard & anti-pitfall radar for the Pirten Developer Program (gpt-6.3-astra). Zero payload mutation, zero model rotation.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Noah3021",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Noah3021/magpie-pirten-monitor.git"
+  },
+  "homepage": "https://github.com/Noah3021/magpie-pirten-monitor#readme",
+  "bugs": {
+    "url": "https://github.com/Noah3021/magpie-pirten-monitor/issues"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "pirten",
+    "codex",
+    "monitor",
+    "dashboard"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "magpie": {
+    "name": "Pirten 开发者监控台",
+    "hooks": "./pirten.hooks.mjs",
+    "page": {
+      "title": "Pirten 监控台",
+      "file": "ui/index.html"
+    },
+    "panels": [
+      {
+        "slot": "provider",
+        "title": "Pirten 会话合规与交接监控",
+        "file": "ui/provider-panel.html",
+        "providers": [
+          "pirten"
+        ]
+      }
+    ],
+    "permissions": [
+      "usage:summary",
+      "usage:day",
+      "providers:list"
+    ],
+    "options": {
+      "providerId": "pirten",
+      "targetModel": "gpt-6.3-astra",
+      "warnCalls": 78,
+      "dangerCalls": 88,
+      "maxCalls": 100,
+      "warnTurns": 78,
+      "dangerTurns": 85,
+      "minUserTurns": 2,
+      "minQualifyRounds": 15,
+      "warnTokens": 180000,
+      "dangerTokens": 200000,
+      "maxTokens": 250000,
+      "idleRescueMinutes": 15,
+      "desktopNotifications": true,
+      "autoMergeSubagents": true
+    }
+  }
+}

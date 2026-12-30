@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pirten 开发者计划监控台</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="page-shell">
+      <header class="topbar">
+        <div class="brand-group">
+          <h1 class="page-title">Pirten 开发者计划监控台</h1>
+          <span class="readonly-tag" id="providerModelTag">只读旁路监控 · pirten / gpt-6.3-astra</span>
+        </div>
+        <div class="topbar-controls">
+          <span class="sync-indicator" id="syncTimeLabel">等待网关快照…</span>
+          <button type="button" class="btn" id="btnToggleSettings">阈值与提醒设置</button>
+          <button type="button" class="btn btn-danger-ghost" id="btnClearHistory">清空本地记录</button>
+        </div>
+      </header>
+
+      <section class="ledger-strip" aria-label="本地观测总览">
+        <div class="ledger-cell">
+          <span class="ledger-label">今日观测到的用户会话</span>
+          <span class="ledger-value" id="statTodayTotal">0</span>
+          <span class="ledger-note">包含今日有活动的已有会话</span>
+        </div>
+        <div class="ledger-cell">
+          <span class="ledger-label">达到本地计数条件</span>
+          <span class="ledger-value ink-green" id="statTodayReady">0</span>
+          <span class="ledger-note" id="localThresholdNote">用户消息 ≥2 条且完成回合 ≥15</span>
+        </div>
+        <div class="ledger-cell">
+          <span class="ledger-label">等待响应的会话</span>
+          <span class="ledger-value" id="statRunning">0</span>
+          <span class="ledger-note">未归档且尚未收到响应的会话</span>
+        </div>
+        <div class="ledger-cell">
+          <span class="ledger-label">待跟进会话</span>
+          <span class="ledger-value ink-amber" id="statRescueCount">0</span>
+          <span class="ledger-note">检查任务与验证是否完成</span>
+        </div>
+        <div class="ledger-cell">
+          <span class="ledger-label">交接预警 / 风险提醒</span>
+          <span class="ledger-value ink-red" id="statAlertCount">0</span>
+          <span class="ledger-note">本地观察，不代表官方判卷</span>
+        </div>
+      </section>
+
+      <section class="handoff-bar" aria-label="一键交接快捷指令">
+        <div>
+          <span class="handoff-bar-label">78~80 轮安全交接工具条</span>
+          <span class="handoff-bar-sub">点击复制标准指令，直接粘贴回 Codex 窗口执行</span>
+        </div>
+        <div class="handoff-actions">
+          <button type="button" class="btn btn-amber" id="btnCopyWriteHandoff">复制「催写 5 小节 HANDOFF.md」指令</button>
+          <button type="button" class="btn btn-primary" id="btnCopyResumeHandoff">复制「阅读 HANDOFF.md 继续执行」首句</button>
+          <button type="button" class="btn" id="btnCopyAgentsMd">复制开发与交接规范</button>
+        </div>
+      </section>
+
+      <div id="copyToast" class="copy-toast hidden" role="status"></div>
+      <div id="copyFallbackBox" class="copy-fallback-box hidden">
+        <div class="field-label">当前沙箱限制自动写入剪贴板，请按 Ctrl+C 复制下方已选中的指令：</div>
+        <textarea id="copyFallbackTextarea" class="copy-fallback-textarea" readonly></textarea>
+      </div>
+
+      <section id="settingsDrawer" class="settings-drawer hidden" aria-label="监控阈值微调">
+        <h2 class="section-title">监控阈值与桌面通知微调</h2>
+        <div class="settings-grid">
+          <label class="field-group">
+            <span class="field-label">供应商 ID</span>
+            <input type="text" id="optProviderId" class="field-input" />
+          </label>
+          <label class="field-group">
+            <span class="field-label">目标模型名</span>
+            <input type="text" id="optTargetModel" class="field-input" />
+          </label>
+          <label class="field-group">
+            <span class="field-label">请求尝试预警线（参考预算 100 次）</span>
+            <input type="number" id="optWarnCalls" class="field-input" min="10" max="99" />
+          </label>
+          <label class="field-group">
+            <span class="field-label">助手与工具条目预警线</span>
+            <input type="number" id="optWarnTurns" class="field-input" min="10" max="99" />
+          </label>
+          <label class="field-group">
+            <span class="field-label">上下文 Token 预警线（上限 250K）</span>
+            <input type="number" id="optWarnTokens" class="field-input" step="5000" min="20000" max="245000" />
+          </label>
+          <label class="field-group">
+            <span class="field-label">本地进度参考回合数</span>
+            <input type="number" id="optMinQualifyRounds" class="field-input" min="1" max="50" />
+          </label>
+          <label class="field-group">
+            <span class="field-label">未达本地计数条件的闲置提醒（分钟）</span>
+            <input type="number" id="optIdleRescueMinutes" class="field-input" min="1" max="240" />
+          </label>
+        </div>
+        <div class="checkbox-row">
+          <label>
+            <input type="checkbox" id="optDesktopNotifications" />
+            开启 Windows 系统桌面弹窗提醒（78条目 / 180K / 重要风险时触发）
+          </label>
+          <label>
+            <input type="checkbox" id="optAutoMergeSubagents" />
+            依据明确父会话 ID，合并子代理请求统计
+          </label>
+        </div>
+        <div class="settings-footer">
+          <button type="button" class="btn" id="btnResetSettings">恢复默认值</button>
+          <button type="button" class="btn btn-primary" id="btnSaveSettings">保存设置</button>
+        </div>
+      </section>
+
+      <p class="session-meta">本页显示本地观测；用户消息数不等于有效交流次数。官方质量、冷静期与采用结果请到 Pirten 查看。</p>
+
+      <div id="globalBannerList" class="banner-list"></div>
+
+      <section class="section-block" aria-label="未归档用户会话">
+        <div class="section-header">
+          <h2 class="section-title">未归档的用户会话</h2>
+          <span class="section-count" id="activeCountLabel">0 条未归档 · 0 条待响应</span>
+        </div>
+        <div id="activeSessionList" class="session-list"></div>
+      </section>
+
+      <section class="section-block hidden" id="backgroundSection" aria-label="后台任务">
+        <div class="section-header">
+          <h2 class="section-title">后台记忆任务</h2>
+          <span class="section-count" id="backgroundCountLabel">0 条未归档</span>
+        </div>
+        <p class="session-meta">按任务特征识别，单独展示；这些请求仍可能被 Pirten 采集。</p>
+        <div id="backgroundSessionList" class="session-list"></div>
+      </section>
+
+      <section class="section-block" id="archivedSection" aria-label="已交接历史归档">
+        <div class="section-header">
+          <h2 class="section-title">已交接 / 已归档会话记录</h2>
+          <span class="section-count" id="archivedCountLabel">0 条归档</span>
+        </div>
+        <div id="archivedContainer"></div>
+      </section>
+    </main>
+
+    <script src="_magpie/bridge.js"></script>
+    <script src="./live-state.js"></script>
+    <script src="./shared-ui.js"></script>
+    <script src="./app.js"></script>
+  </body>
+</html>

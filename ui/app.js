@@ -1,0 +1,642 @@
+/*
+ * Magpie 侧边栏主监控台交互与 DOM 渲染逻辑
+ */
+
+(function () {
+  const UI = window.PirtenSharedUI;
+  let rawSnapshot = window.__PIRTEN_LIVE_STATE__ || null;
+  let userOptions = {};
+  let toastTimer = null;
+
+  function el(id) {
+    return document.getElementById(id);
+  }
+
+  function showCopyFeedback(label, result) {
+    const toast = el("copyToast");
+    const fallbackBox = el("copyFallbackBox");
+    const fallbackTa = el("copyFallbackTextarea");
+
+    if (result.ok) {
+      fallbackBox.classList.add("hidden");
+      toast.textContent = "已复制到剪贴板：" + label;
+      toast.classList.remove("hidden");
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(function () {
+        toast.classList.add("hidden");
+      }, 3200);
+    } else {
+      toast.classList.add("hidden");
+      fallbackTa.value = result.text || "";
+      fallbackBox.classList.remove("hidden");
+      fallbackTa.focus();
+      fallbackTa.select();
+    }
+  }
+
+  async function persistOptionsAndRender(patch) {
+    userOptions = Object.assign({}, userOptions, patch);
+    renderDashboard();
+    try {
+      await UI.savePluginOptions(userOptions);
+    } catch {
+      // ignore offline preview error
+    }
+  }
+
+  function populateSettingsForm(opts) {
+    el("optProviderId").value = opts.providerId || "pirten";
+    el("optTargetModel").value = opts.targetModel || "gpt-6.3-astra";
+    el("optWarnCalls").value = opts.warnCalls;
+    el("optWarnTurns").value = opts.warnTurns;
+    el("optWarnTokens").value = opts.warnTokens;
+    el("optMinQualifyRounds").value = opts.minQualifyRounds;
+    el("optIdleRescueMinutes").value = opts.idleRescueMinutes;
+    el("optDesktopNotifications").checked = opts.desktopNotifications !== false;
+    el("optAutoMergeSubagents").checked = opts.autoMergeSubagents !== false;
+  }
+
+  function renderBanners(vm) {
+    const container = el("globalBannerList");
+    container.textContent = "";
+
+    for (const ga of vm.globalAlerts || []) {
+      const b = document.createElement("div");
+      b.className = "banner banner-danger";
+      const title = document.createElement("span");
+      title.className = "banner-title";
+      title.textContent = ga.title + "：";
+      const msg = document.createElement("span");
+      msg.textContent = ga.message;
+      b.appendChild(title);
+      b.appendChild(msg);
+      container.appendChild(b);
+    }
+
+    const rescueList = vm.activeSessions.filter(function (s) {
+      return s.status.needsFollowUp;
+    });
+    if (rescueList.length > 0) {
+      const b = document.createElement("div");
+      b.className = "banner";
+      const title = document.createElement("span");
+      title.className = "banner-title";
+      title.textContent = "有 " + rescueList.length + " 个尚未满足本地计数条件的闲置会话：";
+      const names = rescueList
+        .map(function (s) {
+          return "「" + s.title + "」（当前 " + s.conservativeRounds + "/" + vm.options.minQualifyRounds + " 回合）";
+        })
+        .join("、");
+      const msg = document.createElement("span");
+      msg.textContent = names + " —— 如任务尚未完成，可继续开发并反馈验证结果；避免机械重复提问。";
+      b.appendChild(title);
+      b.appendChild(msg);
+      container.appendChild(b);
+    }
+  }
+
+  function buildSessionCard(session, vm, allActiveSessions) {
+    const opts = vm.options;
+    const st = session.status;
+    const card = document.createElement("article");
+    card.className = "session-card";
+    card.setAttribute("data-level", st.level);
+
+    // 1. 头部：脱敏短标题 + 状态胶囊 + 归档/归并操作
+    const head = document.createElement("div");
+    head.className = "session-head";
+
+    const left = document.createElement("div");
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "session-title-wrap";
+
+    const h3 = document.createElement("h3");
+    h3.className = "session-title";
+    h3.textContent = session.title || "未命名会话";
+    titleWrap.appendChild(h3);
+
+    const idPill = document.createElement("span");
+    idPill.className = "session-id-pill";
+    idPill.textContent = "#" + (session.shortId || session.id.slice(-8));
+    titleWrap.appendChild(idPill);
+
+    const badge = document.createElement("span");
+    badge.className = "status-pill";
+    badge.setAttribute("data-level", st.level);
+    badge.textContent = st.badgeText;
+    titleWrap.appendChild(badge);
+
+    if (session.isHandoffContinuation) {
+      const hoTag = document.createElement("span");
+      hoTag.className = "readonly-tag";
+      hoTag.textContent = "HANDOFF 续接窗口";
+      titleWrap.appendChild(hoTag);
+    }
+
+    left.appendChild(titleWrap);
+
+    const meta = document.createElement("div");
+    meta.className = "session-meta";
+    const activeStateText = session.inFlightCount > 0 ? "等待响应 · " : "当前无待响应请求 · ";
+    meta.textContent =
+      activeStateText +
+      "最后活跃：" +
+      UI.formatRelativeTime(session.lastActivityAt) +
+      " · 提供商：" + session.provider + " · 模型：" +
+      (session.primaryModel || opts.targetModel);
+    left.appendChild(meta);
+
+    const actions = document.createElement("div");
+    actions.className = "session-actions";
+
+    if (st.isWarnHandoff || st.isDangerLimit) {
+      const copyHoBtn = document.createElement("button");
+      copyHoBtn.type = "button";
+      copyHoBtn.className = "btn btn-small btn-amber";
+      copyHoBtn.textContent = "复制写 HANDOFF.md 指令";
+      copyHoBtn.addEventListener("click", async function () {
+        const res = await UI.copyTextSafe(UI.TEMPLATES.writeHandoff);
+        showCopyFeedback("催写 5 小节 HANDOFF.md 收尾指令", res);
+      });
+      actions.appendChild(copyHoBtn);
+    }
+
+    const otherParents = allActiveSessions.filter(cand => cand.id !== session.id && cand.kind !== "background_memory");
+    if (session.kind !== "background_memory" && otherParents.length > 0) {
+      const parentSelect = document.createElement("select");
+      parentSelect.className = "field-input";
+      parentSelect.setAttribute("aria-label", "选择已确认的父会话");
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "选择已确认的父会话";
+      parentSelect.appendChild(placeholder);
+      for (const parent of otherParents) {
+        const option = document.createElement("option");
+        option.value = parent.id;
+        option.textContent = "#" + parent.shortId + " " + parent.title;
+        parentSelect.appendChild(option);
+      }
+      const mergeBtn = document.createElement("button");
+      mergeBtn.type = "button";
+      mergeBtn.className = "btn btn-small";
+      mergeBtn.textContent = "归并本地统计";
+      mergeBtn.disabled = true;
+      parentSelect.addEventListener("change", function () { mergeBtn.disabled = !parentSelect.value; });
+      mergeBtn.addEventListener("click", async function () {
+        if (!parentSelect.value) return;
+        const nextMap = Object.assign({}, userOptions.mergeSessionMap || {});
+        nextMap[session.id] = parentSelect.value;
+        await persistOptionsAndRender({ mergeSessionMap: nextMap, splitSessionIds: (userOptions.splitSessionIds || []).filter(id => id !== session.id) });
+        el("copyToast").textContent = "归并设置已保存，下一次网关请求时应用；不改变 Pirten 会话";
+        el("copyToast").classList.remove("hidden");
+      });
+      actions.appendChild(parentSelect);
+      actions.appendChild(mergeBtn);
+    }
+
+    const archiveBtn = document.createElement("button");
+    archiveBtn.type = "button";
+    archiveBtn.className = "btn btn-small";
+    archiveBtn.textContent = "归档本地记录";
+    archiveBtn.addEventListener("click", function () {
+      const nextArchived = Array.from(new Set([].concat(userOptions.archivedSessions || [], [session.id])));
+      persistOptionsAndRender({ archivedSessions: nextArchived });
+    });
+    actions.appendChild(archiveBtn);
+
+    head.appendChild(left);
+    head.appendChild(actions);
+    card.appendChild(head);
+
+    // 2. 双边界安全航道尺（以最接近上限的主控指标绘制位置）
+    const envelopeProgress = session.totalCalls;
+    const envelopeBox = document.createElement("div");
+    envelopeBox.className = "envelope-box";
+
+    const envHeader = document.createElement("div");
+    envHeader.className = "envelope-header";
+    const envTitle = document.createElement("span");
+    envTitle.className = "envelope-title";
+    envTitle.textContent =
+      "请求预算参考：" +
+      envelopeProgress +
+      " / " +
+      opts.maxCalls +
+      "（交接预警 " +
+      opts.warnCalls +
+      " — " +
+      opts.maxCalls +
+      " 请求预算）";
+    const envLegend = document.createElement("span");
+    envLegend.className = "envelope-legend";
+    envLegend.textContent = "按请求尝试数预留交接余量，未抵扣上游免计费请求";
+    envHeader.appendChild(envTitle);
+    envHeader.appendChild(envLegend);
+    envelopeBox.appendChild(envHeader);
+
+    envelopeBox.appendChild(
+      UI.buildFlightEnvelopeSvg(
+        envelopeProgress,
+        opts.warnCalls,
+        opts.dangerCalls,
+        opts.maxCalls,
+        st.level
+      )
+    );
+    card.appendChild(envelopeBox);
+
+    // 3. 三项精确读数格子
+    const metricsRow = document.createElement("div");
+    metricsRow.className = "metrics-row";
+
+    // 格子 A：单会话累计 API 总调用（上限 100 次）
+    const callCell = document.createElement("div");
+    callCell.className = "metric-item";
+    const callLevel =
+      session.totalCalls >= opts.dangerCalls
+        ? "danger"
+        : session.totalCalls >= opts.warnCalls
+          ? "warn"
+          : st.meetsLocalThreshold
+            ? "qualified"
+            : "normal";
+    callCell.innerHTML = "";
+    const callHead = document.createElement("div");
+    callHead.className = "metric-head";
+    callHead.textContent = "累计请求尝试（预算 " + opts.maxCalls + " 次）";
+    const callMain = document.createElement("div");
+    callMain.className = "metric-main";
+    callMain.textContent = session.totalCalls + " / " + opts.maxCalls + " 次";
+    const callSub = document.createElement("div");
+    callSub.className = "metric-sub";
+    callSub.textContent =
+      "主窗口 " +
+      session.mainCalls +
+      " + 子代理 " +
+      session.subagentCalls +
+      (session.retryOrErrorCalls > 0 ? "（含 503/异常 " + session.retryOrErrorCalls + "）" : "") +
+      (session.interruptedCalls > 0 ? "（含中断 " + session.interruptedCalls + "）" : "");
+    callCell.appendChild(callHead);
+    callCell.appendChild(callMain);
+    callCell.appendChild(callSub);
+    callCell.appendChild(UI.buildMiniMeterSvg(session.totalCalls, opts.maxCalls, callLevel));
+    metricsRow.appendChild(callCell);
+
+    // 格子 B：合格判定（下限从严）与从紧轮次
+    const roundCell = document.createElement("div");
+    roundCell.className = "metric-item";
+    const roundLevel =
+      session.strictTurns >= opts.dangerTurns
+        ? "danger"
+        : session.strictTurns >= opts.warnTurns
+          ? "warn"
+          : st.meetsLocalThreshold
+            ? "qualified"
+            : "normal";
+    const roundHead = document.createElement("div");
+    roundHead.className = "metric-head";
+    roundHead.textContent = "本地可见消息与完成回合";
+    const roundMain = document.createElement("div");
+    roundMain.className = "metric-main";
+    roundMain.textContent =
+      "用户消息 " +
+      session.userTurns +
+      "/" +
+      opts.minUserTurns +
+      " 条 · 完成 " +
+      session.conservativeRounds +
+      "/" +
+      opts.minQualifyRounds +
+      " 回合";
+    if (session.kind === "background_memory") {
+      roundMain.textContent = session.countSource === "unverified" ? "历史消息与回合待核对" : "任务消息 " + session.userTurns + " 条 · 完成 " + session.conservativeRounds + " 回合";
+    } else if (session.countSource === "unverified") {
+      roundMain.textContent = "历史计数待校正";
+    }
+    const roundSub = document.createElement("div");
+    roundSub.className = "metric-sub";
+    roundSub.textContent =
+      "助手与工具条目：" +
+      session.strictTurns +
+      "/" +
+      opts.warnTurns +
+      "（工具调用 " +
+      session.toolCallCount +
+      " 次）";
+    if (session.countSource === "unverified") roundSub.textContent = "缺少按当前提供商区分的完整消息记录";
+    roundCell.appendChild(roundHead);
+    roundCell.appendChild(roundMain);
+    roundCell.appendChild(roundSub);
+    const countNote = document.createElement("div");
+    countNote.className = "metric-sub";
+    countNote.textContent = session.countSource === "client_history" ? "来源：客户端记录" : "来源：网关可见上下文";
+    roundCell.appendChild(countNote);
+    roundCell.appendChild(UI.buildMiniMeterSvg(session.countSource === "unverified" ? 0 : session.strictTurns, opts.warnTurns, roundLevel));
+    metricsRow.appendChild(roundCell);
+
+    // 格子 C：输入上下文体积（180K 预警 / 250K 硬上限）
+    const tokCell = document.createElement("div");
+    tokCell.className = "metric-item";
+    const tokLevel =
+      session.inputTokens >= opts.dangerTokens
+        ? "danger"
+        : session.inputTokens >= opts.warnTokens
+          ? "warn"
+          : "normal";
+    const tokHead = document.createElement("div");
+    tokHead.className = "metric-head";
+    tokHead.textContent = "输入上下文峰值（预警 " + UI.formatTokens(opts.warnTokens) + "）";
+    const tokMain = document.createElement("div");
+    tokMain.className = "metric-main";
+    tokMain.textContent = UI.formatTokens(session.inputTokens) + " / " + UI.formatTokens(opts.maxTokens);
+    const tokSub = document.createElement("div");
+    tokSub.className = "metric-sub";
+    const srcLabel =
+      session.tokenSource === "actual"
+        ? "上游 usage 精确值"
+        : session.tokenSource === "calibrated"
+          ? "usage 基准 + 新增估算"
+          : "请求体积保守估算";
+    tokSub.textContent = srcLabel + " · 累计输出 " + UI.formatTokens(session.outputTokensTotal);
+    tokCell.appendChild(tokHead);
+    tokCell.appendChild(tokMain);
+    tokCell.appendChild(tokSub);
+    tokCell.appendChild(UI.buildMiniMeterSvg(session.inputTokens, opts.maxTokens, tokLevel));
+    metricsRow.appendChild(tokCell);
+
+    card.appendChild(metricsRow);
+
+    // 4. 若合并了内部子代理，展示子代理明细并支持一键拆回独立窗口
+    if (Array.isArray(session.subagents) && session.subagents.length > 0) {
+      const subBox = document.createElement("div");
+      subBox.className = "subagent-box";
+      for (const sub of session.subagents) {
+        const row = document.createElement("div");
+        row.className = "subagent-row";
+        const info = document.createElement("span");
+        info.textContent =
+          "已并入子代理 #" +
+          (sub.shortId || sub.id.slice(-8)) +
+          "「" +
+          sub.title +
+          "」：消耗 " +
+          sub.calls +
+          " 次请求尝试";
+        const splitBtn = document.createElement("button");
+        splitBtn.type = "button";
+        splitBtn.className = "btn btn-small";
+        splitBtn.textContent = "拆分为独立窗口";
+        splitBtn.addEventListener("click", function () {
+          const nextSplits = Array.from(new Set([].concat(userOptions.splitSessionIds || [], [sub.id])));
+          const nextMap = Object.assign({}, userOptions.mergeSessionMap || {});
+          delete nextMap[sub.id];
+          persistOptionsAndRender({
+            splitSessionIds: nextSplits,
+            mergeSessionMap: nextMap
+          });
+        });
+        row.appendChild(info);
+        row.appendChild(splitBtn);
+        subBox.appendChild(row);
+      }
+      card.appendChild(subBox);
+    }
+
+    // 5. 会话级避坑雷达告警条目
+    if (Array.isArray(session.alerts) && session.alerts.length > 0) {
+      const stack = document.createElement("div");
+      stack.className = "alert-stack";
+      for (const al of session.alerts) {
+        const item = document.createElement("div");
+        item.className = "session-alert";
+        item.setAttribute("data-level", al.level || "warn");
+        const strong = document.createElement("strong");
+        strong.textContent = al.title + "：";
+        const text = document.createElement("span");
+        text.textContent = al.message;
+        item.appendChild(strong);
+        item.appendChild(text);
+        stack.appendChild(item);
+      }
+      card.appendChild(stack);
+    }
+
+    return card;
+  }
+
+  function renderArchivedTable(archivedList, options) {
+    const container = el("archivedContainer");
+    container.textContent = "";
+    el("archivedCountLabel").textContent = archivedList.length + " 条归档";
+
+    if (archivedList.length === 0) {
+      const note = document.createElement("div");
+      note.className = "session-meta";
+      note.textContent = "暂无已归档会话。写完 HANDOFF.md 交接后的旧窗口可点击「归档本地记录」收纳到这里。";
+      container.appendChild(note);
+      return;
+    }
+
+    const table = document.createElement("table");
+    table.className = "archive-table";
+    const thead = document.createElement("thead");
+    const headRow = document.createElement("tr");
+    ["会话标题", "本地状态", "请求尝试", "用户消息 / 完成回合", "峰值上下文", "最后活跃", "操作"].forEach(function (h) {
+      const th = document.createElement("th");
+      th.textContent = h;
+      headRow.appendChild(th);
+    });
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+    for (const s of archivedList) {
+      const tr = document.createElement("tr");
+      const cells = [
+        s.title + " (#" + (s.shortId || s.id.slice(-6)) + ")",
+        s.status.badgeText,
+        s.totalCalls + " / " + options.maxCalls,
+        s.countSource === "unverified" ? "消息与回合待核对" : s.userTurns + " 条 / " + s.conservativeRounds + " 回合",
+        UI.formatTokens(s.inputTokens),
+        UI.formatRelativeTime(s.lastActivityAt)
+      ];
+      cells.forEach(function (val) {
+        const td = document.createElement("td");
+        td.textContent = val;
+        tr.appendChild(td);
+      });
+
+      const actTd = document.createElement("td");
+      const restoreBtn = document.createElement("button");
+      restoreBtn.type = "button";
+      restoreBtn.className = "btn btn-small";
+      restoreBtn.textContent = "移回未归档区";
+      restoreBtn.addEventListener("click", function () {
+        const nextArchived = (userOptions.archivedSessions || []).filter(function (id) {
+          return id !== s.id;
+        });
+        persistOptionsAndRender({ archivedSessions: nextArchived });
+      });
+      actTd.appendChild(restoreBtn);
+      tr.appendChild(actTd);
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    container.appendChild(table);
+  }
+
+  function renderDashboard() {
+    const vm = UI.projectViewModelWithOptions(rawSnapshot, userOptions);
+
+    el("providerModelTag").textContent =
+      "只读旁路监控 · " + vm.options.providerId + " / " + vm.options.targetModel;
+    el("syncTimeLabel").textContent = rawSnapshot
+      ? "实时同步 · " + UI.formatRelativeTime(rawSnapshot.generatedAt)
+      : "就绪 · 等待首个请求流经网关";
+
+    el("statTodayTotal").textContent = String(vm.summary.todayTotal);
+    el("statTodayReady").textContent = String(vm.summary.todayReady);
+    el("localThresholdNote").textContent = "用户消息 ≥" + vm.options.minUserTurns + " 条且完成回合 ≥" + vm.options.minQualifyRounds;
+    el("statRunning").textContent = String(vm.summary.runningCount);
+    el("statRescueCount").textContent = String(vm.summary.rescueCount);
+    el("statAlertCount").textContent = String(vm.summary.alertCount);
+
+    renderBanners(vm);
+
+    const activeContainer = el("activeSessionList");
+    activeContainer.textContent = "";
+    el("activeCountLabel").textContent = vm.activeSessions.length + " 条未归档 · " + vm.summary.runningCount + " 条待响应";
+
+    if (vm.activeSessions.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty-box";
+      const title = document.createElement("h3");
+      title.className = "empty-title";
+      title.textContent = "暂无未归档的用户会话";
+      const desc = document.createElement("p");
+      desc.className = "empty-desc";
+      desc.textContent =
+        "打开 Windows Codex 桌面版并通过 Magpie 网关向 " +
+        vm.options.providerId +
+        "（" +
+        vm.options.targetModel +
+        "）发送任务后，这里会显示本地消息计数、请求预算和上下文提醒。";
+      empty.appendChild(title);
+      empty.appendChild(desc);
+      activeContainer.appendChild(empty);
+    } else {
+      for (const session of vm.activeSessions) {
+        activeContainer.appendChild(buildSessionCard(session, vm, vm.activeSessions));
+      }
+    }
+
+    const backgroundContainer = el("backgroundSessionList");
+    backgroundContainer.textContent = "";
+    el("backgroundCountLabel").textContent = vm.backgroundSessions.length + " 条未归档";
+    el("backgroundSection").classList.toggle("hidden", vm.backgroundSessions.length === 0);
+    for (const session of vm.backgroundSessions) backgroundContainer.appendChild(buildSessionCard(session, vm, []));
+    renderArchivedTable(vm.archivedSessions, vm.options);
+  }
+
+  function bindEvents() {
+    el("btnCopyWriteHandoff").addEventListener("click", async function () {
+      const res = await UI.copyTextSafe(UI.TEMPLATES.writeHandoff);
+      showCopyFeedback("催写 5 小节 HANDOFF.md 收尾指令", res);
+    });
+
+    el("btnCopyResumeHandoff").addEventListener("click", async function () {
+      const res = await UI.copyTextSafe(UI.TEMPLATES.resumeHandoff);
+      showCopyFeedback("新窗口首句「阅读 HANDOFF.md 继续执行」", res);
+    });
+
+    el("btnCopyAgentsMd").addEventListener("click", async function () {
+      const res = await UI.copyTextSafe(UI.TEMPLATES.agentsMd);
+      showCopyFeedback("开发与交接规范", res);
+    });
+
+    el("btnToggleSettings").addEventListener("click", function () {
+      const drawer = el("settingsDrawer");
+      const willOpen = drawer.classList.contains("hidden");
+      if (willOpen) {
+        populateSettingsForm(UI.projectViewModelWithOptions(rawSnapshot, userOptions).options);
+        drawer.classList.remove("hidden");
+      } else {
+        drawer.classList.add("hidden");
+      }
+    });
+
+    el("btnSaveSettings").addEventListener("click", async function () {
+      await persistOptionsAndRender({
+        providerId: el("optProviderId").value.trim() || "pirten",
+        targetModel: el("optTargetModel").value.trim() || "gpt-6.3-astra",
+        warnCalls: Number(el("optWarnCalls").value) || 78,
+        warnTurns: Number(el("optWarnTurns").value) || 78,
+        warnTokens: Number(el("optWarnTokens").value) || 180000,
+        minQualifyRounds: Number(el("optMinQualifyRounds").value) || 15,
+        idleRescueMinutes: Number(el("optIdleRescueMinutes").value) || 15,
+        desktopNotifications: el("optDesktopNotifications").checked,
+        autoMergeSubagents: el("optAutoMergeSubagents").checked
+      });
+      el("settingsDrawer").classList.add("hidden");
+    });
+
+    el("btnResetSettings").addEventListener("click", async function () {
+      const resetPatch = {
+        providerId: "pirten",
+        targetModel: "gpt-6.3-astra",
+        warnCalls: 78,
+        dangerCalls: 88,
+        maxCalls: 100,
+        warnTurns: 78,
+        dangerTurns: 85,
+        minUserTurns: 2,
+        minQualifyRounds: 15,
+        warnTokens: 180000,
+        dangerTokens: 200000,
+        maxTokens: 250000,
+        idleRescueMinutes: 15,
+        desktopNotifications: true,
+        autoMergeSubagents: true
+      };
+      populateSettingsForm(resetPatch);
+      await persistOptionsAndRender(resetPatch);
+    });
+
+    let clearConfirmPending = false;
+    let clearConfirmTimer = null;
+    el("btnClearHistory").addEventListener("click", async function () {
+      const btn = el("btnClearHistory");
+      if (!clearConfirmPending) {
+        clearConfirmPending = true;
+        btn.textContent = "再次点击确认清空";
+        clearConfirmTimer = setTimeout(function () {
+          clearConfirmPending = false;
+          btn.textContent = "清空本地记录";
+        }, 4000);
+        return;
+      }
+      clearConfirmPending = false;
+      if (clearConfirmTimer) clearTimeout(clearConfirmTimer);
+      btn.textContent = "清空本地记录";
+      await persistOptionsAndRender({
+        clearBeforeTimestamp: Date.now(),
+        archivedSessions: [],
+        splitSessionIds: [],
+        mergeSessionMap: {}
+      });
+    });
+  }
+
+  bindEvents();
+  renderDashboard();
+
+  UI.initMagpieBridge(function (savedOpts) {
+    userOptions = Object.assign({}, userOptions, savedOpts);
+    renderDashboard();
+  });
+
+  UI.startSnapshotPolling(function (freshData) {
+    rawSnapshot = freshData;
+    renderDashboard();
+  }, 2500);
+})();
