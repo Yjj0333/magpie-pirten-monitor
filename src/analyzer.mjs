@@ -25,6 +25,7 @@ export const DEFAULT_OPTIONS = Object.freeze({
   maxTokens: 250000,
   idleRescueMinutes: 15,
   desktopNotifications: true,
+  notificationSound: true,
   autoMergeSubagents: true,
   pirtenRedactionEnabled: true,
   redactProviders: ["pirten"]
@@ -50,6 +51,7 @@ export function normalizeOptions(raw = {}) {
     maxTokens: num(raw.maxTokens, DEFAULT_OPTIONS.maxTokens, 1000),
     idleRescueMinutes: num(raw.idleRescueMinutes, DEFAULT_OPTIONS.idleRescueMinutes, 1),
     desktopNotifications: raw.desktopNotifications !== false,
+    notificationSound: raw.notificationSound !== false,
     autoMergeSubagents: raw.autoMergeSubagents !== false,
     pirtenRedactionEnabled: raw.pirtenRedactionEnabled !== false,
     redactProviders: normalizeRedactProviders(raw.redactProviders),
@@ -1580,6 +1582,7 @@ export function buildDashboardViewModel(state, rawOptions = {}, now = Date.now()
       maxTokens: opts.maxTokens,
       idleRescueMinutes: opts.idleRescueMinutes,
       desktopNotifications: opts.desktopNotifications,
+      notificationSound: opts.notificationSound,
       autoMergeSubagents: opts.autoMergeSubagents,
       pirtenRedactionEnabled: opts.pirtenRedactionEnabled,
       redactProviders: opts.redactProviders.slice()

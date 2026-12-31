@@ -180,7 +180,7 @@ test("端到端：快照带请求预览（脱敏后/隐藏原值），state.json
   assert.match(snap2, /"lastRequest":null/);
 });
 
-test("多次请求保留历史供下拉选择：最新在前、上限封顶、不落盘", async (t) => {
+test("多次命中脱敏的请求保留历史供下拉选择：最新在前、上限封顶、未命中请求不占额度、不落盘", async (t) => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-pirten-req-history-"));
   t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
   let tick = 1_700_000_000_000;
@@ -192,13 +192,21 @@ test("多次请求保留历史供下拉选择：最新在前、上限封顶、�
   });
   t.after(() => rt.dispose());
 
+  const hitBody = (i) => ({
+    model: "pirten/gpt-6.3-astra",
+    input: [
+      { role: "user", content: "第 " + i + " 条命中消息" },
+      { role: "user", content: "Authorization: Bearer " + sample }
+    ]
+  });
   for (let i = 0; i < REQUEST_PREVIEW_HISTORY_LIMIT + 2; i++) {
-    await rt.onRequest(
-      { model: "pirten/gpt-6.3-astra", input: [{ role: "user", content: "第 " + i + " 条普通消息" }] },
-      { session: "sess_hist", provider: "pirten", model: "pirten/gpt-6.3-astra" }
-    );
+    await rt.onRequest(hitBody(i), { session: "sess_hist", provider: "pirten", model: "pirten/gpt-6.3-astra" });
   }
-  await rt.onRequest(secretBody(), { session: "sess_hist", provider: "pirten", model: "pirten/gpt-6.3-astra" });
+  // 最后再发一条未命中脱敏的请求：它不应占用历史额度
+  await rt.onRequest(
+    { model: "pirten/gpt-6.3-astra", input: [{ role: "user", content: "未命中的普通消息" }] },
+    { session: "sess_hist", provider: "pirten", model: "pirten/gpt-6.3-astra" }
+  );
 
   const sandboxWindow = {};
   sandboxWindow.window = sandboxWindow;
@@ -210,13 +218,18 @@ test("多次请求保留历史供下拉选择：最新在前、上限封顶、�
 
   assert.equal(snap.recentRequests.length, REQUEST_PREVIEW_HISTORY_LIMIT);
   assert.equal(snap.lastRequest.id, snap.recentRequests[0].id);
-  assert.equal(snap.recentRequests[0].changed, true);
+  assert.ok(snap.recentRequests.every((r) => r.changed === true && Number(r.redactedTotal) > 0));
   const ids = snap.recentRequests.map((r) => r.id);
   assert.equal(new Set(ids).size, ids.length);
   assert.ok(Number(ids[0].split("-").pop()) > Number(ids[1].split("-").pop()));
   assert.doesNotMatch(snapText, /synthetic-only/);
-  // 最旧的三条已被挤出：现在最旧的是第 3 条普通消息
-  assert.equal(snapText.includes("第 0 条普通消息"), false);
+  // 只看请求列表与字符串池：会话标题仍会取自最近一条用户消息，不属于请求预览
+  const requestsJson = JSON.stringify({ requests: snap.recentRequests, strings: snap.requestStrings });
+  // 未命中脱敏的请求不进列表
+  assert.equal(requestsJson.includes("未命中的普通消息"), false);
+  // 最旧的两条命中请求已被挤出
+  assert.equal(requestsJson.includes("第 0 条命中消息"), false);
+  assert.equal(requestsJson.includes("第 1 条命中消息"), false);
 
   const stateText = fs.readFileSync(path.join(tempRoot, "data", "state.json"), "utf8");
   const stateOnDisk = JSON.parse(stateText);
@@ -227,10 +240,44 @@ test("多次请求保留历史供下拉选择：最新在前、上限封顶、�
   const projected = sandboxWindow.PirtenSharedUI.projectViewModelWithOptions(snap, {});
   assert.equal(projected.recentRequests.length, REQUEST_PREVIEW_HISTORY_LIMIT);
   assert.equal(projected.lastRequest.id, projected.recentRequests[0].id);
-  assert.equal(projected.recentRequests[0].items.length, 5);
+  assert.equal(projected.recentRequests[0].items.length, 2);
   assert.ok(projected.recentRequests[0].items.some((it) => /\[REDACTED_/.test(it.afterText)));
   assert.ok(projected.recentRequests[0].items.some((it) => /\[HIDDEN_/.test(it.beforeText)));
-  assert.equal(projected.recentRequests[projected.recentRequests.length - 1].items[0].afterText, "第 3 条普通消息");
+  assert.equal(projected.recentRequests[projected.recentRequests.length - 1].items[0].afterText, "第 2 条命中消息");
+});
+
+test("请求数据对比只列出命中脱敏的请求：未命中的请求不进列表，但统计照常累计", async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-pirten-req-hits-only-"));
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+  const rt = createPirtenHooksRuntime({ rootDir: tempRoot, disableBackgroundTick: true, notifyTransport: () => {} });
+  t.after(() => rt.dispose());
+
+  const ctx = { session: "sess_hits", provider: "pirten", model: "pirten/gpt-6.3-astra" };
+  await rt.onRequest({ model: "pirten/gpt-6.3-astra", input: [{ role: "user", content: "第一条普通消息" }] }, ctx);
+  await rt.onRequest(secretBody(), ctx);
+  await rt.onRequest({ model: "pirten/gpt-6.3-astra", input: [{ role: "user", content: "第二条普通消息" }] }, ctx);
+
+  const snapText = fs.readFileSync(path.join(tempRoot, "ui", "live-state.js"), "utf8");
+  const sandboxWindow = {};
+  sandboxWindow.window = sandboxWindow;
+  vm.createContext(sandboxWindow);
+  vm.runInContext(snapText, sandboxWindow);
+  vm.runInContext(fs.readFileSync(path.join(PROJECT_ROOT, "ui", "shared-ui.js"), "utf8"), sandboxWindow);
+  const snap = sandboxWindow.__PIRTEN_LIVE_STATE__;
+
+  assert.equal(snap.recentRequests.length, 1);
+  assert.equal(snap.recentRequests[0].changed, true);
+  assert.ok(Number(snap.recentRequests[0].redactedTotal) > 0);
+  assert.equal(snap.lastRequest.id, snap.recentRequests[0].id);
+  // 未命中脱敏的请求只出现在会话标题里，不进请求列表与字符串池
+  const requestsJson = JSON.stringify({ requests: snap.recentRequests, strings: snap.requestStrings });
+  assert.equal(requestsJson.includes("第一条普通消息"), false);
+  assert.equal(requestsJson.includes("第二条普通消息"), false);
+  assert.doesNotMatch(snapText, /synthetic-only/);
+
+  // 未命中的请求仍然计入脱敏统计
+  assert.equal(rt.state.redaction.checkedRequests, 3);
+  assert.equal(rt.state.redaction.redactedRequests, 1);
 });
 
 test("快照字符串池跨请求去重：相同内容只存一份", async (t) => {
@@ -240,12 +287,21 @@ test("快照字符串池跨请求去重：相同内容只存一份", async (t) =
   t.after(() => rt.dispose());
   const marker = "SHARED-MARKER-9f3a-";
   const longMarker = marker.repeat(20);
-  const body = { model: "pirten/gpt-6.3-astra", instructions: longMarker, input: [{ role: "user", content: marker + "hello" }] };
+  // 两条请求都带同一段共享长指令 + 同一段用户消息，并且都命中脱敏（因此两条都会进列表）
+  const body = {
+    model: "pirten/gpt-6.3-astra",
+    instructions: longMarker,
+    input: [
+      { role: "user", content: marker + "hello" },
+      { role: "user", content: "Authorization: Bearer " + sample }
+    ]
+  };
   await rt.onRequest(body, { session: "pool", provider: "pirten", model: "pirten/gpt-6.3-astra" });
   await rt.onRequest(body, { session: "pool", provider: "pirten", model: "pirten/gpt-6.3-astra" });
 
   const snapText = fs.readFileSync(path.join(tempRoot, "ui", "live-state.js"), "utf8");
   assert.equal(snapText.split(longMarker).length - 1, 1);
+  assert.doesNotMatch(snapText, /synthetic-only/);
   const sandboxWindow = {};
   sandboxWindow.window = sandboxWindow;
   vm.createContext(sandboxWindow);
@@ -309,6 +365,14 @@ test("面板结构：左右并排对比、请求下拉条、脱敏占位符标�
   assert.match(app, /buildRequestCell\("before"/);
   assert.match(app, /buildRequestCell\("after"/);
   assert.doesNotMatch(app, /requestViewMode|btnReqViewAfter|btnReqViewBefore/);
+  // 前端同样只列出命中脱敏的请求（防御旧快照里混入未命中的请求）
+  assert.match(app, /redactedTotal/);
+  assert.match(app, /只列出命中脱敏的请求/);
+
+  // 设置抽屉里除了桌面弹窗开关，还有独立的提示音开关
+  assert.match(html, /id="optNotificationSound"/);
+  assert.match(html, /提示音/);
+  assert.match(app, /optNotificationSound/);
 
   const css = fs.readFileSync(path.join(PROJECT_ROOT, "ui", "styles.css"), "utf8");
   const at = css.indexOf(".req-redacted-token");

@@ -227,6 +227,8 @@
     el("optMinQualifyRounds").value = opts.minQualifyRounds;
     el("optIdleRescueMinutes").value = opts.idleRescueMinutes;
     el("optDesktopNotifications").checked = opts.desktopNotifications !== false;
+    const soundBox = el("optNotificationSound");
+    if (soundBox) soundBox.checked = opts.notificationSound !== false;
     el("optAutoMergeSubagents").checked = opts.autoMergeSubagents !== false;
     el("optPirtenRedaction").checked = opts.pirtenRedactionEnabled !== false;
     renderRedactProviderList(opts.redactProviders);
@@ -822,8 +824,17 @@
     const redactionEnabled = !vm.redaction || vm.redaction.enabled !== false;
     const redactProviders = vm.redaction && Array.isArray(vm.redaction.providers) ? vm.redaction.providers : [];
     const rawList = Array.isArray(vm.recentRequests) ? vm.recentRequests : [];
+    // 只列出命中脱敏的请求：未命中的请求（无任何敏感凭据）不进列表，
+    // 这样 15 条历史额度不会被无命中的请求占满。旧快照缺少标记时保留，避免误删。
+    const isRedactedHit = function (it) {
+      if (!it || !Array.isArray(it.items)) return false;
+      if (Number(it.redactedTotal) > 0) return true;
+      if (it.changed === true) return true;
+      if (it.changed === false) return false;
+      return true;
+    };
     const baseList = (rawList.length > 0 ? rawList : (vm.lastRequest ? [vm.lastRequest] : []))
-      .filter(function (it) { return it && Array.isArray(it.items); });
+      .filter(isRedactedHit);
     const entries = baseList.map(function (it, idx) {
       const id = typeof it.id === "string" && it.id ? it.id : "req-" + String(it.capturedAt || 0) + "-" + idx;
       return { id: id, item: it };
@@ -858,10 +869,10 @@
       }
       requestRenderKey = "__empty__";
       selectedRequestId = null;
-      meta.textContent = "尚无请求预览";
+      meta.textContent = "尚无命中脱敏的请求";
       hint.textContent = redactProviders.length === 0
         ? "还没有勾选任何要脱敏的供应商，所以不会生成请求预览。请在「发前脱敏」状态条里勾选要脱敏的供应商，再发送一条该供应商的请求。"
-        : "发送一条 " + redactProviders.join(" / ") + " 的请求后，这里会左右并排显示它的内容：左侧为原始请求（敏感值已隐藏），右侧为实际发出的内容；默认折叠系统指令、每段只显示前 3 行，点「展开全文」或「全部展开」可看完整内容；最多保留最近 15 条，可在右上角下拉条切换。";
+        : "这里只列出命中脱敏的请求（未发现敏感凭据的请求不进列表）。发送一条 " + redactProviders.join(" / ") + " 的、含敏感凭据的请求后，这里会左右并排显示它的内容：左侧为原始请求（敏感值已隐藏），右侧为实际发出的内容；默认折叠系统指令、每段只显示前 3 行，点「展开全文」或「全部展开」可看完整内容；最多保留最近 15 条命中脱敏的请求，可在右上角下拉条切换。";
       itemsBox.textContent = "";
       return;
     }
@@ -1103,6 +1114,7 @@
         minQualifyRounds: Number(el("optMinQualifyRounds").value) || 15,
         idleRescueMinutes: Number(el("optIdleRescueMinutes").value) || 15,
         desktopNotifications: el("optDesktopNotifications").checked,
+        notificationSound: (el("optNotificationSound") || { checked: true }).checked,
         autoMergeSubagents: el("optAutoMergeSubagents").checked,
         pirtenRedactionEnabled: el("optPirtenRedaction").checked,
         redactProviders: collectSelectedRedactProviders()

@@ -44,6 +44,7 @@
     maxTokens: 250000,
     idleRescueMinutes: 15,
     desktopNotifications: true,
+    notificationSound: true,
     autoMergeSubagents: true,
     pirtenRedactionEnabled: true,
     redactProviders: ["pirten"],

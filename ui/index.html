@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Pirten 开发者计划监控台</title>
-    <link rel="stylesheet" href="./styles.css?v=20261231b" />
+    <link rel="stylesheet" href="./styles.css?v=20261231c" />
   </head>
   <body>
     <main class="page-shell">
@@ -71,6 +71,10 @@
           <label>
             <input type="checkbox" id="optDesktopNotifications" />
             开启 Windows 系统桌面弹窗提醒（78条目 / 180K / 重要风险时触发）
+          </label>
+          <label>
+            <input type="checkbox" id="optNotificationSound" />
+            同时播放提示音（系统提示音两声；弹窗被系统拦截时也能听到）
           </label>
           <label>
             <input type="checkbox" id="optAutoMergeSubagents" />
@@ -199,7 +203,7 @@
 
     <script src="_magpie/bridge.js"></script>
     <script src="./live-state.js"></script>
-    <script src="./shared-ui.js?v=20261231b"></script>
-    <script src="./app.js?v=20261231b"></script>
+    <script src="./shared-ui.js?v=20261231c"></script>
+    <script src="./app.js?v=20261231c"></script>
   </body>
 </html>

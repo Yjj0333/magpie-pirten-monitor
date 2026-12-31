@@ -6,6 +6,7 @@
  * - 任何内部异常全部就地吞掉降级，确保对 Codex -> Magpie -> Pirten 主链路零干扰
  */
 
+import path from "node:path";
 import {
   normalizeOptions,
   recordGatewayRequest,
@@ -21,26 +22,47 @@ import {
 import { dispatchDesktopNotifications } from "./src/notifier.mjs";
 
 export const REQUEST_PREVIEW_HISTORY_LIMIT = 15;
+// 这些提醒键在插件宿主每次启动后允许对「仍未归档且仍超线」的会话再提醒一次，
+// 否则历史上已经消耗过提醒键的会话在打开开关后永远不会再响。
+const REARMABLE_NOTIFY_KEYS = ["HANDOFF_WARN", "LIMIT_DANGER"];
 
 export function createPirtenHooksRuntime(config = {}) {
   const rootDir = config.rootDir || PLUGIN_ROOT;
   const clock = typeof config.now === "function" ? config.now : () => Date.now();
   const notifyTransport = config.notifyTransport;
   const disableBackgroundTick = Boolean(config.disableBackgroundTick);
+  const rearmThresholdNotifications = config.rearmThresholdNotifications !== false;
+  const notifyLogFile = config.notifyLogFile === false ? "" : path.join(rootDir, "data", "notify.log");
 
   let latestOptions = normalizeOptions(config.initialOptions || {});
   const state = loadPersistedState(rootDir, clock());
   const ctxRequestMap = new WeakMap();
-  // 最近若干次 pirten 请求的可视化预览（仅存内存、只写进 ui/live-state.js 快照，不写 state.json）
-  // 最新的一条排在最前面；超出上限时丢弃最旧的。
+  // 最近若干次「命中脱敏」的请求可视化预览（仅存内存、只写进 ui/live-state.js 快照，不写 state.json）
+  // 最新的一条排在最前面；超出上限时丢弃最旧的。未命中脱敏的请求不进列表，避免把 15 条额度浪费在无命中的请求上。
   const recentRequestPreviews = [];
   let previewSeq = 0;
+  let thresholdKeysRearmed = false;
 
   function writeSnapshot(opts, now) {
     return persistStateAndSnapshot(state, opts, rootDir, now, {
       lastRequest: recentRequestPreviews[0] || null,
       recentRequests: recentRequestPreviews
     });
+  }
+
+  // 插件宿主每次启动后只做一次：把未归档会话上已经用掉的交接提醒键清掉，
+  // 这样「已超线但仍在跑」的会话在下一条请求时还能再提醒一次（配合提示音更不容易漏）。
+  function rearmThresholdNotificationsOnce(opts) {
+    if (thresholdKeysRearmed) return;
+    thresholdKeysRearmed = true;
+    if (!rearmThresholdNotifications || opts.desktopNotifications === false) return;
+    const archivedSet = new Set(Array.isArray(opts.archivedSessions) ? opts.archivedSessions : []);
+    for (const session of Object.values(state.sessions || {})) {
+      if (!session || session.provider !== opts.providerId) continue;
+      if (session.archived || archivedSet.has(session.id)) continue;
+      if (!Array.isArray(session.notifiedKeys)) continue;
+      session.notifiedKeys = session.notifiedKeys.filter((key) => !REARMABLE_NOTIFY_KEYS.includes(key));
+    }
   }
 
   // 启动时立即生成一份最新前端快照，确保刚打开 Magpie 面板就有初始状态可读
@@ -73,10 +95,20 @@ export function createPirtenHooksRuntime(config = {}) {
     return latestOptions;
   }
 
+  function notifyOptions(opts) {
+    return {
+      desktopNotifications: opts.desktopNotifications,
+      notificationSound: opts.notificationSound,
+      logFile: notifyLogFile,
+      customTransport: notifyTransport
+    };
+  }
+
   async function onRequest(body, ctx) {
     try {
       const now = clock();
       const opts = syncOptionsFromCtx(ctx);
+      rearmThresholdNotificationsOnce(opts);
       const res = recordGatewayRequest(state, body, ctx, opts, now);
       if (res.tracked && res.requestId && ctx && typeof ctx === "object") {
         ctxRequestMap.set(ctx, res.requestId);
@@ -84,7 +116,8 @@ export function createPirtenHooksRuntime(config = {}) {
       // 网关中间件之前先预演一次同规则脱敏，只记录“是否/会脱敏几处”用于面板可视化。
       // 与中间件一致：只对 options.redactProviders 里勾选的供应商预演（默认仅 pirten），不随 providerId 变化。
       const redactionPreview = recordRedactionPreview(state, body, ctx, opts, now);
-      if (redactionPreview && redactionPreview.requestPreview) {
+      // 只有真正命中脱敏的请求才进「请求数据对比」列表；未命中的请求只更新状态条统计。
+      if (redactionPreview && redactionPreview.requestPreview && redactionPreview.changed === true) {
         const preview = redactionPreview.requestPreview;
         previewSeq += 1;
         preview.id = now + "-" + previewSeq;
@@ -97,10 +130,7 @@ export function createPirtenHooksRuntime(config = {}) {
         writeSnapshot(opts, now);
       }
       if (res.tracked) {
-        dispatchDesktopNotifications(res.notifications, {
-          desktopNotifications: opts.desktopNotifications,
-          customTransport: notifyTransport
-        });
+        dispatchDesktopNotifications(res.notifications, notifyOptions(opts));
       }
     } catch {
       // 严守零干扰原则：钩子内部任何异常绝不向外抛出
@@ -118,10 +148,7 @@ export function createPirtenHooksRuntime(config = {}) {
       const res = recordGatewayResponse(state, reply, ctx, opts, now, boundReqId);
       if (res.tracked) {
         writeSnapshot(opts, now);
-        dispatchDesktopNotifications(res.notifications, {
-          desktopNotifications: opts.desktopNotifications,
-          customTransport: notifyTransport
-        });
+        dispatchDesktopNotifications(res.notifications, notifyOptions(opts));
       }
     } catch {
       // 严守零干扰原则
