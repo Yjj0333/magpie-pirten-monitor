@@ -58,7 +58,7 @@ export function createPirtenHooksRuntime(config = {}) {
     if (!rearmThresholdNotifications || opts.desktopNotifications === false) return;
     const archivedSet = new Set(Array.isArray(opts.archivedSessions) ? opts.archivedSessions : []);
     for (const session of Object.values(state.sessions || {})) {
-      if (!session || session.provider !== opts.providerId) continue;
+      if (!session || !opts.monitorProviders.includes(session.provider)) continue;
       if (session.archived || archivedSet.has(session.id)) continue;
       if (!Array.isArray(session.notifiedKeys)) continue;
       session.notifiedKeys = session.notifiedKeys.filter((key) => !REARMABLE_NOTIFY_KEYS.includes(key));

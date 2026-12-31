@@ -31,6 +31,7 @@
 
   const DEFAULT_OPTS = {
     providerId: "pirten",
+    monitorProviders: ["pirten"],
     targetModel: "gpt-6.3-astra",
     warnCalls: 78,
     dangerCalls: 88,
@@ -68,6 +69,20 @@
     return out;
   }
 
+  function normalizeMonitorList(value, fallbackProvider) {
+    const fallback = String(fallbackProvider || "pirten").trim().toLowerCase() || "pirten";
+    const source = Array.isArray(value) ? value : [fallback];
+    const seen = new Set();
+    const out = [];
+    for (const item of source) {
+      const id = typeof item === "string" ? item.trim().toLowerCase() : "";
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+    return out.length > 0 ? out : [fallback];
+  }
+
   function normalizeUiOptions(raw) {
     const opts = Object.assign({}, DEFAULT_OPTS, raw || {});
     for (const key of ["warnCalls", "dangerCalls", "maxCalls", "warnTurns", "dangerTurns", "minUserTurns", "minQualifyRounds", "warnTokens", "dangerTokens", "maxTokens", "idleRescueMinutes"]) {
@@ -76,6 +91,7 @@
       opts[key] = Number.isFinite(value) && value >= minimum ? value : DEFAULT_OPTS[key];
     }
     opts.providerId = String(opts.providerId || "pirten").trim().toLowerCase() || "pirten";
+    opts.monitorProviders = normalizeMonitorList(opts.monitorProviders, opts.providerId);
     opts.redactProviders = normalizeRedactList(opts.redactProviders);
     opts.warnCalls = Math.min(opts.warnCalls, opts.maxCalls);
     opts.dangerCalls = Math.min(opts.maxCalls, Math.max(opts.dangerCalls, opts.warnCalls));
@@ -207,7 +223,13 @@ function evaluateSessionStatus(session, options = {}, now = Date.now()) {
 
 
   function projectViewModelWithOptions(rawVm, rawOpts) {
-    const opts = normalizeUiOptions(Object.assign({}, rawVm && rawVm.options || {}, rawOpts || {}));
+    const mergedOptions = Object.assign({}, rawVm && rawVm.options || {}, rawOpts || {});
+    // 兼容旧版只保存 providerId 的配置：它优先于快照里的新多选字段，避免旧设置被默认 pirten 覆盖。
+    if (Object.prototype.hasOwnProperty.call(rawOpts || {}, "providerId") &&
+        !Object.prototype.hasOwnProperty.call(rawOpts || {}, "monitorProviders")) {
+      mergedOptions.monitorProviders = [rawOpts.providerId];
+    }
+    const opts = normalizeUiOptions(mergedOptions);
     const now = Date.now();
     const archivedIds = Object.prototype.hasOwnProperty.call(rawOpts || {}, "archivedSessions")
       ? rawOpts.archivedSessions : (rawVm && rawVm.sessions ? rawVm.sessions.filter(s => s.archived) : ((rawVm && rawVm.archivedSessions) || [])).map(s => s.id);
@@ -216,7 +238,7 @@ function evaluateSessionStatus(session, options = {}, now = Date.now()) {
     const seen = new Set();
     const recomputed = [];
     for (const item of sourceList) {
-      if (!item || !item.id || item.provider !== opts.providerId || seen.has(item.id)) continue;
+      if (!item || !item.id || !opts.monitorProviders.includes(item.provider) || seen.has(item.id)) continue;
       seen.add(item.id);
       if (opts.clearBeforeTimestamp > 0 && item.lastActivityAt <= opts.clearBeforeTimestamp && !item.inFlightCount) continue;
       const session = Object.assign({}, item, { archived: archivedSet.has(item.id) });
@@ -287,7 +309,7 @@ function evaluateSessionStatus(session, options = {}, now = Date.now()) {
       recentRequests: recentRequests,
       sessions: sourceList,
       allGlobalAlerts: rawVm && (rawVm.allGlobalAlerts || rawVm.globalAlerts) || [],
-      globalAlerts: (rawVm && (rawVm.allGlobalAlerts || rawVm.globalAlerts) || []).filter(a => a.provider === opts.providerId && !(opts.clearBeforeTimestamp > 0 && a.timestamp <= opts.clearBeforeTimestamp)),
+      globalAlerts: (rawVm && (rawVm.allGlobalAlerts || rawVm.globalAlerts) || []).filter(a => opts.monitorProviders.includes(a.provider) && !(opts.clearBeforeTimestamp > 0 && a.timestamp <= opts.clearBeforeTimestamp)),
       summary: {
         todayTotal: todaySessions.length,
         todayReady: todaySessions.filter(s => s.status.meetsLocalThreshold).length,

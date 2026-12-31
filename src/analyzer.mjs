@@ -12,6 +12,7 @@ import { previewPirtenRedaction, normalizeRedactProviders } from "../pirten.reda
 
 export const DEFAULT_OPTIONS = Object.freeze({
   providerId: "pirten",
+  monitorProviders: ["pirten"],
   targetModel: "gpt-6.3-astra",
   warnCalls: 78,
   dangerCalls: 88,
@@ -31,6 +32,21 @@ export const DEFAULT_OPTIONS = Object.freeze({
   redactProviders: ["pirten"]
 });
 
+export function normalizeMonitorProviders(value, fallbackProvider = "pirten") {
+  const fallback = String(fallbackProvider || "pirten").trim().toLowerCase() || "pirten";
+  const source = Array.isArray(value) ? value : [fallback];
+  const seen = new Set();
+  const out = [];
+  for (const item of source) {
+    const id = typeof item === "string" ? item.trim().toLowerCase() : "";
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  // 监控范围至少保留一个供应商；与允许显式空数组的脱敏范围不同。
+  return out.length > 0 ? out : [fallback];
+}
+
 export function normalizeOptions(raw = {}) {
   const num = (val, fallback, min = 1) => {
     const parsed = Number(val);
@@ -38,6 +54,7 @@ export function normalizeOptions(raw = {}) {
   };
   const opts = {
     providerId: String(raw.providerId ?? DEFAULT_OPTIONS.providerId).trim().toLowerCase() || "pirten",
+    monitorProviders: normalizeMonitorProviders(raw.monitorProviders, raw.providerId ?? DEFAULT_OPTIONS.providerId),
     targetModel: String(raw.targetModel ?? DEFAULT_OPTIONS.targetModel).trim().toLowerCase() || "gpt-6.3-astra",
     warnCalls: num(raw.warnCalls, DEFAULT_OPTIONS.warnCalls),
     dangerCalls: num(raw.dangerCalls, DEFAULT_OPTIONS.dangerCalls),
@@ -411,20 +428,34 @@ export function classifyTrafficRelevance(body = {}, ctx = {}, state, options) {
   const opts = normalizeOptions(options);
   const route = parseModelRoute(body, ctx);
   const explicitKey = extractExplicitSessionKey(body, ctx);
-  const knownRoot = sessionRootForProvider(state || {}, explicitKey, opts.providerId);
+  const monitoredProviders = opts.monitorProviders;
+  const isPirtenTraffic = monitoredProviders.includes(route.provider);
+  let scopeProviderId = isPirtenTraffic ? route.provider : "";
+  let knownRoot = isPirtenTraffic ? sessionRootForProvider(state || {}, explicitKey, route.provider) : "";
+
+  // 未选中当前路由供应商时，只在它属于某个已监控会话的情况下记录“供应商切换”提醒。
+  // 已选中时始终按真实路由供应商记录，保证同一 client ID 在不同供应商下彼此独立。
+  if (!knownRoot) {
+    for (const provider of monitoredProviders) {
+      const candidate = sessionRootForProvider(state || {}, explicitKey, provider);
+      if (!candidate) continue;
+      knownRoot = candidate;
+      if (!scopeProviderId) scopeProviderId = provider;
+      break;
+    }
+  }
   const isKnownPirtenSession = Boolean(knownRoot);
 
   const isAutoReview =
     route.bareModel.includes("codex-auto-review") ||
     route.rawModel.toLowerCase().includes("codex-auto-review");
 
-  const isPirtenTraffic = route.provider === opts.providerId;
-
   return {
     relevant: isPirtenTraffic || isKnownPirtenSession,
     isPirtenTraffic,
     isAutoReview,
     isKnownPirtenSession,
+    scopeProviderId: scopeProviderId || opts.providerId,
     route,
     explicitKey
   };
@@ -955,6 +986,8 @@ export function evaluateSessionStatus(session, options = {}, now = Date.now()) {
 export function recordGatewayRequest(state, body = {}, ctx = {}, rawOptions = {}, now = Date.now()) {
   const opts = normalizeOptions(rawOptions);
   const relevance = classifyTrafficRelevance(body, ctx, state, opts);
+  // 多选监控时，采集归属使用本次请求的真实路由供应商；供应商切换提醒则使用已知会话所属供应商。
+  opts.providerId = relevance.scopeProviderId || opts.providerId;
   const notifications = [];
 
   if (!relevance.relevant) {
@@ -1402,11 +1435,12 @@ function transferPendingRequests(state, from, to, shouldMove) {
  */
 export function applyUserOptionMutations(state, rawOptions = {}, now = Date.now()) {
   const opts = normalizeOptions(rawOptions);
+  const monitoredProviders = new Set(opts.monitorProviders);
 
   // 1. 按时间戳清空历史
   if (opts.clearBeforeTimestamp > 0) {
     for (const [id, session] of Object.entries(state.sessions)) {
-      if (session.provider === opts.providerId && session.lastActivityAt <= opts.clearBeforeTimestamp && session.inFlightCount === 0) {
+      if (monitoredProviders.has(session.provider) && session.lastActivityAt <= opts.clearBeforeTimestamp && session.inFlightCount === 0) {
         delete state.sessions[id];
       }
     }
@@ -1415,21 +1449,31 @@ export function applyUserOptionMutations(state, rawOptions = {}, now = Date.now(
         delete state.rawToRoot[rawId];
       }
     }
-    state.globalAlerts = state.globalAlerts.filter((a) => a.provider !== opts.providerId || a.timestamp > opts.clearBeforeTimestamp);
+    state.globalAlerts = state.globalAlerts.filter((a) => !monitoredProviders.has(a.provider) || a.timestamp > opts.clearBeforeTimestamp);
   }
 
   // 2. 同步归档标记
   const archivedSet = new Set(opts.archivedSessions);
   for (const session of Object.values(state.sessions)) {
-    session.archived = archivedSet.has(session.id);
+    if (monitoredProviders.has(session.provider)) session.archived = archivedSet.has(session.id);
   }
 
   // 拆分一个子代理时，其下级代理与在途请求一起转移。
   for (const childId of opts.splitSessionIds) {
-    const parentId = sessionRootForProvider(state, childId, opts.providerId);
-    const parent = state.sessions[parentId];
+    let parentId = "";
+    let parent = null;
+    let operationProvider = "";
+    for (const provider of monitoredProviders) {
+      const candidateId = sessionRootForProvider(state, childId, provider);
+      const candidate = state.sessions[candidateId];
+      if (!candidate || candidateId === childId || !candidate.subagents?.[childId]) continue;
+      parentId = candidateId;
+      parent = candidate;
+      operationProvider = provider;
+      break;
+    }
     const childInfo = parent?.subagents?.[childId];
-    if (!parent || parent.provider !== opts.providerId || parentId === childId || !childInfo) continue;
+    if (!parent || !childInfo) continue;
     const branch = new Set([childId]);
     let expanded = true;
     while (expanded) {
@@ -1438,7 +1482,7 @@ export function applyUserOptionMutations(state, rawOptions = {}, now = Date.now(
         if (!branch.has(sub.id) && branch.has(sub.parentId)) { branch.add(sub.id); expanded = true; }
       }
     }
-    const promotedId = ownSessionId(state, childId, opts.providerId);
+    const promotedId = ownSessionId(state, childId, operationProvider);
     const promoted = createSessionRecord(promotedId, {
       firstHumanPrompt: childInfo.title,
       humanUserTurns: childInfo.userTurns || 0,
@@ -1460,7 +1504,7 @@ export function applyUserOptionMutations(state, rawOptions = {}, now = Date.now(
       promoted.interruptedCalls += sub.interruptedCalls || 0;
       promoted.outputTokensTotal += sub.outputTokensTotal || 0;
       if (id !== childId) { promoted.subagents[id] = sub; promoted.subagentCalls += sub.calls; }
-      setSessionMapping(state, id, promotedId, opts.providerId);
+      setSessionMapping(state, id, promotedId, operationProvider);
       delete parent.subagents[id];
     }
     parent.totalCalls = Math.max(parent.mainCalls, parent.totalCalls - promoted.totalCalls);
@@ -1476,7 +1520,7 @@ export function applyUserOptionMutations(state, rawOptions = {}, now = Date.now(
     const child = state.sessions[childId];
     const parent = state.sessions[targetParentId];
     if (!child || !parent || childId === targetParentId || opts.splitSessionIds.includes(childId) ||
-      child.provider !== parent.provider || parent.provider !== opts.providerId) continue;
+      child.provider !== parent.provider || !monitoredProviders.has(parent.provider)) continue;
     parent.subagentCalls += child.totalCalls;
     parent.totalCalls += child.totalCalls;
     parent.retryOrErrorCalls += child.retryOrErrorCalls;
@@ -1498,9 +1542,9 @@ export function applyUserOptionMutations(state, rawOptions = {}, now = Date.now(
     };
     for (const sub of descendants) {
       parent.subagents[sub.id] = { ...sub, parentId: sub.parentId || childKey };
-      setSessionMapping(state, sub.id, targetParentId, opts.providerId);
+      setSessionMapping(state, sub.id, targetParentId, parent.provider);
     }
-    setSessionMapping(state, childKey, targetParentId, opts.providerId);
+    setSessionMapping(state, childKey, targetParentId, parent.provider);
     transferPendingRequests(state, child, parent, () => true);
     delete state.sessions[childId];
   }
@@ -1555,7 +1599,8 @@ export function buildDashboardViewModel(state, rawOptions = {}, now = Date.now()
     })
     .sort((a, b) => b.lastActivityAt - a.lastActivityAt);
 
-  const scopedSessions = allSessions.filter(s => s.provider === opts.providerId);
+  const monitoredProviders = new Set(opts.monitorProviders);
+  const scopedSessions = allSessions.filter(s => monitoredProviders.has(s.provider));
   const conversations = scopedSessions.filter(s => s.kind !== "background_memory");
   const todaySessions = conversations.filter(s => s.createdAt >= todayStartMs || s.lastActivityAt >= todayStartMs);
   const todayReady = todaySessions.filter(s => s.status.meetsLocalThreshold).length;
@@ -1569,6 +1614,7 @@ export function buildDashboardViewModel(state, rawOptions = {}, now = Date.now()
     generatedAt: now,
     options: {
       providerId: opts.providerId,
+      monitorProviders: opts.monitorProviders.slice(),
       targetModel: opts.targetModel,
       warnCalls: opts.warnCalls,
       dangerCalls: opts.dangerCalls,
@@ -1589,7 +1635,7 @@ export function buildDashboardViewModel(state, rawOptions = {}, now = Date.now()
     },
     sessions: allSessions,
     allGlobalAlerts: state.globalAlerts || [],
-    globalAlerts: (state.globalAlerts || []).filter(a => a.provider === opts.providerId).sort((a, b) => b.timestamp - a.timestamp),
+    globalAlerts: (state.globalAlerts || []).filter(a => monitoredProviders.has(a.provider)).sort((a, b) => b.timestamp - a.timestamp),
     redaction: (() => {
       const r = normalizeRedactionState(state.redaction);
       const dayKey = localDayKey(now);

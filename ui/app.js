@@ -72,8 +72,23 @@
     return out;
   }
 
-  // 监控供应商是单选：顶栏与设置抽屉各有一个下拉框，共用 Magpie providers:list，选择即自动保存。
-  const MONITOR_PROVIDER_SELECT_IDS = ["monitorProviderSelect", "optProviderId"];
+  // 监控供应商支持多选：顶栏紧凑下拉与设置抽屉共用 providers:list，勾选即自动保存。
+  const MONITOR_PROVIDER_LIST_IDS = ["monitorProviderList", "optMonitorProviderList"];
+  const MONITOR_PROVIDER_STATUS_IDS = ["monitorProviderStatus", "monitorProviderAutoSaveHint"];
+
+  function normalizeMonitorProviderList(value, fallbackProvider) {
+    const fallback = String(fallbackProvider || "pirten").trim().toLowerCase() || "pirten";
+    const source = Array.isArray(value) ? value : [fallback];
+    const seen = new Set();
+    const out = [];
+    for (const item of source) {
+      const id = typeof item === "string" ? item.trim().toLowerCase() : "";
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+    return out.length > 0 ? out : [fallback];
+  }
 
   function currentMonitorProviderId() {
     return String(
@@ -84,8 +99,27 @@
     ).trim().toLowerCase() || "pirten";
   }
 
-  function renderMonitorProviderSelects(selectedValue) {
-    const selected = String(selectedValue || currentMonitorProviderId()).trim().toLowerCase() || "pirten";
+  function currentMonitorProviders() {
+    let configured;
+    if (Object.prototype.hasOwnProperty.call(userOptions, "monitorProviders")) {
+      configured = userOptions.monitorProviders;
+    } else if (currentViewModel && currentViewModel.options && Array.isArray(currentViewModel.options.monitorProviders)) {
+      configured = currentViewModel.options.monitorProviders;
+    } else if (rawSnapshot && rawSnapshot.options) {
+      configured = rawSnapshot.options.monitorProviders;
+    }
+    return normalizeMonitorProviderList(configured, currentMonitorProviderId());
+  }
+
+  function updateMonitorProviderStatus(text) {
+    for (const id of MONITOR_PROVIDER_STATUS_IDS) {
+      const node = el(id);
+      if (node) node.textContent = text;
+    }
+  }
+
+  function renderMonitorProviderLists(selectedValue) {
+    const selected = normalizeMonitorProviderList(selectedValue, currentMonitorProviderId());
     const choices = new Map();
     for (const item of magpieProviders || []) {
       if (!item || typeof item.id !== "string") continue;
@@ -94,34 +128,81 @@
       const name = typeof item.name === "string" ? item.name.trim() : "";
       choices.set(id, name && name !== id ? name + "（" + id + "）" : id);
     }
-    // 已保存的选择即使暂时不在 Magpie 返回列表中也保留，避免列表读取失败时把配置改掉。
-    if (!choices.has(selected)) choices.set(selected, selected + "（已保存）");
+    // 已保存的选择即使暂时不在 Magpie 返回列表中也保留，避免列表读取失败时丢配置。
+    for (const id of selected) if (!choices.has(id)) choices.set(id, id + "（已保存）");
     const signature = JSON.stringify([Array.from(choices), selected]);
-    for (const selectId of MONITOR_PROVIDER_SELECT_IDS) {
-      const select = el(selectId);
-      if (!select) continue;
-      if (select.getAttribute("data-provider-signature") === signature) continue;
-      select.textContent = "";
-      for (const entry of choices) {
-        const option = document.createElement("option");
-        option.value = entry[0];
-        option.textContent = entry[1];
-        select.appendChild(option);
+    const selectedSet = new Set(selected);
+    for (const listId of MONITOR_PROVIDER_LIST_IDS) {
+      const box = el(listId);
+      if (!box) continue;
+      if (box.getAttribute("data-provider-signature") !== signature) {
+        box.textContent = "";
+        for (const entry of choices) {
+          const id = entry[0];
+          const label = document.createElement("label");
+          label.className = "redact-provider-item monitor-provider-item";
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.setAttribute("data-provider-id", id);
+          cb.checked = selectedSet.has(id);
+          cb.addEventListener("change", function () {
+            onMonitorProviderToggle(box);
+          });
+          const text = document.createElement("span");
+          text.textContent = entry[1];
+          label.appendChild(cb);
+          label.appendChild(text);
+          box.appendChild(label);
+        }
+        box.setAttribute("data-provider-signature", signature);
       }
-      select.value = selected;
-      select.setAttribute("data-provider-signature", signature);
-      select.title = "选择监控供应商；切换后自动保存";
     }
+    const summary = el("monitorProviderSummary");
+    if (summary) {
+      summary.textContent = selected.length === 1 ? (choices.get(selected[0]) || selected[0]) : "已选 " + selected.length + " 个供应商";
+      summary.title = "监控：" + selected.join("、") + "；点击展开多选，至少保留一个";
+    }
+    return selected;
   }
 
-  async function onMonitorProviderChange(select) {
-    const providerId = String(select.value || "").trim().toLowerCase();
-    if (!providerId) return;
-    renderMonitorProviderSelects(providerId);
-    const hint = el("monitorProviderAutoSaveHint");
-    if (hint) hint.textContent = "正在保存监控供应商：" + providerId + "…";
-    await persistOptionsAndRender({ providerId: providerId });
-    if (hint) hint.textContent = "已自动保存：会话统计、交接预警与风险提醒现在针对 " + providerId + "；脱敏供应商多选不受影响。";
+  function collectSelectedMonitorProviders(scopeBox) {
+    let box = scopeBox || null;
+    if (!box) {
+      for (const id of MONITOR_PROVIDER_LIST_IDS) {
+        const candidate = el(id);
+        if (candidate && candidate.querySelector("input[type=checkbox]")) {
+          box = candidate;
+          break;
+        }
+      }
+    }
+    if (!box) return currentMonitorProviders();
+    const selected = [];
+    box.querySelectorAll("input[type=checkbox]").forEach(function (cb) {
+      if (!cb.checked) return;
+      const id = cb.getAttribute("data-provider-id");
+      if (id && !selected.includes(id)) selected.push(id);
+    });
+    return selected;
+  }
+
+  async function onMonitorProviderToggle(scopeBox) {
+    const monitorProviders = collectSelectedMonitorProviders(scopeBox);
+    if (monitorProviders.length === 0) {
+      renderMonitorProviderLists(currentMonitorProviders());
+      updateMonitorProviderStatus("至少需要保留一个监控供应商；本次取消未保存。");
+      return;
+    }
+    renderMonitorProviderLists(monitorProviders);
+    updateMonitorProviderStatus("正在保存监控供应商：" + monitorProviders.join("、") + "…");
+    await persistOptionsAndRender({ monitorProviders: monitorProviders, providerId: monitorProviders[0] });
+    updateMonitorProviderStatus("已自动保存：合并显示 " + monitorProviders.join("、") + " 的会话、交接预警与风险提醒；脱敏供应商不受影响。");
+  }
+
+  function monitorProviderSelectionPatch() {
+    const checked = collectSelectedMonitorProviders(el("optMonitorProviderList"));
+    const monitorProviders = checked.length > 0 ? checked : currentMonitorProviders();
+    return { monitorProviders: monitorProviders, providerId: monitorProviders[0] };
   }
 
   // 供应商多选列表在页面上有两处：主面板「发前脱敏」状态条内（主）和「阈值与提醒设置」抽屉内，两处始终同步渲染
@@ -185,9 +266,7 @@
     if (containers.length === 0) return;
     const selected = normalizeRedactProviderList(selectedValue);
     const selectedSet = new Set(selected);
-    const currentProviderId = String(
-      (currentViewModel && currentViewModel.options && currentViewModel.options.providerId) || "pirten"
-    ).trim().toLowerCase();
+    const currentProviderIds = new Set(currentMonitorProviders());
     const choices = new Map();
     for (const item of magpieProviders || []) {
       if (!item || typeof item.id !== "string") continue;
@@ -206,7 +285,7 @@
         const id = entry[0];
         const labelText = entry[1];
         const labelEl = document.createElement("label");
-        labelEl.className = "redact-provider-item" + (id === currentProviderId ? " is-current" : "");
+        labelEl.className = "redact-provider-item" + (currentProviderIds.has(id) ? " is-current" : "");
         const cb = document.createElement("input");
         cb.type = "checkbox";
         cb.setAttribute("data-provider-id", id);
@@ -270,11 +349,16 @@
     } else {
       renderRedactProviderList(userOptions.redactProviders);
     }
-    renderMonitorProviderSelects(UI.projectViewModelWithOptions(rawSnapshot, userOptions).options.providerId);
+    const selectedMonitorProviders = renderMonitorProviderLists(UI.projectViewModelWithOptions(rawSnapshot, userOptions).options.monitorProviders);
+    if (magpieProvidersError) {
+      updateMonitorProviderStatus("读取供应商列表失败；已保存的监控项仍可勾选。至少保留一个监控供应商。");
+    } else {
+      updateMonitorProviderStatus("已读取 " + (magpieProviders || []).length + " 个供应商；当前监控 " + selectedMonitorProviders.join("、") + "，勾选后自动保存。");
+    }
   }
 
   function populateSettingsForm(opts) {
-    renderMonitorProviderSelects(opts.providerId);
+    renderMonitorProviderLists(opts.monitorProviders);
     el("optTargetModel").value = opts.targetModel || "gpt-6.3-astra";
     el("optWarnCalls").value = opts.warnCalls;
     el("optWarnTurns").value = opts.warnTurns;
@@ -1107,10 +1191,10 @@
   function renderDashboard() {
     const vm = UI.projectViewModelWithOptions(rawSnapshot, userOptions);
     currentViewModel = vm;
-    renderMonitorProviderSelects(vm.options.providerId);
+    renderMonitorProviderLists(vm.options.monitorProviders);
 
     el("providerModelTag").textContent =
-      "只读旁路监控 · " + vm.options.providerId + " / " + vm.options.targetModel;
+      "只读旁路监控 · " + vm.options.monitorProviders.join("、") + " / " + vm.options.targetModel;
     el("syncTimeLabel").textContent = rawSnapshot
       ? "实时同步 · " + UI.formatRelativeTime(rawSnapshot.generatedAt)
       : "就绪 · 等待首个请求流经网关";
@@ -1140,7 +1224,7 @@
       desc.className = "empty-desc";
       desc.textContent =
         "打开 Windows Codex 桌面版并通过 Magpie 网关向 " +
-        vm.options.providerId +
+        vm.options.monitorProviders.join("、") +
         "（" +
         vm.options.targetModel +
         "）发送任务后，这里会显示本地消息计数、请求预算和上下文提醒。";
@@ -1224,19 +1308,11 @@
       }
     });
 
-    // 监控供应商单选：顶栏和设置抽屉保持同步，选中即保存并立即切换统计视图。
-    for (const selectId of MONITOR_PROVIDER_SELECT_IDS) {
-      const select = el(selectId);
-      if (select) {
-        select.addEventListener("change", function () {
-          onMonitorProviderChange(select);
-        });
-      }
-    }
+    // 监控供应商勾选列表在渲染时各自绑定 change，两处同步并自动保存。
 
     el("btnSaveSettings").addEventListener("click", async function () {
       await persistOptionsAndRender({
-        providerId: el("optProviderId").value.trim() || "pirten",
+        ...monitorProviderSelectionPatch(),
         targetModel: el("optTargetModel").value.trim() || "gpt-6.3-astra",
         warnCalls: Number(el("optWarnCalls").value) || 78,
         warnTurns: Number(el("optWarnTurns").value) || 78,
@@ -1276,6 +1352,7 @@
     el("btnResetSettings").addEventListener("click", async function () {
       const resetPatch = {
         providerId: "pirten",
+        monitorProviders: ["pirten"],
         targetModel: "gpt-6.3-astra",
         warnCalls: 78,
         dangerCalls: 88,

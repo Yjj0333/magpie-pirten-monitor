@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import { onProvider, normalizeRedactProviders } from "../pirten.redaction.middleware.mjs";
 import { createPirtenHooksRuntime } from "../pirten.hooks.mjs";
-import { createInitialState, recordRedactionPreview, buildDashboardViewModel } from "../src/analyzer.mjs";
+import { createInitialState, recordRedactionPreview, recordGatewayRequest, buildDashboardViewModel, normalizeOptions } from "../src/analyzer.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, "..");
@@ -160,26 +160,31 @@ test("面板结构：脱敏供应商多选列表读取自 Magpie providers:list�
   assert.match(css, /\.redaction-provider-row\s*\{/);
 });
 
-test("监控供应商：顶栏与设置抽屉都有单选下拉，切换自动保存且独立于脱敏多选", () => {
+test("监控供应商：顶栏与设置抽屉都有同步多选列表，勾选自动保存且独立于脱敏多选", () => {
   const html = fs.readFileSync(path.join(PROJECT_ROOT, "ui", "index.html"), "utf8");
-  assert.match(html, /<select id="monitorProviderSelect"/);
-  assert.match(html, /<select id="optProviderId"/);
-  assert.doesNotMatch(html, /<input[^>]+id="optProviderId"/);
+  assert.match(html, /id="monitorProviderList"/);
+  assert.match(html, /id="optMonitorProviderList"/);
+  assert.match(html, /<details[^>]+id="monitorProviderDropdown"/);
+  assert.match(html, /<summary id="monitorProviderSummary"/);
+  assert.doesNotMatch(html, /<select id="monitorProviderSelect"/);
+  assert.doesNotMatch(html, /id="optProviderId"/);
   assert.match(html, /id="monitorProviderAutoSaveHint"/);
   const headerEnd = html.indexOf("</header>");
-  const topbarSelect = html.indexOf('id="monitorProviderSelect"');
-  assert.ok(topbarSelect >= 0 && topbarSelect < headerEnd, "监控供应商下拉应直接位于顶栏");
+  const topbarList = html.indexOf('id="monitorProviderList"');
+  assert.ok(topbarList >= 0 && topbarList < headerEnd, "监控供应商多选应直接位于顶栏");
 
   const app = fs.readFileSync(path.join(PROJECT_ROOT, "ui", "app.js"), "utf8");
-  assert.match(app, /MONITOR_PROVIDER_SELECT_IDS\s*=\s*\[\s*"monitorProviderSelect",\s*"optProviderId"\s*\]/);
-  assert.match(app, /function renderMonitorProviderSelects/);
-  assert.match(app, /function onMonitorProviderChange/);
-  assert.match(app, /persistOptionsAndRender\(\{ providerId: providerId \}\)/);
+  assert.match(app, /MONITOR_PROVIDER_LIST_IDS\s*=\s*\[\s*"monitorProviderList",\s*"optMonitorProviderList"\s*\]/);
+  assert.match(app, /function renderMonitorProviderLists/);
+  assert.match(app, /function onMonitorProviderToggle/);
+  assert.match(app, /persistOptionsAndRender\(\{ monitorProviders: monitorProviders, providerId: monitorProviders\[0\] \}\)/);
+  assert.match(app, /至少需要保留一个监控供应商/);
   assert.match(app, /read\("providers:list"\)/);
 
   const css = fs.readFileSync(path.join(PROJECT_ROOT, "ui", "styles.css"), "utf8");
   assert.match(css, /\.monitor-provider-control\s*\{/);
-  assert.match(css, /\.monitor-provider-select\s*\{/);
+  assert.match(css, /\.monitor-provider-popover\s*\{/);
+  assert.match(css, /\.monitor-provider-settings-list\s*\{/);
 });
 
 test("切换监控供应商即时重算会话和提醒，不改变脱敏供应商选择", () => {
@@ -201,17 +206,67 @@ test("切换监控供应商即时重算会话和提醒，不改变脱敏供应�
       { provider: "ai", title: "ai 提醒", timestamp: now }
     ]
   };
-  const project = (providerId) => sandboxWindow.PirtenSharedUI.projectViewModelWithOptions(raw, {
-    providerId,
+  const project = (monitorProviders) => sandboxWindow.PirtenSharedUI.projectViewModelWithOptions(raw, {
+    monitorProviders,
+    providerId: monitorProviders[0],
     redactProviders: ["pirten"]
   });
-  const ai = project("ai");
+  const ai = project(["ai"]);
   assert.deepEqual(Array.from(ai.activeSessions, s => s.id), ["ai-session"]);
   assert.equal(ai.summary.todayTotal, 1);
   assert.deepEqual(Array.from(ai.globalAlerts, a => a.provider), ["ai"]);
   assert.deepEqual(Array.from(ai.redaction.providers), ["pirten"]);
-  const pirten = project("pirten");
+  const pirten = project(["pirten"]);
   assert.deepEqual(Array.from(pirten.activeSessions, s => s.id), ["pirten-session"]);
   assert.deepEqual(Array.from(pirten.globalAlerts, a => a.provider), ["pirten"]);
   assert.deepEqual(Array.from(pirten.redaction.providers), ["pirten"]);
+
+  const both = project(["pirten", "ai"]);
+  assert.equal(both.activeSessions.length, 2);
+  assert.equal(both.summary.todayTotal, 2);
+  assert.deepEqual(Array.from(both.globalAlerts, a => a.provider).sort(), ["ai", "pirten"]);
+  assert.deepEqual(Array.from(both.redaction.providers), ["pirten"], "监控多选不能修改脱敏范围");
+
+  const legacy = sandboxWindow.PirtenSharedUI.projectViewModelWithOptions(raw, {
+    providerId: "ai",
+    redactProviders: ["pirten"]
+  });
+  assert.deepEqual(Array.from(legacy.options.monitorProviders), ["ai"]);
+  assert.deepEqual(Array.from(legacy.activeSessions, s => s.id), ["ai-session"]);
+});
+
+test("监控多选配置规范化：兼容旧 providerId、去重小写且至少保留一个", () => {
+  assert.deepEqual(normalizeOptions({ providerId: " AI " }).monitorProviders, ["ai"]);
+  assert.deepEqual(normalizeOptions({ providerId: "pirten", monitorProviders: [" AI ", "ai", "PIRTEN"] }).monitorProviders, ["ai", "pirten"]);
+  assert.deepEqual(normalizeOptions({ providerId: "ai", monitorProviders: [] }).monitorProviders, ["ai"]);
+  assert.deepEqual(normalizeOptions({ monitorProviders: ["shu", "pirten"] }).monitorProviders, ["shu", "pirten"]);
+});
+
+test("后台同时采集多个监控供应商，同一客户端 ID 不串会话，未选供应商不计数", () => {
+  const state = createInitialState(1000);
+  const opts = { providerId: "pirten", monitorProviders: ["pirten", "ai"], redactProviders: [] };
+  const makeBody = provider => ({ model: provider + "/gpt-6.3-astra", input: [{ role: "user", content: provider + " 合成任务" }] });
+  const makeCtx = provider => ({ provider, model: provider + "/gpt-6.3-astra", session: "shared-client" });
+
+  const p = recordGatewayRequest(state, makeBody("pirten"), makeCtx("pirten"), opts, 2000);
+  const ai = recordGatewayRequest(state, makeBody("ai"), makeCtx("ai"), opts, 3000);
+  assert.equal(p.tracked, true);
+  assert.equal(ai.tracked, true);
+  assert.equal(Object.keys(state.sessions).length, 2);
+  assert.deepEqual(Object.values(state.sessions).map(s => s.provider).sort(), ["ai", "pirten"]);
+  assert.equal(state.sessions[p.rootSessionId].id === state.sessions[ai.rootSessionId].id, false);
+
+  const vm = buildDashboardViewModel(state, opts, 4000);
+  assert.deepEqual(vm.options.monitorProviders, ["pirten", "ai"]);
+  assert.equal(vm.activeSessions.length, 2);
+  assert.equal(vm.summary.todayTotal, 2);
+  const aiOnly = buildDashboardViewModel(state, { ...opts, providerId: "ai", monitorProviders: ["ai"] }, 4000);
+  assert.deepEqual(aiOnly.activeSessions.map(s => s.provider), ["ai"]);
+
+  const unrelated = recordGatewayRequest(state, makeBody("shu"), { ...makeCtx("shu"), session: "other-client" }, opts, 5000);
+  assert.equal(unrelated.tracked, false);
+  const switched = recordGatewayRequest(state, makeBody("shu"), makeCtx("shu"), opts, 6000);
+  assert.equal(switched.tracked, true, "已监控会话切到未选供应商时仍保留风险提醒");
+  assert.equal(switched.requestId, null);
+  assert.equal(Object.keys(state.sessions).length, 2);
 });
