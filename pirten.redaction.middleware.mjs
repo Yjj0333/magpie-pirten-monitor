@@ -1,8 +1,10 @@
 /*
- * magpie-pirten-monitor 本地扩展：Pirten 发前敏感凭据脱敏中间件
+ * magpie-pirten-monitor 本地扩展：发前敏感凭据脱敏中间件
  *
  * 边界（严格对齐 Pirten 合规要求）：
- * - 只处理发往 pirten 供应商的请求副本，绝不修改本地会话记录。
+ * - 只处理「已选中脱敏」的供应商的请求副本，绝不修改本地会话记录。
+ * - 默认只对 pirten 生效；面板会读取 Magpie 的供应商列表，由用户勾选要对哪些供应商脱敏
+ *   （options.redactProviders，供应商 id 数组；空数组表示不脱敏任何供应商）。
  * - 只做发前脱敏：清理 API Key、Token、密码、PEM 私钥、认证头及误复制的 pirten_ref: 引用。
  * - 绝不折叠历史、不改写会话 ID / prompt_cache_key / 请求头、不注入提醒。
  * - `/compact` 与含 `compaction` 项的 Responses 请求 100% 原样透传。
@@ -12,8 +14,23 @@
  * 脱敏规则与 magpie-turn-guard 的 Pirten 合规保护保持同一套标准（MIT）。
  */
 
-// 固定只匹配 pirten 供应商：不随面板里的 providerId 设置变动，其他供应商一律原样透传。
+// 默认只匹配 pirten 供应商：面板未保存 redactProviders 时其他供应商一律原样透传。
 const PIRTEN_PROVIDER_ID = "pirten";
+
+// 把面板传来的 redactProviders 规范成去重的小写供应商 id 数组。
+// 非数组（未设置）时回退到默认值 ["pirten"]；显式空数组 [] 表示不脱敏任何供应商。
+export function normalizeRedactProviders(raw) {
+  if (!Array.isArray(raw)) return [PIRTEN_PROVIDER_ID];
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    const id = typeof item === "string" ? item.trim().toLowerCase() : "";
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
 
 function normalizeProviderId(value) {
   return typeof value === "string" ? value.trim().toLowerCase() : "";
@@ -218,7 +235,10 @@ export function onProvider(body, ctx) {
     if (options.pirtenRedactionEnabled === false) return undefined;
 
     const providerId = readProviderId(ctx);
-    if (providerId !== PIRTEN_PROVIDER_ID) return undefined;
+    if (!providerId) return undefined;
+    // 只对面板里勾选了「脱敏」的供应商生效；未勾选（含默认未设置时除 pirten 外的供应商）一律原样透传。
+    const redactProviders = normalizeRedactProviders(options.redactProviders);
+    if (!redactProviders.includes(providerId)) return undefined;
 
     // `/compact` 与含 compaction 项的 Responses 请求原样透传，避免破坏服务端 vault 引用。
     if (ctx && typeof ctx.path === "string" && /\/compact\/?$/.test(ctx.path)) return undefined;
@@ -227,7 +247,7 @@ export function onProvider(body, ctx) {
     const { result, counts } = sanitizePirtenBody(body);
     if (result === body) return undefined;
     if (typeof console !== "undefined" && typeof console.log === "function") {
-      console.log("[pirten-monitor] pirten redacted: " + JSON.stringify(counts));
+      console.log("[pirten-monitor] " + providerId + " redacted: " + JSON.stringify(counts));
     }
     return result;
   } catch {

@@ -46,11 +46,26 @@
     desktopNotifications: true,
     autoMergeSubagents: true,
     pirtenRedactionEnabled: true,
+    redactProviders: ["pirten"],
     archivedSessions: [],
     splitSessionIds: [],
     mergeSessionMap: {},
     clearBeforeTimestamp: 0
   };
+
+  // 与中间件同一套规范化：非数组（未保存过）回退到默认 ["pirten"]；显式空数组表示不脱敏任何供应商。
+  function normalizeRedactList(value) {
+    if (!Array.isArray(value)) return ["pirten"];
+    const seen = new Set();
+    const out = [];
+    for (const item of value) {
+      const id = typeof item === "string" ? item.trim().toLowerCase() : "";
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+    return out;
+  }
 
   function normalizeUiOptions(raw) {
     const opts = Object.assign({}, DEFAULT_OPTS, raw || {});
@@ -60,6 +75,7 @@
       opts[key] = Number.isFinite(value) && value >= minimum ? value : DEFAULT_OPTS[key];
     }
     opts.providerId = String(opts.providerId || "pirten").trim().toLowerCase() || "pirten";
+    opts.redactProviders = normalizeRedactList(opts.redactProviders);
     opts.warnCalls = Math.min(opts.warnCalls, opts.maxCalls);
     opts.dangerCalls = Math.min(opts.maxCalls, Math.max(opts.dangerCalls, opts.warnCalls));
     opts.dangerTurns = Math.max(opts.dangerTurns, opts.warnTurns);
@@ -225,10 +241,11 @@ function evaluateSessionStatus(session, options = {}, now = Date.now()) {
         lastCheckedAt: 0,
         lastRedactedAt: 0,
         lastTotal: 0,
-        lastCounts: {}
+        lastCounts: {},
+        lastProvider: ""
       },
       rawRedaction,
-      { enabled: opts.pirtenRedactionEnabled !== false }
+      { enabled: opts.pirtenRedactionEnabled !== false, providers: opts.redactProviders.slice() }
     );
     const rawLastRequest = rawVm && rawVm.lastRequest && typeof rawVm.lastRequest === "object" ? rawVm.lastRequest : null;
     const rawRecentRequests = rawVm && Array.isArray(rawVm.recentRequests)

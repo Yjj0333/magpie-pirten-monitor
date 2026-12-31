@@ -8,6 +8,10 @@
   let userOptions = {};
   let toastTimer = null;
   let currentViewModel = null;
+  // Magpie 供应商列表（页面桥接 providers:list 权限）；null = 尚未读取成功
+  let magpieProviders = null;
+  let magpieProvidersError = "";
+  let magpieProvidersLoading = false;
   // 请求预览面板：selectedRequestId 为 null 表示跟随最新一条；用户在下拉条选了历史请求后固定看那一条
   let selectedRequestId = null;
   let requestSelectSignature = "";
@@ -52,6 +56,142 @@
     }
   }
 
+  // 与中间件、shared-ui 同一套规范化：非数组回退 ["pirten"]；显式空数组表示不脱敏任何供应商
+  function normalizeRedactProviderList(value) {
+    if (!Array.isArray(value)) return ["pirten"];
+    const seen = new Set();
+    const out = [];
+    for (const item of value) {
+      const id = typeof item === "string" ? item.trim().toLowerCase() : "";
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+    return out;
+  }
+
+  function collectSelectedRedactProviders() {
+    const ids = [];
+    document.querySelectorAll("#redactProviderList input[type=checkbox]").forEach(function (cb) {
+      if (cb.checked) {
+        const id = cb.getAttribute("data-provider-id");
+        if (id) ids.push(id);
+      }
+    });
+    return normalizeRedactProviderList(ids);
+  }
+
+  function setRedactProviderInputsDisabled(disabled) {
+    document.querySelectorAll("#redactProviderList input[type=checkbox]").forEach(function (cb) {
+      cb.disabled = Boolean(disabled);
+    });
+  }
+
+  function updateRedactProviderStatus(selectedCount) {
+    const status = el("redactProviderStatus");
+    if (!status) return;
+    if (magpieProvidersError) {
+      status.textContent =
+        "读取 Magpie 供应商列表失败（" + magpieProvidersError + "）；下面只列出已保存的选择与 pirten，仍可手动勾选。";
+      return;
+    }
+    if (magpieProvidersLoading && !magpieProviders) {
+      status.textContent = "正在读取 Magpie 供应商列表…";
+      return;
+    }
+    const total = (magpieProviders || []).length;
+    status.textContent =
+      "已从 Magpie 读取 " + total + " 个供应商，当前勾选 " + selectedCount + " 个启用发前脱敏（改动自动保存）。";
+  }
+
+  function renderRedactProviderList(selectedValue) {
+    const box = el("redactProviderList");
+    if (!box) return;
+    const selected = normalizeRedactProviderList(selectedValue);
+    const selectedSet = new Set(selected);
+    const currentProviderId = String(
+      (currentViewModel && currentViewModel.options && currentViewModel.options.providerId) || "pirten"
+    ).trim().toLowerCase();
+    const choices = new Map();
+    for (const item of magpieProviders || []) {
+      if (!item || typeof item.id !== "string") continue;
+      const id = item.id.trim().toLowerCase();
+      if (!id) continue;
+      const name = typeof item.name === "string" ? item.name.trim() : "";
+      choices.set(id, name && name !== id ? name + "（" + id + "）" : id);
+    }
+    // 已保存选中的供应商即使不在 Magpie 列表里（例如列表还没读到）也保留显示，避免被悄悄丢掉
+    for (const id of selected) if (!choices.has(id)) choices.set(id, id);
+    if (!choices.has("pirten")) choices.set("pirten", "pirten");
+
+    box.textContent = "";
+    for (const entry of choices) {
+      const id = entry[0];
+      const labelText = entry[1];
+      const labelEl = document.createElement("label");
+      labelEl.className = "redact-provider-item" + (id === currentProviderId ? " is-current" : "");
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.setAttribute("data-provider-id", id);
+      cb.checked = selectedSet.has(id);
+      cb.addEventListener("change", function () {
+        onRedactProviderToggle();
+      });
+      const textEl = document.createElement("span");
+      textEl.textContent = labelText;
+      labelEl.appendChild(cb);
+      labelEl.appendChild(textEl);
+      box.appendChild(labelEl);
+    }
+    updateRedactProviderStatus(selected.length);
+  }
+
+  function onRedactProviderToggle() {
+    const redactProviders = collectSelectedRedactProviders();
+    persistOptionsAndRender({ redactProviders: redactProviders });
+    updateRedactProviderStatus(redactProviders.length);
+    const hint = el("redactionAutoSaveHint");
+    if (hint) {
+      hint.textContent = redactProviders.length
+        ? "已自动保存：发前脱敏对 " + redactProviders.join("、") + " 生效，下一个请求起应用"
+        : "已自动保存：没有勾选任何供应商，发前脱敏不会作用于任何请求";
+    }
+  }
+
+  async function refreshMagpieProviders() {
+    magpieProvidersLoading = true;
+    magpieProvidersError = "";
+    updateRedactProviderStatus((userOptions.redactProviders || ["pirten"]).length);
+    try {
+      const bridge = window.magpie;
+      if (!bridge || typeof bridge.read !== "function") throw new Error("当前页面没有 Magpie 桥接");
+      if (bridge.ready && typeof bridge.ready.then === "function") await bridge.ready;
+      const list = await bridge.read("providers:list");
+      if (!Array.isArray(list)) throw new Error("返回格式不是数组");
+      const seen = new Set();
+      const out = [];
+      for (const item of list) {
+        if (!item || typeof item.id !== "string") continue;
+        const id = item.id.trim().toLowerCase();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        out.push({ id: id, name: typeof item.name === "string" ? item.name.trim() : "" });
+      }
+      magpieProviders = out;
+    } catch (error) {
+      magpieProviders = magpieProviders || [];
+      magpieProvidersError = (error && error.message) ? String(error.message) : "未知错误";
+    } finally {
+      magpieProvidersLoading = false;
+    }
+    const drawer = el("settingsDrawer");
+    if (drawer && !drawer.classList.contains("hidden")) {
+      populateSettingsForm(UI.projectViewModelWithOptions(rawSnapshot, userOptions).options);
+    } else {
+      renderRedactProviderList(userOptions.redactProviders);
+    }
+  }
+
   function populateSettingsForm(opts) {
     el("optProviderId").value = opts.providerId || "pirten";
     el("optTargetModel").value = opts.targetModel || "gpt-6.3-astra";
@@ -63,6 +203,8 @@
     el("optDesktopNotifications").checked = opts.desktopNotifications !== false;
     el("optAutoMergeSubagents").checked = opts.autoMergeSubagents !== false;
     el("optPirtenRedaction").checked = opts.pirtenRedactionEnabled !== false;
+    renderRedactProviderList(opts.redactProviders);
+    setRedactProviderInputsDisabled(opts.pirtenRedactionEnabled === false);
   }
 
   function renderBanners(vm) {
@@ -525,30 +667,43 @@
     if (!strip) return;
     const r = vm.redaction || {};
     const enabled = r.enabled !== false;
+    const providers = Array.isArray(r.providers)
+      ? r.providers
+      : (Array.isArray(vm.options && vm.options.redactProviders) ? vm.options.redactProviders : normalizeRedactProviderList(undefined));
+    const providerText = providers.join("、");
+    const onlyPirten = providers.length === 1 && providers[0] === "pirten";
     const badge = el("redactionBadge");
     const detail = el("redactionDetail");
     const cumulative = el("redactionCumulative");
-    strip.classList.toggle("redaction-off", !enabled);
-    strip.classList.toggle("redaction-hit", enabled && Number(r.lastTotal) > 0);
+    strip.classList.toggle("redaction-off", !enabled || providers.length === 0);
+    strip.classList.toggle("redaction-hit", enabled && providers.length > 0 && Number(r.lastTotal) > 0);
     if (!enabled) {
       badge.textContent = "发前脱敏：已关闭";
-      detail.textContent = "发往 pirten 的请求当前不做脱敏改写，原始内容会直接发出。";
+      detail.textContent = "所有供应商的请求当前都不做脱敏改写，原始内容会直接发出。";
       cumulative.textContent = "";
       return;
     }
-    badge.textContent = "发前脱敏：已开启 · 仅 pirten";
+    if (providers.length === 0) {
+      badge.textContent = "发前脱敏：已开启 · 未勾选供应商";
+      detail.textContent = "还没有勾选任何要脱敏的供应商，请求会原样发出。可在「阈值与提醒设置」里勾选。";
+      cumulative.textContent =
+        "累计检查 " + (r.checkedRequests || 0) + " 次 · 已脱敏 " + (r.redactedRequests || 0) + " 次 / " + (r.redactedEntries || 0) + " 处";
+      return;
+    }
+    badge.textContent = "发前脱敏：已开启 · " + (onlyPirten ? "仅 pirten" : providerText);
     if (!r.lastCheckedAt) {
-      detail.textContent = "等待首个 pirten 请求…";
+      detail.textContent = "等待首个 " + providerText + " 请求…";
       cumulative.textContent = "累计检查 0 次 · 已脱敏 0 次";
       return;
     }
     const lastWhen = formatClockTime(r.lastCheckedAt);
+    const lastWho = typeof r.lastProvider === "string" && r.lastProvider ? "（" + r.lastProvider + "）" : "";
     if (Number(r.lastTotal) > 0) {
       const breakdown = formatRedactionCounts(r.lastCounts);
       detail.textContent =
-        "最近一次请求 " + lastWhen + "：已脱敏 " + r.lastTotal + " 处" + (breakdown ? "（" + breakdown + "）" : "");
+        "最近一次请求" + lastWho + " " + lastWhen + "：已脱敏 " + r.lastTotal + " 处" + (breakdown ? "（" + breakdown + "）" : "");
     } else {
-      detail.textContent = "最近一次请求 " + lastWhen + "：未发现敏感凭据，原样发出";
+      detail.textContent = "最近一次请求" + lastWho + " " + lastWhen + "：未发现敏感凭据，原样发出";
     }
     const parts = [
       "累计检查 " + (r.checkedRequests || 0) + " 次",
@@ -585,7 +740,7 @@
 
   function buildRequestOptionLabel(item, seqNo) {
     const hit = item.changed ? "脱敏 " + (item.redactedTotal || 0) + " 处" : "无命中";
-    return "#" + seqNo + " · " + formatClockTime(item.capturedAt) + " · " + hit + " · " + requestSizeLabel(item.bytes) + " · " + (item.itemCount || 0) + " 段";
+    return "#" + seqNo + " · " + formatClockTime(item.capturedAt) + " · " + (item.provider || "pirten") + " · " + hit + " · " + requestSizeLabel(item.bytes) + " · " + (item.itemCount || 0) + " 段";
   }
 
   function buildRequestCell(side, text, fullLength, truncated) {
@@ -639,6 +794,7 @@
     if (!meta || !hint || !itemsBox || !select) return;
 
     const redactionEnabled = !vm.redaction || vm.redaction.enabled !== false;
+    const redactProviders = vm.redaction && Array.isArray(vm.redaction.providers) ? vm.redaction.providers : [];
     const rawList = Array.isArray(vm.recentRequests) ? vm.recentRequests : [];
     const baseList = (rawList.length > 0 ? rawList : (vm.lastRequest ? [vm.lastRequest] : []))
       .filter(function (it) { return it && Array.isArray(it.items); });
@@ -677,7 +833,9 @@
       requestRenderKey = "__empty__";
       selectedRequestId = null;
       meta.textContent = "尚无请求预览";
-      hint.textContent = "发送一条 pirten 请求后，这里会左右并排显示它的内容：左侧为原始请求（敏感值已隐藏），右侧为实际发出的内容；默认折叠系统指令、每段只显示前 3 行，点「展开全文」或「全部展开」可看完整内容；最多保留最近 15 条，可在右上角下拉条切换。";
+      hint.textContent = redactProviders.length === 0
+        ? "还没有勾选任何要脱敏的供应商，所以不会生成请求预览。请先在「阈值与提醒设置」里勾选，再发送一条该供应商的请求。"
+        : "发送一条 " + redactProviders.join(" / ") + " 的请求后，这里会左右并排显示它的内容：左侧为原始请求（敏感值已隐藏），右侧为实际发出的内容；默认折叠系统指令、每段只显示前 3 行，点「展开全文」或「全部展开」可看完整内容；最多保留最近 15 条，可在右上角下拉条切换。";
       itemsBox.textContent = "";
       return;
     }
@@ -707,8 +865,10 @@
     requestRenderKey = renderKey;
 
     const lr = chosen.item;
+    const lrProvider = lr.provider || "pirten";
     const parts = [
       formatClockTime(lr.capturedAt),
+      lrProvider,
       lr.path || "/v1/responses",
       lr.model || "pirten",
       lr.stream ? "stream" : "非流式",
@@ -723,7 +883,7 @@
       hint.textContent =
         "本次请求命中脱敏 " + lr.redactedTotal + " 处" +
         (breakdown ? "（" + breakdown + "）" : "") +
-        "。左侧是原始请求（敏感值也以红色占位符隐藏，不回显明文），右侧是实际发往 pirten 的内容；红底标出的就是被脱敏的位置。默认折叠系统指令、长内容只显示前 3 行，点「展开全文」看完整内容。";
+        "。左侧是原始请求（敏感值也以红色占位符隐藏，不回显明文），右侧是实际发往 " + lrProvider + " 的内容；红底标出的就是被脱敏的位置。默认折叠系统指令、长内容只显示前 3 行，点「展开全文」看完整内容。";
     } else {
       hint.textContent = "本次请求未命中敏感凭据，左右两侧内容一致。默认折叠系统指令、长内容只显示前 3 行，点「展开全文」或「全部展开」看完整内容。";
     }
@@ -914,7 +1074,8 @@
         idleRescueMinutes: Number(el("optIdleRescueMinutes").value) || 15,
         desktopNotifications: el("optDesktopNotifications").checked,
         autoMergeSubagents: el("optAutoMergeSubagents").checked,
-        pirtenRedactionEnabled: el("optPirtenRedaction").checked
+        pirtenRedactionEnabled: el("optPirtenRedaction").checked,
+        redactProviders: collectSelectedRedactProviders()
       });
       el("settingsDrawer").classList.add("hidden");
     });
@@ -922,12 +1083,21 @@
     // 脱敏开关：点选即自动保存，无需再点「保存设置」；下一个请求即可生效。
     el("optPirtenRedaction").addEventListener("change", async function () {
       const enabled = el("optPirtenRedaction").checked;
+      setRedactProviderInputsDisabled(!enabled);
       await persistOptionsAndRender({ pirtenRedactionEnabled: enabled });
       const hint = el("redactionAutoSaveHint");
       if (hint) {
-        hint.textContent = enabled ? "已自动保存，下一个发往 Pirten 的请求生效" : "已关闭并自动保存，下一个请求起不再脱敏";
+        hint.textContent = enabled ? "已自动保存，下一个发往所选供应商的请求生效" : "已关闭并自动保存，下一个请求起不再脱敏";
       }
     });
+
+    // 重新读取 Magpie 供应商列表
+    const btnReloadProviders = el("btnReloadProviders");
+    if (btnReloadProviders) {
+      btnReloadProviders.addEventListener("click", function () {
+        refreshMagpieProviders();
+      });
+    }
 
     el("btnResetSettings").addEventListener("click", async function () {
       const resetPatch = {
@@ -946,7 +1116,8 @@
         idleRescueMinutes: 15,
         desktopNotifications: true,
         autoMergeSubagents: true,
-        pirtenRedactionEnabled: true
+        pirtenRedactionEnabled: true,
+        redactProviders: ["pirten"]
       };
       populateSettingsForm(resetPatch);
       await persistOptionsAndRender(resetPatch);
@@ -979,10 +1150,17 @@
 
   bindEvents();
   renderDashboard();
+  // 启动时读取一次 Magpie 供应商列表（providers:list 权限），填充设置里的脱敏范围选项。
+  refreshMagpieProviders();
 
   UI.initMagpieBridge(function (savedOpts) {
     userOptions = Object.assign({}, userOptions, savedOpts);
     renderDashboard();
+    // 已保存的脱敏范围可能在桥接就绪前才同步过来，设置抽屉开着时顺手刷新选项。
+    const drawer = el("settingsDrawer");
+    if (drawer && !drawer.classList.contains("hidden")) {
+      populateSettingsForm(UI.projectViewModelWithOptions(rawSnapshot, userOptions).options);
+    }
   });
 
   UI.startSnapshotPolling(function (freshData) {

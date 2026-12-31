@@ -48,7 +48,7 @@
         </div>
       </section>
 
-      <section class="redaction-strip" id="redactionStrip" aria-label="Pirten 发前脱敏状态">
+      <section class="redaction-strip" id="redactionStrip" aria-label="发前脱敏状态">
         <div class="redaction-main">
           <span class="redaction-badge" id="redactionBadge">发前脱敏：读取中…</span>
           <span class="redaction-detail" id="redactionDetail"></span>
@@ -68,11 +68,11 @@
         </div>
       </section>
 
-      <section class="request-panel" id="requestPanel" aria-label="Pirten 请求数据对比">
+      <section class="request-panel" id="requestPanel" aria-label="请求数据对比">
         <div class="request-panel-head">
           <div class="request-panel-title-wrap">
-            <h2 class="section-title">Pirten 请求数据对比</h2>
-            <span class="request-meta" id="requestMeta">等待首个 pirten 请求…</span>
+            <h2 class="section-title">请求数据对比</h2>
+            <span class="request-meta" id="requestMeta">等待首个请求…</span>
           </div>
           <div class="request-picker">
             <label class="request-picker-label" for="requestSelect">选择请求</label>
@@ -133,9 +133,17 @@
         <div class="checkbox-row">
           <label>
             <input type="checkbox" id="optPirtenRedaction" />
-            启用 Pirten 发前敏感凭据脱敏（只改请求副本；不改历史、会话 ID 与请求头；含 compaction 的请求原样透传）
+            启用发前敏感凭据脱敏（只改请求副本；不改历史、会话 ID 与请求头；含 compaction 的请求原样透传）
           </label>
           <span class="session-meta" id="redactionAutoSaveHint"></span>
+        </div>
+        <div class="redact-provider-box" id="redactProviderBox">
+          <div class="redact-provider-head">
+            <span class="field-label">脱敏针对哪些供应商（列表读取自 Magpie，可多选；未勾选的供应商请求原样透传）</span>
+            <button type="button" class="btn btn-small" id="btnReloadProviders">重新读取供应商</button>
+          </div>
+          <div class="redact-provider-list" id="redactProviderList" role="group" aria-label="选择要脱敏的供应商"></div>
+          <span class="session-meta" id="redactProviderStatus">正在读取 Magpie 供应商列表…</span>
         </div>
         <div class="checkbox-row">
           <label>

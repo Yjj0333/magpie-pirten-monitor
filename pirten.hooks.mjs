@@ -82,7 +82,7 @@ export function createPirtenHooksRuntime(config = {}) {
         ctxRequestMap.set(ctx, res.requestId);
       }
       // 网关中间件之前先预演一次同规则脱敏，只记录“是否/会脱敏几处”用于面板可视化。
-      // 与中间件一致，固定只看 provider 是否为 pirten，不随面板 providerId 设置变化。
+      // 与中间件一致：只对 options.redactProviders 里勾选的供应商预演（默认仅 pirten），不随 providerId 变化。
       const redactionPreview = recordRedactionPreview(state, body, ctx, opts, now);
       if (redactionPreview && redactionPreview.requestPreview) {
         const preview = redactionPreview.requestPreview;

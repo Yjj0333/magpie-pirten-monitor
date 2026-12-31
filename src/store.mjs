@@ -94,6 +94,7 @@ export function packRequestPreviewsForSnapshot(previews, charBudget = REQUEST_PR
     return {
       id: typeof p.id === "string" ? p.id : "",
       capturedAt: Number(p.capturedAt) || 0,
+      provider: typeof p.provider === "string" ? p.provider : "",
       path: typeof p.path === "string" ? p.path : "",
       model: typeof p.model === "string" ? p.model : "",
       stream: Boolean(p.stream),

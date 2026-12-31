@@ -8,7 +8,7 @@
  */
 
 import crypto from "node:crypto";
-import { previewPirtenRedaction } from "../pirten.redaction.middleware.mjs";
+import { previewPirtenRedaction, normalizeRedactProviders } from "../pirten.redaction.middleware.mjs";
 
 export const DEFAULT_OPTIONS = Object.freeze({
   providerId: "pirten",
@@ -26,7 +26,8 @@ export const DEFAULT_OPTIONS = Object.freeze({
   idleRescueMinutes: 15,
   desktopNotifications: true,
   autoMergeSubagents: true,
-  pirtenRedactionEnabled: true
+  pirtenRedactionEnabled: true,
+  redactProviders: ["pirten"]
 });
 
 export function normalizeOptions(raw = {}) {
@@ -51,6 +52,7 @@ export function normalizeOptions(raw = {}) {
     desktopNotifications: raw.desktopNotifications !== false,
     autoMergeSubagents: raw.autoMergeSubagents !== false,
     pirtenRedactionEnabled: raw.pirtenRedactionEnabled !== false,
+    redactProviders: normalizeRedactProviders(raw.redactProviders),
     archivedSessions: Array.isArray(raw.archivedSessions) ? raw.archivedSessions.map(String) : [],
     splitSessionIds: Array.isArray(raw.splitSessionIds) ? raw.splitSessionIds.map(String) : [],
     mergeSessionMap:
@@ -78,7 +80,8 @@ export function createInitialRedactionState() {
     lastCheckedAt: 0,
     lastRedactedAt: 0,
     lastTotal: 0,
-    lastCounts: {}
+    lastCounts: {},
+    lastProvider: ""
   };
 }
 
@@ -103,6 +106,7 @@ export function normalizeRedactionState(raw) {
   out.todayKey = typeof raw.todayKey === "string" ? raw.todayKey : "";
   out.lastCounts =
     raw.lastCounts && typeof raw.lastCounts === "object" && !Array.isArray(raw.lastCounts) ? { ...raw.lastCounts } : {};
+  out.lastProvider = typeof raw.lastProvider === "string" ? raw.lastProvider.trim().toLowerCase() : "";
   return out;
 }
 
@@ -267,8 +271,10 @@ export function buildPirtenRequestPreview(body = {}, preview = {}, ctx = {}, now
       bytes = 0;
     }
     const rawModel = String((safeCtx && safeCtx.model) || safeBody.model || "").trim();
+    const provider = parseModelRoute(safeBody, safeCtx).provider;
     return {
       capturedAt: now,
+      provider,
       path: safeCtx && typeof safeCtx.path === "string" ? safeCtx.path : "",
       model: rawModel,
       stream: Boolean(safeCtx && typeof safeCtx.stream === "boolean" ? safeCtx.stream : safeBody.stream),
@@ -295,7 +301,8 @@ export function recordRedactionPreview(state, body = {}, ctx = {}, rawOptions = 
     const opts = normalizeOptions(rawOptions);
     if (opts.pirtenRedactionEnabled === false) return { recorded: false, changed: false, total: 0 };
     const route = parseModelRoute(body, ctx);
-    if (route.provider !== "pirten") return { recorded: false, changed: false, total: 0 };
+    // 与中间件同一套范围：只记录面板里勾选了脱敏的供应商（默认只有 pirten）。
+    if (!route.provider || !opts.redactProviders.includes(route.provider)) return { recorded: false, changed: false, total: 0 };
     if (ctx && typeof ctx.path === "string" && /\/compact\/?$/.test(ctx.path)) return { recorded: false, changed: false, total: 0 };
     if (Array.isArray(body.input) && body.input.some((item) => item && item.type === "compaction")) {
       return { recorded: false, changed: false, total: 0 };
@@ -313,6 +320,7 @@ export function recordRedactionPreview(state, body = {}, ctx = {}, rawOptions = 
     r.checkedRequests += 1;
     r.todayCheckedRequests += 1;
     r.lastCheckedAt = now;
+    r.lastProvider = route.provider;
     r.lastTotal = preview.total;
     r.lastCounts = { ...preview.counts };
     if (preview.changed) {
@@ -1573,7 +1581,8 @@ export function buildDashboardViewModel(state, rawOptions = {}, now = Date.now()
       idleRescueMinutes: opts.idleRescueMinutes,
       desktopNotifications: opts.desktopNotifications,
       autoMergeSubagents: opts.autoMergeSubagents,
-      pirtenRedactionEnabled: opts.pirtenRedactionEnabled
+      pirtenRedactionEnabled: opts.pirtenRedactionEnabled,
+      redactProviders: opts.redactProviders.slice()
     },
     sessions: allSessions,
     allGlobalAlerts: state.globalAlerts || [],
@@ -1587,6 +1596,7 @@ export function buildDashboardViewModel(state, rawOptions = {}, now = Date.now()
       }
       return {
         enabled: opts.pirtenRedactionEnabled !== false,
+        providers: opts.redactProviders.slice(),
         checkedRequests: r.checkedRequests,
         redactedRequests: r.redactedRequests,
         redactedEntries: r.redactedEntries,
@@ -1595,7 +1605,8 @@ export function buildDashboardViewModel(state, rawOptions = {}, now = Date.now()
         lastCheckedAt: r.lastCheckedAt,
         lastRedactedAt: r.lastRedactedAt,
         lastTotal: r.lastTotal,
-        lastCounts: r.lastCounts
+        lastCounts: r.lastCounts,
+        lastProvider: r.lastProvider
       };
     })(),
     summary: {

@@ -711,6 +711,69 @@ body {
   align-items: center;
 }
 
+/* 选择要对哪些 Magpie 供应商做发前脱敏 */
+.redact-provider-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-line);
+  border-radius: 6px;
+  background-color: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.redact-provider-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.redact-provider-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.redact-provider-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--border-line);
+  border-radius: 999px;
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.redact-provider-item:hover {
+  border-color: var(--border-strong);
+}
+
+.redact-provider-item:has(input:checked) {
+  border-color: var(--accent-blue);
+  background-color: var(--accent-blue-soft);
+  color: var(--accent-blue);
+  font-weight: 600;
+}
+
+.redact-provider-item input {
+  margin: 0;
+  accent-color: var(--accent-blue);
+}
+
+.redact-provider-item.is-current::after {
+  content: "当前监控";
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--ink-muted);
+}
+
 .settings-footer {
   margin-top: 14px;
   display: flex;
