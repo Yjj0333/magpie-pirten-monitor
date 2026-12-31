@@ -231,7 +231,7 @@ function sanitizePirtenBody(body, mode = "redacted") {
         return prefix + maskOrPreserve(secret, "PASSWORD") + "@";
       })
       .replace(CREDENTIAL_HEADER_LITERAL, literal => literal[0] + maskOrPreserve(literal, "HEADER") + literal[0])
-      .replace(COOKIE_HEADER_LINE, (match, prefix, value) => shouldPreserveValue(value.trim()) ? match : prefix + maskOrPreserve(value, "HEADER"))
+      .replace(COOKIE_HEADER_LINE, (match, prefix, value) => shouldPreserveValue(value.trim()) ? match : maskOrPreserve(match, "HEADER"))
       .replace(CREDENTIAL_ASSIGNMENT, match => maskOrPreserve(match, "HEADER"))
       .replace(/\b(?:Bearer|Basic)[ \t]+(?:\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}|[a-z0-9._~+\/=\-]{6,}|\[(?:REDACTED|HIDDEN)_[A-Z0-9_]+\]|<[^>\r\n]+>|\*+)/gi, match => maskOrPreserve(match, "TOKEN"))
       .replace(/\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{16,}|glpat-[A-Za-z0-9_-]{16,}|dckr_pat_[A-Za-z0-9_-]{16,}|dop_v1_[a-f0-9]{32,}|AIza[\w-]{35}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[\w-]{12,}|eyJ[\w-]{6,}\.[\w-]+\.[\w-]+)/g, value => mark(/^(?:sk-|npm_|pypi-|dckr_pat_)/.test(value) ? "API_KEY" : "TOKEN"))

@@ -576,6 +576,63 @@ body {
   overflow: hidden;
 }
 
+/* 默认差异模式：只显示命中附近片段，隐藏重复元数据和未变化内容 */
+.req-full-text {
+  display: none;
+}
+
+.req-item.has-excerpt.is-expanded .req-excerpt-text {
+  display: none;
+}
+
+.req-item.has-excerpt.is-expanded .req-full-text {
+  display: block;
+}
+
+.request-panel.is-diff-mode .request-items {
+  max-height: none;
+  min-height: 0;
+  overflow: visible;
+  padding-right: 0;
+  gap: 10px;
+}
+
+.request-panel.is-diff-mode .req-cell-meta {
+  display: none;
+}
+
+.request-panel.is-diff-mode .req-item.is-system:not(.is-expanded) .req-pair {
+  display: grid;
+}
+
+.request-panel.is-diff-mode .req-item.has-excerpt:not(.is-expanded) .req-excerpt-text {
+  max-height: 220px;
+  overflow: hidden;
+}
+
+.request-panel.is-diff-mode .req-item-head {
+  padding: 7px 10px;
+}
+
+.request-panel.is-diff-mode .req-item.is-hit {
+  border-color: var(--border-line);
+  border-left: 3px solid var(--red-bar);
+}
+
+.request-panel.is-diff-mode .req-item .req-cell-text {
+  max-height: none;
+  overflow: visible;
+  padding: 10px 12px;
+}
+
+.request-panel.is-diff-mode .req-item.is-hit .req-item-label::before {
+  content: "";
+}
+
+.request-panel.is-diff-mode .req-item-sub {
+  color: var(--red-ink);
+}
+
 .req-redacted-token {
   padding: 0 4px;
   border-radius: 3px;

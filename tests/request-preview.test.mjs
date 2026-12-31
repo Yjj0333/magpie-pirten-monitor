@@ -352,6 +352,24 @@ test("字符串池超出字符预算时丢弃最旧请求，始终保留最新�
   assert.equal(p3.strings[p3.requests[0].items[0].b], z);
 });
 
+test("差异片段只保留脱敏点附近上下文，长前缀不会淹没红标", () => {
+  const sandboxWindow = { document: { documentElement: { setAttribute() {} } }, matchMedia: null };
+  sandboxWindow.window = sandboxWindow;
+  vm.createContext(sandboxWindow);
+  vm.runInContext(fs.readFileSync(path.join(PROJECT_ROOT, "ui", "shared-ui.js"), "utf8"), sandboxWindow);
+  const excerpt = sandboxWindow.PirtenSharedUI.buildRedactionExcerpt;
+  const text = "A".repeat(3000) + "password=[REDACTED_PASSWORD]" + "B".repeat(3000);
+  const short = excerpt(text);
+  assert.match(short, /\[REDACTED_PASSWORD\]/);
+  assert.ok(short.length < 1000);
+  assert.match(short, /^… /);
+  assert.match(short, / …$/);
+  const many = Array.from({ length: 6 }, (_, i) => "X".repeat(400) + "[REDACTED_TOKEN]").join("");
+  const manyExcerpt = excerpt(many, 40, 2);
+  assert.match(manyExcerpt, /另有 4 组脱敏位置/);
+  assert.equal(excerpt("short text"), "short text");
+});
+
 test("面板结构：左右并排对比、请求下拉条、脱敏占位符标红", () => {
   const html = fs.readFileSync(path.join(PROJECT_ROOT, "ui", "index.html"), "utf8");
   assert.match(html, /<select id="requestSelect"/);
@@ -397,4 +415,17 @@ test("面板结构：左右并排对比、请求下拉条、脱敏占位符标�
   assert.match(app, /setAllRequestItemsExpanded/);
   assert.match(app, /isSystem/);
   assert.match(app, /req-toggle/);
+
+  // 默认差异模式：只渲染有变化的条目和脱敏点附近片段；完整请求由用户主动切换
+  assert.match(html, /id="btnReqToggleFull"/);
+  assert.match(html, /查看完整请求/);
+  assert.match(app, /let showFullRequest = false/);
+  assert.match(app, /const visibleItems/);
+  assert.match(app, /UI\.buildRedactionExcerpt/);
+  assert.match(app, /展开完整段落/);
+  assert.match(css, /\.request-panel\.is-diff-mode \.request-items\s*\{[^}]*max-height:\s*none/);
+  assert.match(css, /\.request-panel\.is-diff-mode \.req-cell-meta\s*\{[^}]*display:\s*none/);
+  assert.match(css, /\.request-panel\.is-diff-mode \.req-item \.req-cell-text\s*\{[^}]*max-height:\s*none/);
+  assert.match(css, /\.req-full-text\s*\{[^}]*display:\s*none/);
+  assert.match(css, /\.req-item\.has-excerpt\.is-expanded \.req-full-text\s*\{[^}]*display:\s*block/);
 });

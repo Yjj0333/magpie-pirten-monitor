@@ -346,6 +346,30 @@ function evaluateSessionStatus(session, options = {}, now = Date.now()) {
     return String(val);
   }
 
+  // 差异模式只截取脱敏占位符附近内容；输入本身已是隐藏/脱敏副本，不会接触明文秘密。
+  function buildRedactionExcerpt(text, contextChars = 90, maxRanges = 3) {
+    const value = String(text || "");
+    const re = /\[(?:REDACTED|HIDDEN)_[A-Z0-9_]+\]/g;
+    const ranges = [];
+    let match;
+    while ((match = re.exec(value)) !== null) {
+      const start = Math.max(0, match.index - contextChars);
+      const end = Math.min(value.length, match.index + match[0].length + contextChars);
+      const previous = ranges[ranges.length - 1];
+      if (previous && start <= previous.end) previous.end = Math.max(previous.end, end);
+      else ranges.push({ start, end });
+    }
+    if (ranges.length === 0) {
+      return value.length <= 500 ? value : value.slice(0, 500) + "\n…";
+    }
+    const parts = [];
+    for (const range of ranges.slice(0, maxRanges)) {
+      parts.push((range.start > 0 ? "… " : "") + value.slice(range.start, range.end) + (range.end < value.length ? " …" : ""));
+    }
+    if (ranges.length > maxRanges) parts.push("… 另有 " + (ranges.length - maxRanges) + " 组脱敏位置，请展开完整段落查看");
+    return parts.join("\n\n⋯\n\n");
+  }
+
   function createSvgElement(tag, attrs) {
     const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
     for (const [k, v] of Object.entries(attrs || {})) {
@@ -429,6 +453,7 @@ function evaluateSessionStatus(session, options = {}, now = Date.now()) {
     copyTextSafe: copyTextSafe,
     formatRelativeTime: formatRelativeTime,
     formatTokens: formatTokens,
+    buildRedactionExcerpt: buildRedactionExcerpt,
     buildFlightEnvelopeSvg: buildFlightEnvelopeSvg,
     buildMiniMeterSvg: buildMiniMeterSvg
   };

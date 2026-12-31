@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Pirten 开发者计划监控台</title>
-    <link rel="stylesheet" href="./styles.css?v=20270101a" />
+    <link rel="stylesheet" href="./styles.css?v=20270101c" />
   </head>
   <body>
     <main class="page-shell">
@@ -149,7 +149,7 @@
       <section class="request-panel" id="requestPanel" aria-label="请求数据对比">
         <div class="request-panel-head">
           <div class="request-panel-title-wrap">
-            <h2 class="section-title">请求数据对比</h2>
+            <h2 class="section-title">脱敏差异对比</h2>
             <span class="request-meta" id="requestMeta">等待首个请求…</span>
           </div>
           <div class="request-picker">
@@ -159,9 +159,10 @@
         </div>
         <p class="request-hint" id="requestHint"></p>
         <div class="request-tools" id="requestTools">
-          <button type="button" class="btn btn-small" id="btnReqExpandAll">全部展开</button>
-          <button type="button" class="btn btn-small" id="btnReqCollapseAll">全部收起</button>
-          <span class="request-tools-note">默认折叠 system / developer 指令，其余长内容只显示前 3 行；点条目右上角「展开全文」看完整内容。</span>
+          <button type="button" class="btn btn-small btn-primary" id="btnReqToggleFull" aria-pressed="false">查看完整请求</button>
+          <button type="button" class="btn btn-small hidden" id="btnReqExpandAll">全部展开</button>
+          <button type="button" class="btn btn-small hidden" id="btnReqCollapseAll">全部收起</button>
+          <span class="request-tools-note" id="requestToolsNote">默认只看脱敏位置附近的差异，未变化内容不占用页面。</span>
         </div>
         <div class="request-columns" id="requestColumns" aria-hidden="true">
           <div class="req-col-head req-col-head-before">原始请求（敏感值已隐藏）</div>
@@ -208,7 +209,7 @@
 
     <script src="_magpie/bridge.js"></script>
     <script src="./live-state.js"></script>
-    <script src="./shared-ui.js?v=20270101a"></script>
-    <script src="./app.js?v=20270101a"></script>
+    <script src="./shared-ui.js?v=20270101c"></script>
+    <script src="./app.js?v=20270101c"></script>
   </body>
 </html>

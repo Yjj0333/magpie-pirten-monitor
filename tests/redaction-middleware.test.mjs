@@ -193,6 +193,7 @@ test("新增登录与存储规则同时作用于面板隐藏原值和实际脱�
   const body = { input: [{ role: "user", content: "userPassword=preview-password\nCookie: SESSION=preview-cookie\ncurl -u alice:preview-curl-password https://example.com" }] };
   const original = structuredClone(body);
   const preview = previewPirtenRedaction(body, { includeBodies: true });
+  assert.equal(preview.total, 3, "密码、Cookie、curl 各命中一次，Cookie 不重复计数");
   const after = JSON.stringify(preview.afterBody);
   const before = JSON.stringify(preview.beforeBody);
   assertNoneOf(after, ["preview-password", "preview-cookie", "preview-curl-password"]);
