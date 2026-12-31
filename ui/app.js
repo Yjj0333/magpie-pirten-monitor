@@ -12,6 +12,9 @@
   let selectedRequestId = null;
   let requestSelectSignature = "";
   let requestRenderKey = "";
+  // 哪些条目被用户展开过（key = requestId|index），跨轮询保留
+  const expandedRequestItems = new Set();
+  let currentRequestItemNodes = [];
 
   function el(id) {
     return document.getElementById(id);
@@ -606,6 +609,26 @@
     return wrap;
   }
 
+  function applyRequestItemExpanded(entry) {
+    const expanded = expandedRequestItems.has(entry.key);
+    entry.block.classList.toggle("is-expanded", expanded);
+    if (entry.button) entry.button.textContent = expanded ? "收起" : "展开全文";
+  }
+
+  function toggleRequestItem(key, entry) {
+    if (expandedRequestItems.has(key)) expandedRequestItems.delete(key);
+    else expandedRequestItems.add(key);
+    applyRequestItemExpanded(entry);
+  }
+
+  function setAllRequestItemsExpanded(expand) {
+    for (const entry of currentRequestItemNodes) {
+      if (expand) expandedRequestItems.add(entry.key);
+      else expandedRequestItems.delete(entry.key);
+      applyRequestItemExpanded(entry);
+    }
+  }
+
   function renderRequestPreview(vm) {
     const panel = el("requestPanel");
     if (!panel) return;
@@ -654,7 +677,7 @@
       requestRenderKey = "__empty__";
       selectedRequestId = null;
       meta.textContent = "尚无请求预览";
-      hint.textContent = "发送一条 pirten 请求后，这里会左右并排显示它的完整内容：左侧为原始请求（敏感值已隐藏），右侧为实际发出的内容；最多保留最近 15 条，可在右上角下拉条切换查看。";
+      hint.textContent = "发送一条 pirten 请求后，这里会左右并排显示它的内容：左侧为原始请求（敏感值已隐藏），右侧为实际发出的内容；默认折叠系统指令、每段只显示前 3 行，点「展开全文」或「全部展开」可看完整内容；最多保留最近 15 条，可在右上角下拉条切换。";
       itemsBox.textContent = "";
       return;
     }
@@ -700,38 +723,72 @@
       hint.textContent =
         "本次请求命中脱敏 " + lr.redactedTotal + " 处" +
         (breakdown ? "（" + breakdown + "）" : "") +
-        "。左侧是原始请求（敏感值也以红色占位符隐藏，不回显明文），右侧是实际发往 pirten 的内容；两侧都是完整内容（在下方列表内滚动查看），红底标出的就是被脱敏的位置。";
+        "。左侧是原始请求（敏感值也以红色占位符隐藏，不回显明文），右侧是实际发往 pirten 的内容；红底标出的就是被脱敏的位置。默认折叠系统指令、长内容只显示前 3 行，点「展开全文」看完整内容。";
     } else {
-      hint.textContent = "本次请求未命中敏感凭据，左右两侧内容一致。";
+      hint.textContent = "本次请求未命中敏感凭据，左右两侧内容一致。默认折叠系统指令、长内容只显示前 3 行，点「展开全文」或「全部展开」看完整内容。";
     }
 
     itemsBox.textContent = "";
-    for (const item of lr.items || []) {
-      const block = document.createElement("div");
+    currentRequestItemNodes = [];
+    (lr.items || []).forEach(function (item, idx) {
       const beforeText = item.beforeText || "";
       const afterText = item.afterText || "";
-      if (/\[(?:REDACTED|HIDDEN)_[A-Z0-9_]+\]/.test(beforeText + afterText)) {
-        block.className = "req-item is-hit";
-      } else {
-        block.className = "req-item";
-      }
+      const role = String(item.role || "");
+      const labelText = item.label || "内容";
+      const isSystem = role === "system" || role === "developer" || labelText === "instructions" || labelText === "system";
+      const fullLen = Math.max(
+        typeof item.beforeLength === "number" ? item.beforeLength : beforeText.length,
+        typeof item.afterLength === "number" ? item.afterLength : afterText.length
+      );
+      const key = chosen.id + "|" + idx;
+
+      const block = document.createElement("div");
+      block.className = "req-item"
+        + (isSystem ? " is-system" : "")
+        + (/\[(?:REDACTED|HIDDEN)_[A-Z0-9_]+\]/.test(beforeText + afterText) ? " is-hit" : "");
 
       const head = document.createElement("div");
       head.className = "req-item-head";
+      const headMain = document.createElement("div");
+      headMain.className = "req-item-head-main";
       const label = document.createElement("span");
       label.className = "req-item-label";
-      label.textContent = item.label || "内容";
-      head.appendChild(label);
+      label.textContent = labelText;
+      const sub = document.createElement("span");
+      sub.className = "req-item-sub";
+      sub.textContent = (isSystem ? "系统指令 · " : "") + fullLen + " 字符";
+      headMain.appendChild(label);
+      headMain.appendChild(sub);
+      head.appendChild(headMain);
+
+      const needsToggle = isSystem || fullLen > 160;
+      let toggleBtn = null;
+      if (needsToggle) {
+        toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "btn btn-small req-toggle";
+        toggleBtn.textContent = "展开全文";
+        head.appendChild(toggleBtn);
+      }
 
       const pair = document.createElement("div");
       pair.className = "req-pair";
       pair.appendChild(buildRequestCell("before", beforeText, item.beforeLength, item.beforeTruncated));
       pair.appendChild(buildRequestCell("after", afterText, item.afterLength, item.afterTruncated));
 
+      const entry = { key: key, block: block, button: toggleBtn };
+      if (toggleBtn) {
+        toggleBtn.addEventListener("click", function () {
+          toggleRequestItem(key, entry);
+        });
+      }
+      currentRequestItemNodes.push(entry);
+
       block.appendChild(head);
       block.appendChild(pair);
       itemsBox.appendChild(block);
-    }
+      applyRequestItemExpanded(entry);
+    });
     if (lr.omittedItems > 0) {
       const more = document.createElement("div");
       more.className = "req-more";
@@ -817,6 +874,21 @@
       requestSelect.addEventListener("change", function () {
         selectedRequestId = requestSelect.value || null;
         if (currentViewModel) renderRequestPreview(currentViewModel);
+      });
+    }
+
+    const btnReqExpandAll = el("btnReqExpandAll");
+    if (btnReqExpandAll) {
+      btnReqExpandAll.addEventListener("click", function () {
+        setAllRequestItemsExpanded(true);
+      });
+    }
+
+    const btnReqCollapseAll = el("btnReqCollapseAll");
+    if (btnReqCollapseAll) {
+      btnReqCollapseAll.addEventListener("click", function () {
+        expandedRequestItems.clear();
+        setAllRequestItemsExpanded(false);
       });
     }
 

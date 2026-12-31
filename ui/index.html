@@ -80,6 +80,11 @@
           </div>
         </div>
         <p class="request-hint" id="requestHint"></p>
+        <div class="request-tools" id="requestTools">
+          <button type="button" class="btn btn-small" id="btnReqExpandAll">全部展开</button>
+          <button type="button" class="btn btn-small" id="btnReqCollapseAll">全部收起</button>
+          <span class="request-tools-note">默认折叠 system / developer 指令，其余长内容只显示前 3 行；点条目右上角「展开全文」看完整内容。</span>
+        </div>
         <div class="request-columns" id="requestColumns" aria-hidden="true">
           <div class="req-col-head req-col-head-before">原始请求（敏感值已隐藏）</div>
           <div class="req-col-head req-col-head-after">脱敏后（实际发出）<span class="req-col-legend">红底 = 脱敏命中</span></div>

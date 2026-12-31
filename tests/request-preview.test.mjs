@@ -321,4 +321,16 @@ test("面板结构：左右并排对比、请求下拉条、脱敏占位符标�
   assert.match(css, /\.request-columns\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+minmax\(0,\s*1fr\)/);
   // 条目不得在滚动列表里被 flex 压缩高度（否则长内容会被裁成一条缝）
   assert.match(css, /\.req-item\s*\{[^}]*flex:\s*0 0 auto/);
+  // 默认折叠：system/developer 指令不显示正文，其余长内容只显示前 3 行，展开后完整显示
+  assert.match(css, /\.req-item\.is-system:not\(\.is-expanded\)\s+\.req-pair\s*\{[^}]*display:\s*none/);
+  assert.match(css, /\.req-item:not\(\.is-expanded\):not\(\.is-system\)\s+\.req-cell-text\s*\{[^}]*max-height/);
+
+  // 折叠/展开交互
+  assert.match(html, /id="btnReqExpandAll"/);
+  assert.match(html, /id="btnReqCollapseAll"/);
+  assert.match(app, /expandedRequestItems/);
+  assert.match(app, /toggleRequestItem/);
+  assert.match(app, /setAllRequestItemsExpanded/);
+  assert.match(app, /isSystem/);
+  assert.match(app, /req-toggle/);
 });
