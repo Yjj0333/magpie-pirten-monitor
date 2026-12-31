@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Pirten 开发者计划监控台</title>
-    <link rel="stylesheet" href="./styles.css?v=20270101d" />
+    <link rel="stylesheet" href="./styles.css?v=20270101e" />
   </head>
   <body>
     <main class="page-shell">
@@ -69,14 +69,6 @@
             启用发前敏感凭据脱敏（只改请求副本；不改历史、会话 ID 与请求头；含 compaction 的请求原样透传）
           </label>
           <span class="session-meta" id="redactionAutoSaveHint"></span>
-        </div>
-        <div class="redact-provider-box" id="redactProviderBox">
-          <div class="redact-provider-head">
-            <span class="field-label">脱敏针对哪些供应商（列表读取自 Magpie，可多选；未勾选的供应商请求原样透传）</span>
-            <button type="button" class="btn btn-small" id="btnReloadProviders">重新读取供应商</button>
-          </div>
-          <div class="redact-provider-list" id="redactProviderList" role="group" aria-label="选择要脱敏的供应商"></div>
-          <span class="session-meta" id="redactProviderStatus">正在读取 Magpie 供应商列表…</span>
         </div>
         <div class="checkbox-row">
           <label>
@@ -215,7 +207,7 @@
 
     <script src="_magpie/bridge.js"></script>
     <script src="./live-state.js"></script>
-    <script src="./shared-ui.js?v=20270101d"></script>
-    <script src="./app.js?v=20270101d"></script>
+    <script src="./shared-ui.js?v=20270101e"></script>
+    <script src="./app.js?v=20270101e"></script>
   </body>
 </html>

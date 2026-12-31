@@ -205,9 +205,9 @@
     return { monitorProviders: monitorProviders, providerId: monitorProviders[0] };
   }
 
-  // 供应商多选列表在页面上有两处：主面板「发前脱敏」状态条内（主）和「阈值与提醒设置」抽屉内，两处始终同步渲染
-  const REDACT_PROVIDER_LIST_IDS = ["redactProviderListMain", "redactProviderList"];
-  const REDACT_PROVIDER_STATUS_IDS = ["redactProviderStatusMain", "redactProviderStatus"];
+  // 脱敏供应商只在主面板状态条提供一组多选，避免与设置抽屉重复；勾选自动保存。
+  const REDACT_PROVIDER_LIST_IDS = ["redactProviderListMain"];
+  const REDACT_PROVIDER_STATUS_IDS = ["redactProviderStatusMain"];
 
   function collectSelectedRedactProviders(scopeBox) {
     let box = scopeBox || null;
@@ -305,7 +305,7 @@
 
   function onRedactProviderToggle(scopeBox) {
     const redactProviders = collectSelectedRedactProviders(scopeBox);
-    // 两处列表同步成同一份勾选结果
+    // 重新渲染主面板列表，保留刚勾选的脱敏范围
     renderRedactProviderList(redactProviders);
     persistOptionsAndRender({ redactProviders: redactProviders });
     updateRedactProviderStatus(redactProviders.length);
@@ -1339,8 +1339,8 @@
       }
     });
 
-    // 重新读取 Magpie 供应商列表（主面板状态条与设置抽屉各有一个按钮）
-    for (const reloadId of ["btnReloadProviders", "btnReloadProvidersMain"]) {
+    // 重新读取 Magpie 供应商列表（主面板脱敏状态条）
+    for (const reloadId of ["btnReloadProvidersMain"]) {
       const reloadBtn = el(reloadId);
       if (reloadBtn) {
         reloadBtn.addEventListener("click", function () {
@@ -1407,7 +1407,7 @@
   UI.initMagpieBridge(function (savedOpts) {
     userOptions = Object.assign({}, userOptions, savedOpts);
     renderDashboard();
-    // 已保存的脱敏范围可能在桥接就绪前才同步过来；抽屉开着就整体刷新表单，否则至少刷新两处供应商列表。
+    // 已保存的脱敏范围可能在桥接就绪前才同步过来；抽屉开着就整体刷新表单，否则刷新主面板脱敏列表。
     const savedVmOpts = UI.projectViewModelWithOptions(rawSnapshot, userOptions).options;
     const drawer = el("settingsDrawer");
     if (drawer && !drawer.classList.contains("hidden")) {

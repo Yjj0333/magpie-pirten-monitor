@@ -126,19 +126,19 @@ test("端到端钩子：勾选多个供应商后，各自的请求都会生成�
   assert.deepEqual(Array.from(projected3.redaction.providers), []);
 });
 
-test("面板结构：脱敏供应商多选列表读取自 Magpie providers:list，主面板状态条与设置抽屉各有一处并保持同步", () => {
+test("面板结构：脱敏供应商只在主面板保留一组多选，设置抽屉保留总开关", () => {
   const html = fs.readFileSync(path.join(PROJECT_ROOT, "ui", "index.html"), "utf8");
-  // 设置抽屉内的供应商多选
-  assert.match(html, /id="redactProviderList"/);
-  assert.match(html, /id="btnReloadProviders"/);
-  assert.match(html, /id="redactProviderStatus"/);
-  // 主面板「发前脱敏状态」条内的供应商多选（无需打开抽屉也能看到）
+  // 主面板「发前脱敏状态」条内的唯一供应商多选，无需打开抽屉即可操作
   const stripStart = html.indexOf('id="redactionStrip"');
   const stripEnd = html.indexOf("</section>", stripStart);
   const stripHtml = html.slice(stripStart, stripEnd);
   assert.match(stripHtml, /id="redactProviderListMain"/);
   assert.match(stripHtml, /id="btnReloadProvidersMain"/);
   assert.match(stripHtml, /id="redactProviderStatusMain"/);
+  assert.doesNotMatch(html, /id="redactProviderList"/);
+  assert.doesNotMatch(html, /id="redactProviderStatus"/);
+  assert.doesNotMatch(html, /id="btnReloadProviders"/);
+  assert.match(html, /id="optPirtenRedaction"/);
   // 设置抽屉紧跟在顶栏之后，避免被长长的请求数据对比面板挤到页面底部
   const drawerAt = html.indexOf('id="settingsDrawer"');
   const ledgerAt = html.indexOf('class="ledger-strip"');
@@ -151,7 +151,7 @@ test("面板结构：脱敏供应商多选列表读取自 Magpie providers:list�
   assert.match(app, /read\("providers:list"\)/);
   assert.match(app, /redactProviders/);
   assert.match(app, /data-provider-id/);
-  assert.match(app, /REDACT_PROVIDER_LIST_IDS\s*=\s*\[\s*"redactProviderListMain",\s*"redactProviderList"\s*\]/);
+  assert.match(app, /REDACT_PROVIDER_LIST_IDS\s*=\s*\[\s*"redactProviderListMain"\s*\]/);
   assert.match(app, /scrollIntoView/);
 
   const css = fs.readFileSync(path.join(PROJECT_ROOT, "ui", "styles.css"), "utf8");
