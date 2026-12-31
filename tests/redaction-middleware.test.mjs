@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { onProvider } from "../pirten.redaction.middleware.mjs";
+import { onProvider, previewPirtenRedaction } from "../pirten.redaction.middleware.mjs";
 
 const sample = "synthetic-only-".repeat(3);
 const ctx = (options = {}) => ({ provider: { id: "pirten" }, protocol: "responses", path: "/v1/responses", options });
@@ -73,4 +73,149 @@ test("保留 Magpie 原生占位符与长整型数字精度", () => {
   assert.match(text, /\{\{PIRTON_TOKEN_abcdefgh\}\}/);
   assert.match(text, /12345678901234567890/);
   assert.doesNotMatch(text, /synthetic-only/);
+});
+
+function assertNoneOf(text, values) {
+  for (const value of values) assert.equal(text.includes(value), false, "仍包含合成敏感值：" + value);
+}
+
+test("登录凭据：驼峰键、中文键、Session、Cookie、PIN 均脱敏，账号与普通设置保留", () => {
+  const body = {
+    input: [
+      { role: "user", content: [
+        "userPassword=camel-password\nloginPassword=login-password\nclientSecret=client-secret\nidToken=id-token",
+        "Cookie: sessionid=cookie-line; theme=dark\nSet-Cookie: SESSION=set-cookie-secret; HttpOnly",
+        "密码：chinese-password\n访问令牌=chinese-token"
+      ].join("\n") },
+      { role: "user", content: {
+        username: "alice",
+        userPassword: "object-password",
+        clientSecret: "object-client-secret",
+        session_id: "object-session-id",
+        sid: "object-sid",
+        cookieValue: "object-cookie-value",
+        tokenValue: "object-token-value",
+        pin: 1234,
+        theme: "dark"
+      } },
+      { role: "user", content: { headers: [
+        { name: "Cookie", value: "sid=header-cookie" },
+        { name: "Set-Cookie", value: "SESSION=header-set-cookie" },
+        { name: "Accept", value: "application/json" }
+      ] } }
+    ]
+  };
+  const original = structuredClone(body);
+  const result = onProvider(body, ctx());
+  const text = JSON.stringify(result);
+  assertNoneOf(text, [
+    "camel-password", "login-password", "client-secret", "id-token", "cookie-line", "set-cookie-secret",
+    "chinese-password", "chinese-token", "object-password", "object-client-secret", "object-session-id",
+    "object-sid", "object-cookie-value", "object-token-value", "header-cookie", "header-set-cookie"
+  ]);
+  assert.match(text, /alice/);
+  assert.match(text, /dark/);
+  assert.match(text, /application\/json/);
+  assert.match(text, /\[REDACTED_PASSWORD\]/);
+  assert.match(text, /\[REDACTED_TOKEN\]/);
+  assert.match(text, /\[REDACTED_HEADER\]/);
+  assert.deepEqual(body, original);
+});
+
+test("浏览器存储、Cookie 导出和密码库 name/value 记录会脱敏", () => {
+  const body = {
+    input: [
+      { role: "user", content: "localStorage.setItem(\"accessToken\", \"local-token\"); sessionStorage.setItem(\"refreshToken\", \"refresh-token\"); localStorage.setItem(\"theme\", \"dark\");" },
+      { role: "user", content: [
+        { name: "SESSION", value: "browser-cookie-secret", domain: "example.com", path: "/", httpOnly: true },
+        { name: "databasePassword", value: "vault-password" },
+        { name: "serviceToken", value: "concealed-token", type: "concealed" },
+        { name: "note", value: "ordinary-note", type: "text" }
+      ] },
+      { role: "user", content: { cookies: { CUSTOM_SESSION: "cookie-map-secret", other: "cookie-map-other" } } }
+    ]
+  };
+  const result = onProvider(body, ctx());
+  const text = JSON.stringify(result);
+  assertNoneOf(text, ["local-token", "refresh-token", "browser-cookie-secret", "vault-password", "concealed-token", "cookie-map-secret", "cookie-map-other"]);
+  assert.match(text, /theme/);
+  assert.match(text, /dark/);
+  assert.match(text, /ordinary-note/);
+  assert.match(text, /example\.com/);
+});
+
+test("常见凭证存储：env/netrc/npmrc/Git/URL/curl/Docker/Kubernetes/AWS/服务账号", () => {
+  const dockerConfig = { auths: { "registry.example.com": { auth: "ZG9ja2VyLXNlY3JldA==", identitytoken: "docker-identity-token" } } };
+  const serviceAccount = JSON.stringify({ client_email: "service@example.com", private_key: "service-private-key", client_id: "visible-client-id" });
+  const text = [
+    "DB_PASS=env-db-password\nJWT_SECRET=env-jwt-secret\nSSHPASS=env-ssh-password",
+    "AWS_ACCESS_KEY_ID=AKIAABCDEFGHIJKLMNOP\nAWS_SECRET_ACCESS_KEY=env-aws-secret\nAWS_SESSION_TOKEN=env-aws-session",
+    "machine git.example.com\n  login alice\n  password netrc-password",
+    "//registry.npmjs.org/:_auth=npm-basic-secret\n//registry.npmjs.org/:_authToken=npm_abcdefghijklmnopqrstuvwxyz123456",
+    "https://alice:git-url-password@git.example.com/repo.git",
+    "curl --user alice:curl-password https://example.com/login",
+    "-----BEGIN PGP PRIVATE KEY BLOCK-----\npgp-private-material\n-----END PGP PRIVATE KEY BLOCK-----"
+  ].join("\n");
+  const body = { input: [
+    { role: "user", content: text },
+    { role: "user", content: { dockerConfig, kubernetesSecret: { data: { ".dockerconfigjson": JSON.stringify(dockerConfig) } }, serviceAccount } }
+  ] };
+  const result = onProvider(body, ctx());
+  const serialized = JSON.stringify(result);
+  assertNoneOf(serialized, [
+    "env-db-password", "env-jwt-secret", "env-ssh-password", "AKIAABCDEFGHIJKLMNOP", "env-aws-secret", "env-aws-session",
+    "netrc-password", "npm-basic-secret", "npm_abcdefghijklmnopqrstuvwxyz123456", "git-url-password", "curl-password",
+    "pgp-private-material", "ZG9ja2VyLXNlY3JldA==", "docker-identity-token", "service-private-key"
+  ]);
+  assert.match(serialized, /alice/);
+  assert.match(serialized, /service@example\.com/);
+  assert.match(serialized, /visible-client-id/);
+  assert.match(serialized, /\[REDACTED_PRIVATE_KEY\]/);
+});
+
+test("浏览器与密码管理器 CSV 导出按表头脱敏敏感列", () => {
+  const csv = [
+    "name,url,username,password,note",
+    "Example,https://example.com,alice,csv-password,visible-note",
+    'Quoted,https://quoted.example.com,bob,"csv,password,2","still-visible"'
+  ].join("\n");
+  const firefox = '"url","username","password"\n"https://firefox.example.com","carol","firefox-password"';
+  const result = onProvider({ input: [{ role: "user", content: csv + "\n" + firefox }] }, ctx());
+  const text = JSON.stringify(result);
+  assertNoneOf(text, ["csv-password", "csv,password,2", "firefox-password"]);
+  assert.match(text, /visible-note/);
+  assert.match(text, /still-visible/);
+  assert.match(text, /alice/);
+  assert.match(text, /carol/);
+});
+
+test("新增登录与存储规则同时作用于面板隐藏原值和实际脱敏副本，非 pirten 仍透传", () => {
+  const body = { input: [{ role: "user", content: "userPassword=preview-password\nCookie: SESSION=preview-cookie\ncurl -u alice:preview-curl-password https://example.com" }] };
+  const original = structuredClone(body);
+  const preview = previewPirtenRedaction(body, { includeBodies: true });
+  const after = JSON.stringify(preview.afterBody);
+  const before = JSON.stringify(preview.beforeBody);
+  assertNoneOf(after, ["preview-password", "preview-cookie", "preview-curl-password"]);
+  assertNoneOf(before, ["preview-password", "preview-cookie", "preview-curl-password"]);
+  assert.match(after, /\[REDACTED_PASSWORD\]/);
+  assert.match(before, /\[HIDDEN_PASSWORD\]/);
+  assert.match(before, /\[HIDDEN_HEADER\]/);
+  assert.deepEqual(body, original);
+  assert.equal(onProvider(body, { provider: { id: "other" }, options: {} }), undefined);
+});
+
+test("普通账号资料和非敏感配置不被新增规则误改", () => {
+  const clean = { input: [{ role: "user", content: {
+    username: "alice@example.com",
+    login: "alice",
+    account: "12345678901234567890",
+    passwordHint: "eight characters",
+    passwordPolicy: "strict",
+    authenticationMethod: "password",
+    sessionTimeout: 30,
+    clientSecretName: "example-name",
+    apiKeyName: "example-key-name",
+    theme: "dark"
+  } }] };
+  assert.equal(onProvider(clean, ctx()), undefined);
 });

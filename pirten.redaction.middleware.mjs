@@ -46,24 +46,81 @@ function readProviderId(ctx) {
 
 // A masked value still leaves a credential header in recorded code samples.
 const AUTH_HEADER = "(?:(?:proxy-)?authorization|(?:x-)?api-key|x-auth-token)";
-const AUTH_FIELD = new RegExp("^" + AUTH_HEADER + "$", "i");
-const QUOTED_HEADER = `["']${AUTH_HEADER}["']`;
-const AUTH_HEADER_LITERAL = new RegExp(
-  String.raw`"${AUTH_HEADER}[ \t]*:(?:\\.|[^"\\\r\n])*"|'${AUTH_HEADER}[ \t]*:(?:\\.|[^'\\\r\n])*'`,
+const CREDENTIAL_HEADER = "(?:" + AUTH_HEADER + "|cookie|set-cookie)";
+const CREDENTIAL_FIELD = new RegExp("^" + CREDENTIAL_HEADER + "$", "i");
+const QUOTED_HEADER = `["']${CREDENTIAL_HEADER}["']`;
+const CREDENTIAL_HEADER_LITERAL = new RegExp(
+  String.raw`"${CREDENTIAL_HEADER}[ \t]*:(?:\\.|[^"\\\r\n])*"|'${CREDENTIAL_HEADER}[ \t]*:(?:\\.|[^'\\\r\n])*'`,
   "gi"
 );
 // Cover header lines, object literals, indexed assignments and set(name, value).
-const AUTH_ASSIGNMENT = new RegExp(
-  String.raw`(?:(?:\[${QUOTED_HEADER}\]|\b${AUTH_HEADER})[ \t]*[:=]|${QUOTED_HEADER}[ \t]*[:,=])[ \t]*` +
+const CREDENTIAL_ASSIGNMENT = new RegExp(
+  String.raw`(?:(?:\[${QUOTED_HEADER}\]|\b${CREDENTIAL_HEADER})[ \t]*[:=]|${QUOTED_HEADER}[ \t]*[:,=])[ \t]*` +
   String.raw`(?:(?:Bearer|Basic|Token)[ \t]+)?(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\x60[^\x60\r\n]*\x60|[^\s,;"'\x60]*)`,
   "gi"
 );
+const COOKIE_HEADER_LINE = /(^[\t ]*(?:cookie|set-cookie)[\t ]*:[\t ]*)([^\r\n]*)/gim;
 const MAGPIE_NATIVE_MARKER = /\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}/g;
 const MAGPIE_NATIVE_MARKER_ONLY = /^\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}$/;
 const PIRTEN_COPIED_REF = /pirten_ref:v[0-9]+:[A-Za-z0-9_-]+={0,2}/g;
 const JSON_NUMBER_TAG = "\u0000tg-num:";
 const JSON_TOKEN_RE = /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
 const JSON_TAGGED_NUMBER_RE = /"\\u0000tg-num:([-+.\deE]+)"/g;
+const JSON_STRING_FIELD = /^(?:arguments|output|content|text|input|instructions|system)$/i;
+const SENSITIVE_JSON_FIELD = /(?:credential|secret|token|password|cookie|session|auth|dockerconfigjson|stringdata|serviceaccount)/i;
+
+function normalizeCredentialField(field) {
+  return typeof field === "string" ? field.replace(/[^A-Za-z0-9]/g, "").toLowerCase() : "";
+}
+
+// Match snake_case, kebab-case, camelCase, dotted keys and common Chinese labels.
+// Usernames, account names, email addresses and ordinary record IDs are deliberately not secrets.
+function credentialKindForField(field) {
+  if (typeof field !== "string") return "";
+  const raw = field.trim();
+  const key = normalizeCredentialField(raw);
+  if (!key && !raw) return "";
+  if (/(?:密码|口令|验证码)/.test(raw)) return "PASSWORD";
+  if (/私钥/.test(raw) || /privatekey$/.test(key) || /^(?:privatekeyvalue)$/.test(key)) return "PRIVATE_KEY";
+  if (/密钥/.test(raw) || /(?:apikey|accesskeyid|accesskey|secretkey|secretaccesskey|accountkey|consumerkey|encryptionkey|signingkey|masterkey)$/.test(key) || /^(?:apikeyvalue)$/.test(key)) return "API_KEY";
+  if (/(?:令牌|凭证|凭据|会话)/.test(raw)) return "TOKEN";
+  if (
+    /(?:password|passwd|pwd|passphrase|passcode)$/.test(key) ||
+    /^(?:pass|pin|pincode|sshpass|dbpass|userpass|loginpass|passwordvalue|passwordhash|passwdhash|pwdhash|passhash|passwordsalt|pinsalt|pinhash)$/.test(key) ||
+    /^(?:otp|totp|hotp|otppin)$/.test(key) ||
+    /(?:mfacode|otpcode|backupcodes?|recoverycodes?|verificationcode|securitycode|securityanswers?|secretanswers?)$/.test(key)
+  ) return "PASSWORD";
+  if (
+    /(?:token|secret|credentials?|assertion|jwt|auth)$/.test(key) ||
+    /(?:session|sessionid|sessionkey|cookie)$/.test(key) ||
+    /^(?:sid|jsessionid|phpsessid|samlresponse|keyring|totpseed|hotpseed|authentication|cookievalue|cookiestring|cookieheader|sessionvalue|sessiondata|credentialvalue|authvalue|tokenvalue|secretvalue)$/.test(key)
+  ) return "TOKEN";
+  return "";
+}
+
+function shouldParseJsonField(field) {
+  const normalized = normalizeCredentialField(field);
+  return JSON_STRING_FIELD.test(field) || normalized === "data" || SENSITIVE_JSON_FIELD.test(normalized);
+}
+
+function isCookieRecord(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  if (typeof value.name !== "string" || typeof value.value !== "string") return false;
+  return ["domain", "path", "expires", "expirationDate", "httpOnly", "secure", "sameSite", "hostOnly", "session"]
+    .some(key => Object.prototype.hasOwnProperty.call(value, key));
+}
+
+// Vaults and browser/storage exports often use {name/key, value, type/sensitive/concealed}.
+function credentialKindForValueRecord(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value) || typeof value.value !== "string") return "";
+  const namedKind = credentialKindForField(typeof value.name === "string" ? value.name : typeof value.key === "string" ? value.key : "");
+  if (namedKind) return namedKind;
+  if (value.sensitive === true || value.concealed === true) return "TOKEN";
+  if (typeof value.type === "string" && /^(?:password|secret|concealed|token|credential)$/i.test(value.type)) {
+    return value.type.toLowerCase() === "password" ? "PASSWORD" : "TOKEN";
+  }
+  return "";
+}
 
 function extractNativeMarkers(text) {
   if (typeof text !== "string" || !text.includes("{{")) return "";
@@ -92,33 +149,137 @@ function sanitizePirtenBody(body, mode = "redacted") {
     }
     return mark(kind);
   }
+  function shouldPreserveValue(value) {
+    return !value || /^(?:\[(?:REDACTED|HIDDEN)_|\$|process\.env\.|os\.environ|<|\*+$)/.test(value) || MAGPIE_NATIVE_MARKER_ONLY.test(value);
+  }
+  function maskSecretValue(value, kind) {
+    if (typeof value !== "string" || shouldPreserveValue(value.trim())) return value;
+    return maskOrPreserve(value, kind);
+  }
+  function maskAssignedValue(match, prefix, double, single, plain, forcedKind = "") {
+    const kind = forcedKind || credentialKindForField(prefix);
+    if (!kind) return match;
+    let value = double ?? single ?? plain;
+    let quote = double !== undefined ? '"' : single !== undefined ? "'" : "";
+    if (!quote && value && value.length >= 2 && value[0] === "`" && value[value.length - 1] === "`") {
+      quote = "`";
+      value = value.slice(1, -1);
+    }
+    if (shouldPreserveValue(value)) return match;
+    return prefix + quote + maskOrPreserve(value, kind) + quote;
+  }
+  function parseCsvLine(line) {
+    const cells = [];
+    let start = 0;
+    let quoted = false;
+    for (let i = 0; i <= line.length; i++) {
+      const char = line[i];
+      if (char === '"') {
+        if (quoted && line[i + 1] === '"') i++;
+        else quoted = !quoted;
+      }
+      if (i === line.length || (char === "," && !quoted)) {
+        const raw = line.slice(start, i);
+        const trimmed = raw.trim();
+        const value = trimmed.length >= 2 && trimmed[0] === '"' && trimmed[trimmed.length - 1] === '"'
+          ? trimmed.slice(1, -1).replace(/""/g, '"')
+          : trimmed;
+        cells.push({ start, end: i, raw, value });
+        start = i + 1;
+      }
+    }
+    return cells;
+  }
+  function maskCredentialCsv(text) {
+    if (!text.includes(",") || !/(?:password|passwd|pwd|token|secret|credential|cookie|密码|口令|令牌|凭证)/i.test(text)) return text;
+    const parts = text.split(/(\r\n|\n|\r)/);
+    for (let i = 0; i < parts.length; i += 2) {
+      const header = parseCsvLine(parts[i]);
+      if (header.length < 2) continue;
+      const kinds = header.map(cell => credentialKindForField(cell.value));
+      if (!kinds.some(Boolean)) continue;
+      const normalizedHeaders = header.map(cell => normalizeCredentialField(cell.value));
+      if (!normalizedHeaders.some(key => /^(?:name|url|uri|username|user|login|account|domain|key)$/.test(key))) continue;
+      let rowIndex = i + 2;
+      for (; rowIndex < parts.length; rowIndex += 2) {
+        if (!parts[rowIndex].trim()) break;
+        const cells = parseCsvLine(parts[rowIndex]);
+        if (cells.length !== header.length) break;
+        let row = parts[rowIndex];
+        let changed = false;
+        for (let c = cells.length - 1; c >= 0; c--) {
+          if (!kinds[c] || shouldPreserveValue(cells[c].value)) continue;
+          row = row.slice(0, cells[c].start) + maskOrPreserve(cells[c].value, kinds[c]) + row.slice(cells[c].end);
+          changed = true;
+        }
+        if (changed) parts[rowIndex] = row;
+      }
+      if (rowIndex > i + 2) i = rowIndex - 2;
+    }
+    return parts.join("");
+  }
   function clean(text) {
-    let out = text;
+    let out = maskCredentialCsv(text);
     if (out.includes("pirten_ref:")) {
       out = out.replace(PIRTEN_COPIED_REF, () => mark("PIRTEN_REF"));
     }
     return out
-      .replace(/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|$)/g, match => maskOrPreserve(match, "PRIVATE_KEY"))
-      .replace(/(\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis[s]?|amqp[s]?):\/\/[^\s:/@]*:)([^\s/@]+)@/gi, (match, prefix, secret) => {
-        if (MAGPIE_NATIVE_MARKER_ONLY.test(secret)) return match;
+      .replace(/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|$)/g, match => maskOrPreserve(match, "PRIVATE_KEY"))
+      // URL userinfo: HTTP(S), Git, database and other schemes. Keep the username, mask only the password.
+      .replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]*:)([^\s/@]+)@/gi, (match, prefix, secret) => {
+        if (shouldPreserveValue(secret)) return match;
         return prefix + maskOrPreserve(secret, "PASSWORD") + "@";
       })
-      .replace(AUTH_HEADER_LITERAL, literal => literal[0] + maskOrPreserve(literal, "HEADER") + literal[0])
-      .replace(AUTH_ASSIGNMENT, match => maskOrPreserve(match, "HEADER"))
+      .replace(CREDENTIAL_HEADER_LITERAL, literal => literal[0] + maskOrPreserve(literal, "HEADER") + literal[0])
+      .replace(COOKIE_HEADER_LINE, (match, prefix, value) => shouldPreserveValue(value.trim()) ? match : prefix + maskOrPreserve(value, "HEADER"))
+      .replace(CREDENTIAL_ASSIGNMENT, match => maskOrPreserve(match, "HEADER"))
       .replace(/\b(?:Bearer|Basic)[ \t]+(?:\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}|[a-z0-9._~+\/=\-]{6,}|\[(?:REDACTED|HIDDEN)_[A-Z0-9_]+\]|<[^>\r\n]+>|\*+)/gi, match => maskOrPreserve(match, "TOKEN"))
-      .replace(/\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[\w-]{35}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[\w-]{12,}|eyJ[\w-]{6,}\.[\w-]+\.[\w-]+)/g, value => mark(value.startsWith("sk-") ? "API_KEY" : "TOKEN"))
-      .replace(/(\b(?:[\w-]+[_-])?(?:api[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?)?token|secret(?:[_-]?access[_-]?key)?|password|passwd|pwd)["']?[ \t]*[:=][ \t]*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|(\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}|[^\s,;"'&}\]]+))/gi, (match, prefix, double, single, plain) => {
-        const value = double ?? single ?? plain;
-        if (!value || /^(?:\[(?:REDACTED|HIDDEN)_|\$|process\.env\.|os\.environ|<|\*+$)/.test(value) || MAGPIE_NATIVE_MARKER_ONLY.test(value)) return match;
-        const quote = double !== undefined ? '"' : single !== undefined ? "'" : "";
-        const kind = /pass|pwd/i.test(prefix) ? "PASSWORD" : /api[_-]?key/i.test(prefix) ? "API_KEY" : "TOKEN";
+      .replace(/\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{16,}|glpat-[A-Za-z0-9_-]{16,}|dckr_pat_[A-Za-z0-9_-]{16,}|dop_v1_[a-f0-9]{32,}|AIza[\w-]{35}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[\w-]{12,}|eyJ[\w-]{6,}\.[\w-]+\.[\w-]+)/g, value => mark(/^(?:sk-|npm_|pypi-|dckr_pat_)/.test(value) ? "API_KEY" : "TOKEN"))
+      // Browser storage calls: localStorage.setItem("accessToken", "...") and sessionStorage equivalents.
+      .replace(/(\b(?:localStorage|sessionStorage)\.setItem\(\s*["']([^"']+)["']\s*,\s*)("(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^)\r\n]+)/g, (match, prefix, key, raw) => {
+        const kind = credentialKindForField(key);
+        if (!kind) return match;
+        const quote = raw[0] === '"' || raw[0] === "'" ? raw[0] : "";
+        const value = quote ? raw.slice(1, -1) : raw;
+        if (shouldPreserveValue(value)) return match;
         return prefix + quote + maskOrPreserve(value, kind) + quote;
+      })
+      // curl --user / -u with an inline password. A username without ':password' is left alone.
+      .replace(/(\bcurl\b[^\r\n]*?\s(?:-u|--user)(?:=|[ \t]+))("(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s]+)/gi, (match, prefix, raw) => {
+        const quote = raw[0] === '"' || raw[0] === "'" ? raw[0] : "";
+        const value = quote ? raw.slice(1, -1) : raw;
+        const colon = value.indexOf(":");
+        if (colon < 0) return match;
+        const username = value.slice(0, colon);
+        const secret = value.slice(colon + 1);
+        if (shouldPreserveValue(secret)) return match;
+        return prefix + quote + username + ":" + maskOrPreserve(secret, "PASSWORD") + quote;
+      })
+      // Simple XML credential elements, including <password> and <clientSecret>.
+      .replace(/<([A-Za-z_][\w:.-]*)(\s[^<>]*)?>([^<>\r\n]+)<\/\1>/g, (match, tag, attrs = "", value) => {
+        const kind = credentialKindForField(tag);
+        if (!kind || shouldPreserveValue(value.trim())) return match;
+        return "<" + tag + attrs + ">" + maskOrPreserve(value, kind) + "</" + tag + ">";
+      })
+      // Generic assignments are candidates only; the callback masks them when the key is credential-like.
+      .replace(/(\b[A-Za-z_][A-Za-z0-9_.-]{0,80}["']?[ \t]*[:=][ \t]*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|(\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}|[^\s,;"'&}\]]+))/g, (match, prefix, double, single, plain) => maskAssignedValue(match, prefix, double, single, plain))
+      // Common Chinese login/credential labels, including full-width colons.
+      .replace(/((?:密码|口令|验证码|访问令牌|令牌|密钥|私钥|凭证|凭据|会话(?:ID|编号)?)["']?[ \t]*[:：=][ \t]*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;，；"'&}\]]+))/gi, (match, prefix, double, single, plain) => maskAssignedValue(match, prefix, double, single, plain))
+      // .netrc / .authinfo style: a line beginning with "password" followed by whitespace.
+      .replace(/(^[\t ]*password[\t ]+)(?![:=])("[^"\r\n]*"|'[^'\r\n]*'|[^\s\r\n]+)/gim, (match, prefix, raw) => {
+        const quote = raw[0] === '"' || raw[0] === "'" ? raw[0] : "";
+        const value = quote ? raw.slice(1, -1) : raw;
+        if (shouldPreserveValue(value)) return match;
+        return prefix + quote + maskOrPreserve(value, "PASSWORD") + quote;
       });
   }
   function visit(value, field) {
     if (typeof value === "string") {
-      if (value.startsWith(JSON_NUMBER_TAG)) return value;
-      if (/^(?:arguments|output|content|text|input|instructions|system)$/.test(field) && /^\s*[\[{]/.test(value)) {
+      if (value.startsWith(JSON_NUMBER_TAG)) {
+        const numericKind = credentialKindForField(field);
+        return numericKind ? mark(numericKind) : value;
+      }
+      if (shouldParseJsonField(field) && /^\s*[\[{]/.test(value)) {
         try {
           JSON.parse(value);
           const tagged = value.replace(JSON_TOKEN_RE, token => token[0] === '"' ? token : JSON.stringify(JSON_NUMBER_TAG + token));
@@ -127,12 +288,13 @@ function sanitizePirtenBody(body, mode = "redacted") {
           return sanitized === parsed ? value : JSON.stringify(sanitized).replace(JSON_TAGGED_NUMBER_RE, "$1");
         } catch {}
       }
-      if (value && /(?:^|[_-])(?:api[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?)?token|password|passwd|pwd|secret(?:[_-]?access[_-]?key)?|private[_-]?key)$/i.test(field)) {
-        const trimmed = value.trim();
-        if (MAGPIE_NATIVE_MARKER_ONLY.test(trimmed) || /^\[(?:REDACTED|HIDDEN)_[A-Z0-9_]+\]$/.test(trimmed)) return value;
-        return maskOrPreserve(value, /pass|pwd/i.test(field) ? "PASSWORD" : /private/i.test(field) ? "PRIVATE_KEY" : /api/i.test(field) ? "API_KEY" : "TOKEN");
-      }
+      const fieldKind = credentialKindForField(field);
+      if (value && fieldKind) return maskSecretValue(value, fieldKind);
       return clean(value);
+    }
+    if (typeof value === "number" && Number.isFinite(value)) {
+      const numericKind = credentialKindForField(field);
+      return numericKind ? mark(numericKind) : value;
     }
     if (!value || typeof value !== "object" || value.type === "compaction") return value;
     if (Array.isArray(value) && /^(?:headers|requestHeaders|request_headers)$/i.test(field)) {
@@ -140,7 +302,7 @@ function sanitizePirtenBody(body, mode = "redacted") {
       let headerChanged = false;
       for (const entry of value) {
         const name = Array.isArray(entry) ? entry[0] : entry && (entry.name || entry.key);
-        if (typeof name !== "string" || !AUTH_FIELD.test(name.trim())) {
+        if (typeof name !== "string" || !CREDENTIAL_FIELD.test(name.trim())) {
           retained.push(entry);
           continue;
         }
@@ -155,9 +317,10 @@ function sanitizePirtenBody(body, mode = "redacted") {
       if (headerChanged) value = retained;
     }
     let next = value;
+    const cookieContainer = /^(?:cookie|cookies|cookiejar)$/.test(normalizeCredentialField(field)) && !isCookieRecord(value);
     for (const key of Object.keys(value)) {
       if (/^(?:encrypted_content|id|call_id|type|role|image_url|file_data|file_id|audio|signature)$/.test(key)) continue;
-      if (AUTH_FIELD.test(key.trim())) {
+      if (CREDENTIAL_FIELD.test(key.trim())) {
         if (next === value) next = { ...value };
         const rawVal = value[key];
         const markers = extractNativeMarkers(typeof rawVal === "string" ? rawVal : rawVal && typeof rawVal === "object" ? JSON.stringify(rawVal) : "");
@@ -173,7 +336,16 @@ function sanitizePirtenBody(body, mode = "redacted") {
         }
         continue;
       }
-      const updated = visit(value[key], key);
+      let updated;
+      if (key === "value" && isCookieRecord(value)) {
+        updated = maskSecretValue(value[key], "TOKEN");
+      } else if (key === "value" && credentialKindForValueRecord(value)) {
+        updated = maskSecretValue(value[key], credentialKindForValueRecord(value));
+      } else if (cookieContainer && (typeof value[key] === "string" || typeof value[key] === "number")) {
+        updated = typeof value[key] === "string" ? maskSecretValue(value[key], "TOKEN") : mark("TOKEN");
+      } else {
+        updated = visit(value[key], key);
+      }
       if (updated === value[key]) continue;
       if (next === value) next = Array.isArray(value) ? value.slice() : { ...value };
       Object.defineProperty(next, key, { value: updated, writable: true, enumerable: true, configurable: true });
