@@ -8,7 +8,10 @@
   let userOptions = {};
   let toastTimer = null;
   let currentViewModel = null;
-  let requestViewMode = "after";
+  // 请求预览面板：selectedRequestId 为 null 表示跟随最新一条；用户在下拉条选了历史请求后固定看那一条
+  let selectedRequestId = null;
+  let requestSelectSignature = "";
+  let requestRenderKey = "";
 
   function el(id) {
     return document.getElementById(id);
@@ -572,83 +575,161 @@
     }
   }
 
+  function requestSizeLabel(bytes) {
+    const n = Number(bytes) || 0;
+    return n >= 1024 ? (n / 1024).toFixed(1) + " KB" : n + " B";
+  }
+
+  function buildRequestOptionLabel(item, seqNo) {
+    const hit = item.changed ? "脱敏 " + (item.redactedTotal || 0) + " 处" : "无命中";
+    return "#" + seqNo + " · " + formatClockTime(item.capturedAt) + " · " + hit + " · " + requestSizeLabel(item.bytes);
+  }
+
+  function buildRequestCell(side, text, fullLength, truncated) {
+    const wrap = document.createElement("div");
+    wrap.className = "req-cell req-cell-" + side;
+    const meta = document.createElement("div");
+    meta.className = "req-cell-meta";
+    const sideTag = document.createElement("span");
+    sideTag.className = "req-cell-side";
+    sideTag.textContent = side === "before" ? "原始请求（敏感值已隐藏）" : "脱敏后（实际发出）";
+    meta.appendChild(sideTag);
+    const len = document.createElement("span");
+    len.className = "req-cell-len";
+    len.textContent = (fullLength != null ? fullLength : text.length) + " 字符" + (truncated ? " · 仅显示前 " + text.length + " 字符" : "");
+    meta.appendChild(len);
+    const pre = document.createElement("pre");
+    pre.className = "req-cell-text";
+    appendHighlightedRequestText(pre, text);
+    wrap.appendChild(meta);
+    wrap.appendChild(pre);
+    return wrap;
+  }
+
   function renderRequestPreview(vm) {
     const panel = el("requestPanel");
     if (!panel) return;
     const meta = el("requestMeta");
     const hint = el("requestHint");
     const itemsBox = el("requestItems");
-    const btnAfter = el("btnReqViewAfter");
-    const btnBefore = el("btnReqViewBefore");
-    if (!meta || !hint || !itemsBox || !btnAfter || !btnBefore) return;
+    const select = el("requestSelect");
+    if (!meta || !hint || !itemsBox || !select) return;
 
     const redactionEnabled = !vm.redaction || vm.redaction.enabled !== false;
-    const lr = vm.lastRequest || null;
-    itemsBox.textContent = "";
-    btnAfter.classList.toggle("is-active", requestViewMode === "after");
-    btnBefore.classList.toggle("is-active", requestViewMode === "before");
-    btnAfter.disabled = !redactionEnabled || !lr;
-    btnBefore.disabled = !redactionEnabled || !lr;
+    const rawList = Array.isArray(vm.recentRequests) ? vm.recentRequests : [];
+    const baseList = (rawList.length > 0 ? rawList : (vm.lastRequest ? [vm.lastRequest] : []))
+      .filter(function (it) { return it && Array.isArray(it.items); });
+    const entries = baseList.map(function (it, idx) {
+      const id = typeof it.id === "string" && it.id ? it.id : "req-" + String(it.capturedAt || 0) + "-" + idx;
+      return { id: id, item: it };
+    });
 
     if (!redactionEnabled) {
+      if (requestSelectSignature !== "__off__") {
+        select.textContent = "";
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "脱敏已关闭";
+        select.appendChild(opt);
+        select.disabled = true;
+        requestSelectSignature = "__off__";
+      }
+      requestRenderKey = "__off__";
       meta.textContent = "发前脱敏已关闭";
       hint.textContent = "脱敏关闭时不生成请求数据预览（避免把未脱敏的凭据写进本地快照）。重新开启并发送请求后再查看。";
-      return;
-    }
-    if (!lr || !Array.isArray(lr.items)) {
-      meta.textContent = "尚无请求预览";
-      hint.textContent = "发送一条 pirten 请求后，这里会显示它的结构化内容（只保留最近一次，且敏感值会先替换为占位符再写入快照）。";
+      itemsBox.textContent = "";
       return;
     }
 
-    const sizeText = lr.bytes >= 1024 ? (lr.bytes / 1024).toFixed(1) + " KB" : (lr.bytes || 0) + " B";
-    meta.textContent = [
+    if (entries.length === 0) {
+      if (requestSelectSignature !== "__empty__") {
+        select.textContent = "";
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "暂无请求";
+        select.appendChild(opt);
+        select.disabled = true;
+        requestSelectSignature = "__empty__";
+      }
+      requestRenderKey = "__empty__";
+      selectedRequestId = null;
+      meta.textContent = "尚无请求预览";
+      hint.textContent = "发送一条 pirten 请求后，这里会左右并排显示它的原始请求（敏感值已隐藏）与实际发出内容；最多保留最近 15 条，可在右上角下拉条切换查看。";
+      itemsBox.textContent = "";
+      return;
+    }
+
+    let chosen = selectedRequestId ? entries.find(function (e) { return e.id === selectedRequestId; }) : null;
+    if (!chosen) {
+      chosen = entries[0];
+      selectedRequestId = null;
+    }
+
+    const sig = entries.map(function (e) { return e.id; }).join(",");
+    if (sig !== requestSelectSignature) {
+      select.textContent = "";
+      entries.forEach(function (entry, idx) {
+        const opt = document.createElement("option");
+        opt.value = entry.id;
+        opt.textContent = buildRequestOptionLabel(entry.item, entries.length - idx);
+        select.appendChild(opt);
+      });
+      select.disabled = false;
+      requestSelectSignature = sig;
+    }
+    if (select.value !== chosen.id) select.value = chosen.id;
+
+    const renderKey = chosen.id + "|" + sig;
+    if (renderKey === requestRenderKey) return;
+    requestRenderKey = renderKey;
+
+    const lr = chosen.item;
+    const parts = [
       formatClockTime(lr.capturedAt),
       lr.path || "/v1/responses",
       lr.model || "pirten",
       lr.stream ? "stream" : "非流式",
-      sizeText,
+      requestSizeLabel(lr.bytes),
       (lr.itemCount || 0) + " 段内容"
-    ].join(" · ");
+    ];
+    if (selectedRequestId === null && entries.length > 1) parts.push("最新一条");
+    meta.textContent = parts.join(" · ");
 
     if (lr.changed) {
       const breakdown = formatRedactionCounts(lr.redactedCounts);
       hint.textContent =
         "本次请求命中脱敏 " + lr.redactedTotal + " 处" +
         (breakdown ? "（" + breakdown + "）" : "") +
-        "。「脱敏后」是实际发往 pirten 的内容；「原始请求」只把敏感值换成 [HIDDEN_*] 占位，不回显明文。";
+        "。左侧是原始请求（敏感值也以红色占位符隐藏，不回显明文），右侧是实际发往 pirten 的内容；红底标出的就是被脱敏的位置。";
     } else {
-      hint.textContent = "本次请求未命中敏感凭据，两个视图内容一致。";
+      hint.textContent = "本次请求未命中敏感凭据，左右两侧内容一致。";
     }
 
-    const useAfter = requestViewMode === "after";
+    itemsBox.textContent = "";
     for (const item of lr.items || []) {
       const block = document.createElement("div");
-      block.className = "req-item";
+      const beforeText = item.beforeText || "";
+      const afterText = item.afterText || "";
+      if (/\[(?:REDACTED|HIDDEN)_[A-Z0-9_]+\]/.test(beforeText + afterText)) {
+        block.className = "req-item is-hit";
+      } else {
+        block.className = "req-item";
+      }
+
       const head = document.createElement("div");
       head.className = "req-item-head";
-
       const label = document.createElement("span");
       label.className = "req-item-label";
       label.textContent = item.label || "内容";
       head.appendChild(label);
 
-      const text = (useAfter ? item.afterText : item.beforeText) || "";
-      const fullLength = useAfter ? item.afterLength : item.beforeLength;
-      const truncated = useAfter ? item.afterTruncated : item.beforeTruncated;
-      const lenInfo = document.createElement("span");
-      lenInfo.className = "req-item-len";
-      lenInfo.textContent =
-        (fullLength != null ? fullLength : text.length) + " 字符" +
-        (truncated ? " · 仅显示前 " + text.length + " 字符" : "");
-      head.appendChild(lenInfo);
-
-      const pre = document.createElement("pre");
-      pre.className = "req-item-text";
-      appendHighlightedRequestText(pre, text);
+      const pair = document.createElement("div");
+      pair.className = "req-pair";
+      pair.appendChild(buildRequestCell("before", beforeText, item.beforeLength, item.beforeTruncated));
+      pair.appendChild(buildRequestCell("after", afterText, item.afterLength, item.afterTruncated));
 
       block.appendChild(head);
-      block.appendChild(pre);
+      block.appendChild(pair);
       itemsBox.appendChild(block);
     }
     if (lr.omittedItems > 0) {
@@ -731,15 +812,13 @@
       showCopyFeedback("开发与交接规范", res);
     });
 
-    el("btnReqViewAfter").addEventListener("click", function () {
-      requestViewMode = "after";
-      if (currentViewModel) renderRequestPreview(currentViewModel);
-    });
-
-    el("btnReqViewBefore").addEventListener("click", function () {
-      requestViewMode = "before";
-      if (currentViewModel) renderRequestPreview(currentViewModel);
-    });
+    const requestSelect = el("requestSelect");
+    if (requestSelect) {
+      requestSelect.addEventListener("change", function () {
+        selectedRequestId = requestSelect.value || null;
+        if (currentViewModel) renderRequestPreview(currentViewModel);
+      });
+    }
 
     el("btnToggleSettings").addEventListener("click", function () {
       const drawer = el("settingsDrawer");

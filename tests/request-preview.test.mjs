@@ -7,7 +7,7 @@ import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
 import { previewPirtenRedaction } from "../pirten.redaction.middleware.mjs";
-import { createPirtenHooksRuntime } from "../pirten.hooks.mjs";
+import { createPirtenHooksRuntime, REQUEST_PREVIEW_HISTORY_LIMIT } from "../pirten.hooks.mjs";
 import {
   createInitialState,
   recordRedactionPreview,
@@ -175,4 +175,79 @@ test("端到端：快照带请求预览（脱敏后/隐藏原值），state.json
   assert.equal(rt2.state.redaction.checkedRequests, 1);
   const snap2 = fs.readFileSync(path.join(tempRoot, "ui", "live-state.js"), "utf8");
   assert.match(snap2, /"lastRequest":null/);
+});
+
+test("多次请求保留历史供下拉选择：最新在前、上限封顶、不落盘", async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-pirten-req-history-"));
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+  let tick = 1_700_000_000_000;
+  const rt = createPirtenHooksRuntime({
+    rootDir: tempRoot,
+    now: () => tick++,
+    disableBackgroundTick: true,
+    notifyTransport: () => {}
+  });
+  t.after(() => rt.dispose());
+
+  for (let i = 0; i < REQUEST_PREVIEW_HISTORY_LIMIT + 2; i++) {
+    await rt.onRequest(
+      { model: "pirten/gpt-6.3-astra", input: [{ role: "user", content: "第 " + i + " 条普通消息" }] },
+      { session: "sess_hist", provider: "pirten", model: "pirten/gpt-6.3-astra" }
+    );
+  }
+  await rt.onRequest(secretBody(), { session: "sess_hist", provider: "pirten", model: "pirten/gpt-6.3-astra" });
+
+  const sandboxWindow = {};
+  sandboxWindow.window = sandboxWindow;
+  vm.createContext(sandboxWindow);
+  vm.runInContext(fs.readFileSync(path.join(tempRoot, "ui", "live-state.js"), "utf8"), sandboxWindow);
+  vm.runInContext(fs.readFileSync(path.join(PROJECT_ROOT, "ui", "shared-ui.js"), "utf8"), sandboxWindow);
+  const snap = sandboxWindow.__PIRTEN_LIVE_STATE__;
+
+  assert.equal(snap.recentRequests.length, REQUEST_PREVIEW_HISTORY_LIMIT);
+  assert.equal(snap.lastRequest.id, snap.recentRequests[0].id);
+  assert.equal(snap.recentRequests[0].changed, true);
+  const ids = snap.recentRequests.map((r) => r.id);
+  assert.equal(new Set(ids).size, ids.length);
+  assert.ok(Number(ids[0].split("-").pop()) > Number(ids[1].split("-").pop()));
+  assert.doesNotMatch(JSON.stringify(snap.recentRequests), /synthetic-only/);
+  // 最旧的三条已被挤出：现在最旧的是第 3 条普通消息
+  assert.equal(JSON.stringify(snap.recentRequests).includes("第 0 条普通消息"), false);
+  assert.equal(snap.recentRequests[snap.recentRequests.length - 1].items[0].afterText, "第 3 条普通消息");
+
+  const stateText = fs.readFileSync(path.join(tempRoot, "data", "state.json"), "utf8");
+  const stateOnDisk = JSON.parse(stateText);
+  assert.equal(Object.prototype.hasOwnProperty.call(stateOnDisk, "recentRequests"), false);
+  assert.doesNotMatch(stateText, /synthetic-only/);
+
+  const projected = sandboxWindow.PirtenSharedUI.projectViewModelWithOptions(snap, {});
+  assert.equal(projected.recentRequests.length, REQUEST_PREVIEW_HISTORY_LIMIT);
+  assert.equal(projected.lastRequest.id, projected.recentRequests[0].id);
+  assert.ok(projected.recentRequests[0].items.some((it) => /\[REDACTED_/.test(it.afterText)));
+  assert.ok(projected.recentRequests[0].items.some((it) => /\[HIDDEN_/.test(it.beforeText)));
+});
+
+test("面板结构：左右并排对比、请求下拉条、脱敏占位符标红", () => {
+  const html = fs.readFileSync(path.join(PROJECT_ROOT, "ui", "index.html"), "utf8");
+  assert.match(html, /<select id="requestSelect"/);
+  assert.match(html, /原始请求（敏感值已隐藏）/);
+  assert.match(html, /脱敏后（实际发出）/);
+  assert.equal(html.includes("btnReqViewAfter"), false);
+  assert.equal(html.includes("btnReqViewBefore"), false);
+
+  const app = fs.readFileSync(path.join(PROJECT_ROOT, "ui", "app.js"), "utf8");
+  assert.match(app, /vm\.recentRequests/);
+  assert.match(app, /buildRequestCell\("before"/);
+  assert.match(app, /buildRequestCell\("after"/);
+  assert.doesNotMatch(app, /requestViewMode|btnReqViewAfter|btnReqViewBefore/);
+
+  const css = fs.readFileSync(path.join(PROJECT_ROOT, "ui", "styles.css"), "utf8");
+  const at = css.indexOf(".req-redacted-token");
+  assert.ok(at > -1);
+  const tokenBlock = css.slice(at, at + 260);
+  assert.match(tokenBlock, /var\(--red-bg\)/);
+  assert.match(tokenBlock, /var\(--red-ink\)/);
+  assert.doesNotMatch(tokenBlock, /--amber/);
+  assert.match(css, /\.req-pair\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+minmax\(0,\s*1fr\)/);
+  assert.match(css, /\.request-columns\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+minmax\(0,\s*1fr\)/);
 });

@@ -20,6 +20,8 @@ import {
 } from "./src/store.mjs";
 import { dispatchDesktopNotifications } from "./src/notifier.mjs";
 
+export const REQUEST_PREVIEW_HISTORY_LIMIT = 15;
+
 export function createPirtenHooksRuntime(config = {}) {
   const rootDir = config.rootDir || PLUGIN_ROOT;
   const clock = typeof config.now === "function" ? config.now : () => Date.now();
@@ -29,11 +31,16 @@ export function createPirtenHooksRuntime(config = {}) {
   let latestOptions = normalizeOptions(config.initialOptions || {});
   const state = loadPersistedState(rootDir, clock());
   const ctxRequestMap = new WeakMap();
-  // 最近一次 pirten 请求的可视化预览（仅存内存、只写进 ui/live-state.js 快照，不写 state.json）
-  let lastRequestPreview = null;
+  // 最近若干次 pirten 请求的可视化预览（仅存内存、只写进 ui/live-state.js 快照，不写 state.json）
+  // 最新的一条排在最前面；超出上限时丢弃最旧的。
+  const recentRequestPreviews = [];
+  let previewSeq = 0;
 
   function writeSnapshot(opts, now) {
-    return persistStateAndSnapshot(state, opts, rootDir, now, { lastRequest: lastRequestPreview });
+    return persistStateAndSnapshot(state, opts, rootDir, now, {
+      lastRequest: recentRequestPreviews[0] || null,
+      recentRequests: recentRequestPreviews
+    });
   }
 
   // 启动时立即生成一份最新前端快照，确保刚打开 Magpie 面板就有初始状态可读
@@ -77,7 +84,15 @@ export function createPirtenHooksRuntime(config = {}) {
       // 网关中间件之前先预演一次同规则脱敏，只记录“是否/会脱敏几处”用于面板可视化。
       // 与中间件一致，固定只看 provider 是否为 pirten，不随面板 providerId 设置变化。
       const redactionPreview = recordRedactionPreview(state, body, ctx, opts, now);
-      if (redactionPreview && redactionPreview.requestPreview) lastRequestPreview = redactionPreview.requestPreview;
+      if (redactionPreview && redactionPreview.requestPreview) {
+        const preview = redactionPreview.requestPreview;
+        previewSeq += 1;
+        preview.id = now + "-" + previewSeq;
+        recentRequestPreviews.unshift(preview);
+        if (recentRequestPreviews.length > REQUEST_PREVIEW_HISTORY_LIMIT) {
+          recentRequestPreviews.length = REQUEST_PREVIEW_HISTORY_LIMIT;
+        }
+      }
       if (res.tracked || redactionPreview.recorded) {
         writeSnapshot(opts, now);
       }

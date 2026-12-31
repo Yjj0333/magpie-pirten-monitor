@@ -293,7 +293,7 @@ body {
   color: var(--ink-secondary);
 }
 
-/* 最近一次请求数据面板 */
+/* Pirten 请求数据左右对比面板 */
 .request-panel {
   margin-top: 12px;
   padding: 12px 14px;
@@ -315,6 +315,7 @@ body {
   flex-wrap: wrap;
   align-items: baseline;
   gap: 10px;
+  min-width: 0;
 }
 
 .request-panel .section-title {
@@ -327,16 +328,36 @@ body {
   color: var(--ink-secondary);
 }
 
-.request-tabs {
-  display: inline-flex;
-  gap: 4px;
+.request-picker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 
-.request-tab.is-active {
-  border-color: var(--accent-blue);
-  color: var(--accent-blue);
-  background-color: var(--accent-blue-soft);
-  font-weight: 600;
+.request-picker-label {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+.request-select {
+  max-width: 340px;
+  min-width: 190px;
+  padding: 5px 8px;
+  border: 1px solid var(--border-line);
+  border-radius: 6px;
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.3;
+  cursor: pointer;
+}
+
+.request-select:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .request-hint {
@@ -345,19 +366,51 @@ body {
   color: var(--ink-secondary);
 }
 
+.request-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.req-col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+  border: 1px solid var(--border-line);
+  border-radius: 6px;
+  background-color: var(--bg-subtle);
+  color: var(--ink-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.req-col-legend {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--red-ink);
+  white-space: nowrap;
+}
+
 .request-items {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 460px;
+  max-height: 620px;
   overflow-y: auto;
 }
 
 .req-item {
   border: 1px solid var(--border-line);
   border-radius: 6px;
-  background-color: var(--bg-subtle);
+  background-color: var(--bg-surface);
   overflow: hidden;
+}
+
+.req-item.is-hit {
+  border-color: var(--red-bar);
 }
 
 .req-item-head {
@@ -367,6 +420,7 @@ body {
   gap: 8px;
   padding: 5px 9px;
   border-bottom: 1px solid var(--border-line);
+  background-color: var(--bg-subtle);
 }
 
 .req-item-label {
@@ -376,37 +430,95 @@ body {
   word-break: break-all;
 }
 
-.req-item-len {
-  font-size: 11px;
-  color: var(--ink-muted);
-  white-space: nowrap;
+.req-item.is-hit .req-item-label::before {
+  content: "● ";
+  color: var(--red-bar);
+  font-size: 10px;
 }
 
-.req-item-text {
+.req-pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.req-cell {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.req-cell + .req-cell {
+  border-left: 1px solid var(--border-line);
+}
+
+.req-cell-before {
+  background-color: var(--bg-subtle);
+}
+
+.req-cell-after {
+  background-color: var(--bg-surface);
+}
+
+.req-cell-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px 0;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.req-cell-side {
+  display: none;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.req-cell-text {
   margin: 0;
-  padding: 8px 9px;
+  padding: 4px 9px 9px;
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.5;
   color: var(--ink-primary);
   white-space: pre-wrap;
   word-break: break-word;
-  max-height: 260px;
+  max-height: 240px;
   overflow: auto;
 }
 
 .req-redacted-token {
-  padding: 0 3px;
+  padding: 0 4px;
   border-radius: 3px;
-  background-color: var(--amber-bg);
-  color: var(--amber-ink);
-  font-weight: 600;
+  border: 1px solid var(--red-bar);
+  background-color: var(--red-bg);
+  color: var(--red-ink);
+  font-weight: 700;
 }
 
 .req-more {
   font-size: 12px;
   color: var(--ink-muted);
   padding: 2px 2px 0;
+}
+
+@media (max-width: 760px) {
+  .request-columns {
+    display: none;
+  }
+
+  .req-pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .req-cell + .req-cell {
+    border-left: none;
+    border-top: 1px solid var(--border-line);
+  }
+
+  .req-cell-side {
+    display: inline;
+  }
 }
 
 /* 一键交接指令工具条 */

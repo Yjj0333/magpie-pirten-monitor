@@ -70,8 +70,11 @@ export function loadPersistedState(customRoot = PLUGIN_ROOT, now = Date.now()) {
 export function persistStateAndSnapshot(state, options = {}, customRoot = PLUGIN_ROOT, now = Date.now(), extras = {}) {
   const { stateFile, snapshotFile } = resolveStorePaths(customRoot);
   const viewModel = buildDashboardViewModel(state, options, now);
-  // 最近一次请求的预览只进前端快照（覆盖写），不进 data/state.json，重启即清空
+  // 最近请求的预览只进前端快照（覆盖写），不进 data/state.json，重启即清空
   viewModel.lastRequest = extras && extras.lastRequest && typeof extras.lastRequest === "object" ? extras.lastRequest : null;
+  viewModel.recentRequests = extras && Array.isArray(extras.recentRequests)
+    ? extras.recentRequests.filter((item) => item && typeof item === "object")
+    : [];
 
   // 1. 写入后端持久化状态（不包含临时 inFlightRequests 明细以减小体积）
   const persistPayload = {
