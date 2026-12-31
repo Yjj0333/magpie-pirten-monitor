@@ -70,6 +70,58 @@
     return out;
   }
 
+  // 监控供应商是单选：顶栏与设置抽屉各有一个下拉框，共用 Magpie providers:list，选择即自动保存。
+  const MONITOR_PROVIDER_SELECT_IDS = ["monitorProviderSelect", "optProviderId"];
+
+  function currentMonitorProviderId() {
+    return String(
+      userOptions.providerId ||
+      (currentViewModel && currentViewModel.options && currentViewModel.options.providerId) ||
+      (rawSnapshot && rawSnapshot.options && rawSnapshot.options.providerId) ||
+      "pirten"
+    ).trim().toLowerCase() || "pirten";
+  }
+
+  function renderMonitorProviderSelects(selectedValue) {
+    const selected = String(selectedValue || currentMonitorProviderId()).trim().toLowerCase() || "pirten";
+    const choices = new Map();
+    for (const item of magpieProviders || []) {
+      if (!item || typeof item.id !== "string") continue;
+      const id = item.id.trim().toLowerCase();
+      if (!id) continue;
+      const name = typeof item.name === "string" ? item.name.trim() : "";
+      choices.set(id, name && name !== id ? name + "（" + id + "）" : id);
+    }
+    // 已保存的选择即使暂时不在 Magpie 返回列表中也保留，避免列表读取失败时把配置改掉。
+    if (!choices.has(selected)) choices.set(selected, selected + "（已保存）");
+    const signature = JSON.stringify([Array.from(choices), selected]);
+    for (const selectId of MONITOR_PROVIDER_SELECT_IDS) {
+      const select = el(selectId);
+      if (!select) continue;
+      if (select.getAttribute("data-provider-signature") === signature) continue;
+      select.textContent = "";
+      for (const entry of choices) {
+        const option = document.createElement("option");
+        option.value = entry[0];
+        option.textContent = entry[1];
+        select.appendChild(option);
+      }
+      select.value = selected;
+      select.setAttribute("data-provider-signature", signature);
+      select.title = "选择监控供应商；切换后自动保存";
+    }
+  }
+
+  async function onMonitorProviderChange(select) {
+    const providerId = String(select.value || "").trim().toLowerCase();
+    if (!providerId) return;
+    renderMonitorProviderSelects(providerId);
+    const hint = el("monitorProviderAutoSaveHint");
+    if (hint) hint.textContent = "正在保存监控供应商：" + providerId + "…";
+    await persistOptionsAndRender({ providerId: providerId });
+    if (hint) hint.textContent = "已自动保存：会话统计、交接预警与风险提醒现在针对 " + providerId + "；脱敏供应商多选不受影响。";
+  }
+
   // 供应商多选列表在页面上有两处：主面板「发前脱敏」状态条内（主）和「阈值与提醒设置」抽屉内，两处始终同步渲染
   const REDACT_PROVIDER_LIST_IDS = ["redactProviderListMain", "redactProviderList"];
   const REDACT_PROVIDER_STATUS_IDS = ["redactProviderStatusMain", "redactProviderStatus"];
@@ -216,10 +268,11 @@
     } else {
       renderRedactProviderList(userOptions.redactProviders);
     }
+    renderMonitorProviderSelects(UI.projectViewModelWithOptions(rawSnapshot, userOptions).options.providerId);
   }
 
   function populateSettingsForm(opts) {
-    el("optProviderId").value = opts.providerId || "pirten";
+    renderMonitorProviderSelects(opts.providerId);
     el("optTargetModel").value = opts.targetModel || "gpt-6.3-astra";
     el("optWarnCalls").value = opts.warnCalls;
     el("optWarnTurns").value = opts.warnTurns;
@@ -997,6 +1050,7 @@
   function renderDashboard() {
     const vm = UI.projectViewModelWithOptions(rawSnapshot, userOptions);
     currentViewModel = vm;
+    renderMonitorProviderSelects(vm.options.providerId);
 
     el("providerModelTag").textContent =
       "只读旁路监控 · " + vm.options.providerId + " / " + vm.options.targetModel;
@@ -1103,6 +1157,16 @@
         drawer.classList.add("hidden");
       }
     });
+
+    // 监控供应商单选：顶栏和设置抽屉保持同步，选中即保存并立即切换统计视图。
+    for (const selectId of MONITOR_PROVIDER_SELECT_IDS) {
+      const select = el(selectId);
+      if (select) {
+        select.addEventListener("change", function () {
+          onMonitorProviderChange(select);
+        });
+      }
+    }
 
     el("btnSaveSettings").addEventListener("click", async function () {
       await persistOptionsAndRender({

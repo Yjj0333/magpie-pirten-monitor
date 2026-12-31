@@ -135,6 +135,35 @@ body {
   flex-wrap: wrap;
 }
 
+.monitor-provider-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.monitor-provider-select {
+  min-width: 128px;
+  max-width: 210px;
+  padding: 6px 28px 6px 9px;
+  border: 1px solid var(--accent-blue);
+  border-radius: 6px;
+  background-color: var(--accent-blue-soft);
+  color: var(--ink-primary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.monitor-provider-select:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 1px;
+}
+
 .sync-indicator {
   color: var(--ink-muted);
   font-size: 12px;

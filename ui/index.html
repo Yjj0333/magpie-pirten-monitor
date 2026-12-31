@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Pirten 开发者计划监控台</title>
-    <link rel="stylesheet" href="./styles.css?v=20261231c" />
+    <link rel="stylesheet" href="./styles.css?v=20270101a" />
   </head>
   <body>
     <main class="page-shell">
@@ -14,6 +14,10 @@
           <span class="readonly-tag" id="providerModelTag">只读旁路监控 · pirten / gpt-6.3-astra</span>
         </div>
         <div class="topbar-controls">
+          <label class="monitor-provider-control" for="monitorProviderSelect">
+            <span>监控供应商</span>
+            <select id="monitorProviderSelect" class="monitor-provider-select" aria-label="选择要监控的供应商"></select>
+          </label>
           <span class="sync-indicator" id="syncTimeLabel">等待网关快照…</span>
           <button type="button" class="btn" id="btnToggleSettings">阈值与提醒设置</button>
           <button type="button" class="btn btn-danger-ghost" id="btnClearHistory">清空本地记录</button>
@@ -24,8 +28,9 @@
         <h2 class="section-title">监控阈值与桌面通知微调</h2>
         <div class="settings-grid">
           <label class="field-group">
-            <span class="field-label">供应商 ID</span>
-            <input type="text" id="optProviderId" class="field-input" />
+            <span class="field-label">监控供应商（读取自 Magpie，切换后自动保存）</span>
+            <select id="optProviderId" class="field-input" aria-label="配置要监控的供应商"></select>
+            <span class="session-meta" id="monitorProviderAutoSaveHint">决定会话统计、交接预警与风险提醒针对哪个供应商；与下方脱敏供应商多选互不影响。</span>
           </label>
           <label class="field-group">
             <span class="field-label">目标模型名</span>
@@ -203,7 +208,7 @@
 
     <script src="_magpie/bridge.js"></script>
     <script src="./live-state.js"></script>
-    <script src="./shared-ui.js?v=20261231c"></script>
-    <script src="./app.js?v=20261231c"></script>
+    <script src="./shared-ui.js?v=20270101a"></script>
+    <script src="./app.js?v=20270101a"></script>
   </body>
 </html>

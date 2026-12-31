@@ -159,3 +159,59 @@ test("面板结构：脱敏供应商多选列表读取自 Magpie providers:list�
   assert.match(css, /\.redact-provider-item\b/);
   assert.match(css, /\.redaction-provider-row\s*\{/);
 });
+
+test("监控供应商：顶栏与设置抽屉都有单选下拉，切换自动保存且独立于脱敏多选", () => {
+  const html = fs.readFileSync(path.join(PROJECT_ROOT, "ui", "index.html"), "utf8");
+  assert.match(html, /<select id="monitorProviderSelect"/);
+  assert.match(html, /<select id="optProviderId"/);
+  assert.doesNotMatch(html, /<input[^>]+id="optProviderId"/);
+  assert.match(html, /id="monitorProviderAutoSaveHint"/);
+  const headerEnd = html.indexOf("</header>");
+  const topbarSelect = html.indexOf('id="monitorProviderSelect"');
+  assert.ok(topbarSelect >= 0 && topbarSelect < headerEnd, "监控供应商下拉应直接位于顶栏");
+
+  const app = fs.readFileSync(path.join(PROJECT_ROOT, "ui", "app.js"), "utf8");
+  assert.match(app, /MONITOR_PROVIDER_SELECT_IDS\s*=\s*\[\s*"monitorProviderSelect",\s*"optProviderId"\s*\]/);
+  assert.match(app, /function renderMonitorProviderSelects/);
+  assert.match(app, /function onMonitorProviderChange/);
+  assert.match(app, /persistOptionsAndRender\(\{ providerId: providerId \}\)/);
+  assert.match(app, /read\("providers:list"\)/);
+
+  const css = fs.readFileSync(path.join(PROJECT_ROOT, "ui", "styles.css"), "utf8");
+  assert.match(css, /\.monitor-provider-control\s*\{/);
+  assert.match(css, /\.monitor-provider-select\s*\{/);
+});
+
+test("切换监控供应商即时重算会话和提醒，不改变脱敏供应商选择", () => {
+  const sandboxWindow = { document: { documentElement: { setAttribute() {} } }, matchMedia: null };
+  sandboxWindow.window = sandboxWindow;
+  vm.createContext(sandboxWindow);
+  vm.runInContext(fs.readFileSync(path.join(PROJECT_ROOT, "ui", "shared-ui.js"), "utf8"), sandboxWindow);
+  const now = Date.now();
+  const makeSession = (id, provider) => ({
+    id, provider, kind: "conversation", createdAt: now - 1000, lastActivityAt: now,
+    userTurns: 2, conservativeRounds: 15, strictTurns: 15, totalCalls: 3, inputTokens: 100,
+    inFlightCount: 0, archived: false, alerts: [], countSource: "client"
+  });
+  const raw = {
+    generatedAt: now,
+    sessions: [makeSession("pirten-session", "pirten"), makeSession("ai-session", "ai")],
+    allGlobalAlerts: [
+      { provider: "pirten", title: "pirten 提醒", timestamp: now },
+      { provider: "ai", title: "ai 提醒", timestamp: now }
+    ]
+  };
+  const project = (providerId) => sandboxWindow.PirtenSharedUI.projectViewModelWithOptions(raw, {
+    providerId,
+    redactProviders: ["pirten"]
+  });
+  const ai = project("ai");
+  assert.deepEqual(Array.from(ai.activeSessions, s => s.id), ["ai-session"]);
+  assert.equal(ai.summary.todayTotal, 1);
+  assert.deepEqual(Array.from(ai.globalAlerts, a => a.provider), ["ai"]);
+  assert.deepEqual(Array.from(ai.redaction.providers), ["pirten"]);
+  const pirten = project("pirten");
+  assert.deepEqual(Array.from(pirten.activeSessions, s => s.id), ["pirten-session"]);
+  assert.deepEqual(Array.from(pirten.globalAlerts, a => a.provider), ["pirten"]);
+  assert.deepEqual(Array.from(pirten.redaction.providers), ["pirten"]);
+});
