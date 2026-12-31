@@ -398,11 +398,14 @@ body {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 620px;
+  max-height: 72vh;
+  min-height: 220px;
   overflow-y: auto;
+  padding-right: 2px;
 }
 
 .req-item {
+  flex: 0 0 auto;
   border: 1px solid var(--border-line);
   border-radius: 6px;
   background-color: var(--bg-surface);
@@ -483,8 +486,6 @@ body {
   color: var(--ink-primary);
   white-space: pre-wrap;
   word-break: break-word;
-  max-height: 240px;
-  overflow: auto;
 }
 
 .req-redacted-token {

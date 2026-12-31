@@ -112,9 +112,11 @@ export function localDayKey(now = Date.now()) {
 }
 
 export const REQUEST_PREVIEW_LIMITS = {
-  maxItems: 24,
-  maxItemChars: 800,
-  maxTotalChars: 9000
+  // 面板用于「完整查看一条请求」：不再按条数/字符截断；
+  // 快照体积由 src/store.mjs 的字符串池去重 + 字符预算控制（超出预算时丢弃最旧请求）。
+  maxItems: Infinity,
+  maxItemChars: Infinity,
+  maxTotalChars: Infinity
 };
 
 function previewText(value) {
@@ -241,36 +243,21 @@ export function buildPirtenRequestPreview(body = {}, preview = {}, ctx = {}, now
     const afterItems = collectRequestPreviewItems(afterBody);
     const count = Math.max(beforeItems.length, afterItems.length);
     const items = [];
-    let usedChars = 0;
     let omitted = 0;
     for (let i = 0; i < count; i++) {
-      if (items.length >= REQUEST_PREVIEW_LIMITS.maxItems) {
-        omitted = count - i;
-        break;
-      }
       const b = beforeItems[i] || { label: "", role: "", text: "" };
       const a = afterItems[i] || { label: b.label, role: b.role, text: "" };
       const beforeFull = b.text || "";
       const afterFull = a.text || "";
-      const beforeClipped = beforeFull.length > REQUEST_PREVIEW_LIMITS.maxItemChars;
-      const afterClipped = afterFull.length > REQUEST_PREVIEW_LIMITS.maxItemChars;
-      const beforeText = beforeClipped ? beforeFull.slice(0, REQUEST_PREVIEW_LIMITS.maxItemChars) : beforeFull;
-      const afterText = afterClipped ? afterFull.slice(0, REQUEST_PREVIEW_LIMITS.maxItemChars) : afterFull;
-      const cost = beforeText.length + afterText.length;
-      if (usedChars + cost > REQUEST_PREVIEW_LIMITS.maxTotalChars && items.length > 0) {
-        omitted = count - i;
-        break;
-      }
-      usedChars += cost;
       items.push({
         label: a.label || b.label || "内容",
         role: a.role || b.role || "",
-        beforeText,
-        afterText,
+        beforeText: beforeFull,
+        afterText: afterFull,
         beforeLength: beforeFull.length,
         afterLength: afterFull.length,
-        beforeTruncated: beforeClipped,
-        afterTruncated: afterClipped
+        beforeTruncated: false,
+        afterTruncated: false
       });
     }
     let bytes = 0;

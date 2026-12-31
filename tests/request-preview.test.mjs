@@ -8,11 +8,11 @@ import { fileURLToPath } from "node:url";
 
 import { previewPirtenRedaction } from "../pirten.redaction.middleware.mjs";
 import { createPirtenHooksRuntime, REQUEST_PREVIEW_HISTORY_LIMIT } from "../pirten.hooks.mjs";
+import { packRequestPreviewsForSnapshot } from "../src/store.mjs";
 import {
   createInitialState,
   recordRedactionPreview,
-  buildPirtenRequestPreview,
-  REQUEST_PREVIEW_LIMITS
+  buildPirtenRequestPreview
 } from "../src/analyzer.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -106,25 +106,25 @@ test("无敏感内容的请求也会生成预览，且脱敏前后一致", () =>
   assert.equal(items[1].beforeText, "普通中文内容 hello");
 });
 
-test("预览按条数、单条字符与总字符上限截断", () => {
-  const longText = "A".repeat(REQUEST_PREVIEW_LIMITS.maxItemChars + 500);
+test("预览保留完整内容：不截断单条文本、不省略条目", () => {
+  const longText = "A".repeat(20000);
   const body = {
     model: "pirten/gpt-6.3-astra",
     input: [{ role: "user", content: longText }].concat(
-      Array.from({ length: REQUEST_PREVIEW_LIMITS.maxItems + 10 }, (_, i) => ({ role: "user", content: "第 " + i + " 条" }))
+      Array.from({ length: 60 }, (_, i) => ({ role: "user", content: "第 " + i + " 条" }))
     )
   };
   const state = createInitialState(1000);
   const res = recordRedactionPreview(state, body, hookCtx(), {}, 2000);
   const preview = res.requestPreview;
-  assert.equal(preview.items.length, REQUEST_PREVIEW_LIMITS.maxItems);
-  assert.ok(preview.omittedItems > 0);
-  assert.equal(preview.items[0].afterTruncated, true);
-  assert.equal(preview.items[0].afterText.length, REQUEST_PREVIEW_LIMITS.maxItemChars);
-  assert.equal(preview.items[0].afterLength, longText.length);
-  assert.equal(preview.itemCount, REQUEST_PREVIEW_LIMITS.maxItems + 11);
-  const totalChars = preview.items.reduce((sum, it) => sum + it.afterText.length + it.beforeText.length, 0);
-  assert.ok(totalChars <= REQUEST_PREVIEW_LIMITS.maxTotalChars + REQUEST_PREVIEW_LIMITS.maxItemChars * 2);
+  assert.equal(preview.items.length, 61);
+  assert.equal(preview.itemCount, 61);
+  assert.equal(preview.omittedItems, 0);
+  assert.equal(preview.items[0].afterTruncated, false);
+  assert.equal(preview.items[0].afterText.length, 20000);
+  assert.equal(preview.items[0].afterText, longText);
+  assert.equal(preview.items[0].afterLength, 20000);
+  assert.equal(preview.items[60].afterText, "第 59 条");
   // buildPirtenRequestPreview 对非法入参不抛错
   assert.equal(buildPirtenRequestPreview(null, null, null, 1).items.length, 0);
 });
@@ -161,9 +161,12 @@ test("端到端：快照带请求预览（脱敏后/隐藏原值），state.json
   const rawSnap = sandboxWindow.__PIRTEN_LIVE_STATE__;
   assert.ok(rawSnap.lastRequest, "快照应带 lastRequest");
   assert.equal(rawSnap.lastRequest.changed, true);
+  assert.ok(Array.isArray(rawSnap.requestStrings) && rawSnap.requestStrings.length > 0);
+  assert.equal(typeof rawSnap.lastRequest.items[0].a, "number");
+  assert.equal(typeof rawSnap.lastRequest.items[0].beforeText, "undefined");
   assert.doesNotMatch(JSON.stringify(rawSnap), /synthetic-only/);
   const projected = sandboxWindow.PirtenSharedUI.projectViewModelWithOptions(rawSnap, {});
-  assert.ok(projected.lastRequest && projected.lastRequest.items.length > 0);
+  assert.equal(projected.lastRequest.items.length, 5);
   assert.ok(projected.lastRequest.items.some((it) => /\[REDACTED_/.test(it.afterText)));
   assert.ok(projected.lastRequest.items.some((it) => /\[HIDDEN_/.test(it.beforeText)));
 
@@ -200,7 +203,8 @@ test("多次请求保留历史供下拉选择：最新在前、上限封顶、�
   const sandboxWindow = {};
   sandboxWindow.window = sandboxWindow;
   vm.createContext(sandboxWindow);
-  vm.runInContext(fs.readFileSync(path.join(tempRoot, "ui", "live-state.js"), "utf8"), sandboxWindow);
+  const snapText = fs.readFileSync(path.join(tempRoot, "ui", "live-state.js"), "utf8");
+  vm.runInContext(snapText, sandboxWindow);
   vm.runInContext(fs.readFileSync(path.join(PROJECT_ROOT, "ui", "shared-ui.js"), "utf8"), sandboxWindow);
   const snap = sandboxWindow.__PIRTEN_LIVE_STATE__;
 
@@ -210,21 +214,86 @@ test("多次请求保留历史供下拉选择：最新在前、上限封顶、�
   const ids = snap.recentRequests.map((r) => r.id);
   assert.equal(new Set(ids).size, ids.length);
   assert.ok(Number(ids[0].split("-").pop()) > Number(ids[1].split("-").pop()));
-  assert.doesNotMatch(JSON.stringify(snap.recentRequests), /synthetic-only/);
+  assert.doesNotMatch(snapText, /synthetic-only/);
   // 最旧的三条已被挤出：现在最旧的是第 3 条普通消息
-  assert.equal(JSON.stringify(snap.recentRequests).includes("第 0 条普通消息"), false);
-  assert.equal(snap.recentRequests[snap.recentRequests.length - 1].items[0].afterText, "第 3 条普通消息");
+  assert.equal(snapText.includes("第 0 条普通消息"), false);
 
   const stateText = fs.readFileSync(path.join(tempRoot, "data", "state.json"), "utf8");
   const stateOnDisk = JSON.parse(stateText);
   assert.equal(Object.prototype.hasOwnProperty.call(stateOnDisk, "recentRequests"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(stateOnDisk, "requestStrings"), false);
   assert.doesNotMatch(stateText, /synthetic-only/);
 
   const projected = sandboxWindow.PirtenSharedUI.projectViewModelWithOptions(snap, {});
   assert.equal(projected.recentRequests.length, REQUEST_PREVIEW_HISTORY_LIMIT);
   assert.equal(projected.lastRequest.id, projected.recentRequests[0].id);
+  assert.equal(projected.recentRequests[0].items.length, 5);
   assert.ok(projected.recentRequests[0].items.some((it) => /\[REDACTED_/.test(it.afterText)));
   assert.ok(projected.recentRequests[0].items.some((it) => /\[HIDDEN_/.test(it.beforeText)));
+  assert.equal(projected.recentRequests[projected.recentRequests.length - 1].items[0].afterText, "第 3 条普通消息");
+});
+
+test("快照字符串池跨请求去重：相同内容只存一份", async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-pirten-req-pool-"));
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+  const rt = createPirtenHooksRuntime({ rootDir: tempRoot, disableBackgroundTick: true, notifyTransport: () => {} });
+  t.after(() => rt.dispose());
+  const marker = "SHARED-MARKER-9f3a-";
+  const longMarker = marker.repeat(20);
+  const body = { model: "pirten/gpt-6.3-astra", instructions: longMarker, input: [{ role: "user", content: marker + "hello" }] };
+  await rt.onRequest(body, { session: "pool", provider: "pirten", model: "pirten/gpt-6.3-astra" });
+  await rt.onRequest(body, { session: "pool", provider: "pirten", model: "pirten/gpt-6.3-astra" });
+
+  const snapText = fs.readFileSync(path.join(tempRoot, "ui", "live-state.js"), "utf8");
+  assert.equal(snapText.split(longMarker).length - 1, 1);
+  const sandboxWindow = {};
+  sandboxWindow.window = sandboxWindow;
+  vm.createContext(sandboxWindow);
+  vm.runInContext(snapText, sandboxWindow);
+  vm.runInContext(fs.readFileSync(path.join(PROJECT_ROOT, "ui", "shared-ui.js"), "utf8"), sandboxWindow);
+  const snap = sandboxWindow.__PIRTEN_LIVE_STATE__;
+  assert.equal(snap.recentRequests.length, 2);
+  assert.equal(snap.recentRequests[0].items[1].a, snap.recentRequests[1].items[1].a);
+  const projected = sandboxWindow.PirtenSharedUI.projectViewModelWithOptions(snap, {});
+  assert.equal(projected.recentRequests[0].items[1].afterText, marker + "hello");
+});
+
+test("字符串池超出字符预算时丢弃最旧请求，始终保留最新一条完整内容", () => {
+  const mk = (id, beforeText, afterText) => ({
+    id,
+    capturedAt: 1,
+    path: "/v1/responses",
+    model: "m",
+    stream: false,
+    bytes: 10,
+    itemCount: 1,
+    changed: beforeText !== afterText,
+    redactedTotal: 0,
+    redactedCounts: {},
+    items: [{ label: "user", role: "user", beforeText, afterText, beforeLength: beforeText.length, afterLength: afterText.length }]
+  });
+  const a = "A".repeat(60);
+  const packed = packRequestPreviewsForSnapshot([mk("n", a, a), mk("m", "B".repeat(60), "B".repeat(60)), mk("o", "C".repeat(60), "C".repeat(60))], 100);
+  assert.equal(packed.requests.length, 1);
+  assert.equal(packed.requests[0].id, "n");
+  assert.deepEqual(packed.strings, [a]); // 同一文本 before/after 只存一份
+  assert.equal(packed.strings[packed.requests[0].items[0].a], a);
+
+  // 共享 60 字符 + 各自独有 2 字符片段：去重后 184 字符，预算 190 时两条都保留
+  const shared = "S".repeat(60);
+  const p2 = packRequestPreviewsForSnapshot([
+    mk("x", shared, shared + "u1"),
+    mk("y", shared, shared + "u2")
+  ], 190);
+  assert.equal(p2.requests.length, 2);
+  assert.equal(p2.strings.length, 3);
+  assert.equal(p2.strings[p2.requests[0].items[0].b], shared);
+
+  // 单条超预算也保留最新一条
+  const z = "Z".repeat(500);
+  const p3 = packRequestPreviewsForSnapshot([mk("only", z, z)], 10);
+  assert.equal(p3.requests.length, 1);
+  assert.equal(p3.strings[p3.requests[0].items[0].b], z);
 });
 
 test("面板结构：左右并排对比、请求下拉条、脱敏占位符标红", () => {
@@ -250,4 +319,6 @@ test("面板结构：左右并排对比、请求下拉条、脱敏占位符标�
   assert.doesNotMatch(tokenBlock, /--amber/);
   assert.match(css, /\.req-pair\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+minmax\(0,\s*1fr\)/);
   assert.match(css, /\.request-columns\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+minmax\(0,\s*1fr\)/);
+  // 条目不得在滚动列表里被 flex 压缩高度（否则长内容会被裁成一条缝）
+  assert.match(css, /\.req-item\s*\{[^}]*flex:\s*0 0 auto/);
 });

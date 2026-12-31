@@ -234,12 +234,38 @@ function evaluateSessionStatus(session, options = {}, now = Date.now()) {
     const rawRecentRequests = rawVm && Array.isArray(rawVm.recentRequests)
       ? rawVm.recentRequests.filter((item) => item && typeof item === "object")
       : [];
-    const recentRequests = rawRecentRequests.length > 0 ? rawRecentRequests : (rawLastRequest ? [rawLastRequest] : []);
+    const requestStringPool = rawVm && Array.isArray(rawVm.requestStrings) ? rawVm.requestStrings : [];
+    function resolveRequestPreview(preview) {
+      if (!preview || typeof preview !== "object") return null;
+      const rawItems = Array.isArray(preview.items) ? preview.items : [];
+      const items = [];
+      for (const it of rawItems) {
+        if (!it || typeof it !== "object") continue;
+        const beforeText = typeof it.beforeText === "string"
+          ? it.beforeText
+          : (typeof it.b === "number" && typeof requestStringPool[it.b] === "string" ? requestStringPool[it.b] : "");
+        const afterText = typeof it.afterText === "string"
+          ? it.afterText
+          : (typeof it.a === "number" && typeof requestStringPool[it.a] === "string" ? requestStringPool[it.a] : "");
+        items.push(Object.assign({}, it, {
+          beforeText: beforeText,
+          afterText: afterText,
+          beforeLength: typeof it.beforeLength === "number" ? it.beforeLength : beforeText.length,
+          afterLength: typeof it.afterLength === "number" ? it.afterLength : afterText.length,
+          beforeTruncated: Boolean(it.beforeTruncated),
+          afterTruncated: Boolean(it.afterTruncated)
+        }));
+      }
+      return Object.assign({}, preview, { items: items });
+    }
+    const resolvedRecent = rawRecentRequests.map(resolveRequestPreview).filter(Boolean);
+    const recentRequests = resolvedRecent.length > 0 ? resolvedRecent : (rawLastRequest ? [resolveRequestPreview(rawLastRequest)].filter(Boolean) : []);
+    const resolvedLastRequest = resolveRequestPreview(rawLastRequest) || recentRequests[0] || null;
     return {
       generatedAt: rawVm && rawVm.generatedAt || now,
       options: opts,
       redaction: redaction,
-      lastRequest: rawLastRequest || recentRequests[0] || null,
+      lastRequest: resolvedLastRequest,
       recentRequests: recentRequests,
       sessions: sourceList,
       allGlobalAlerts: rawVm && (rawVm.allGlobalAlerts || rawVm.globalAlerts) || [],

@@ -582,7 +582,7 @@
 
   function buildRequestOptionLabel(item, seqNo) {
     const hit = item.changed ? "脱敏 " + (item.redactedTotal || 0) + " 处" : "无命中";
-    return "#" + seqNo + " · " + formatClockTime(item.capturedAt) + " · " + hit + " · " + requestSizeLabel(item.bytes);
+    return "#" + seqNo + " · " + formatClockTime(item.capturedAt) + " · " + hit + " · " + requestSizeLabel(item.bytes) + " · " + (item.itemCount || 0) + " 段";
   }
 
   function buildRequestCell(side, text, fullLength, truncated) {
@@ -654,7 +654,7 @@
       requestRenderKey = "__empty__";
       selectedRequestId = null;
       meta.textContent = "尚无请求预览";
-      hint.textContent = "发送一条 pirten 请求后，这里会左右并排显示它的原始请求（敏感值已隐藏）与实际发出内容；最多保留最近 15 条，可在右上角下拉条切换查看。";
+      hint.textContent = "发送一条 pirten 请求后，这里会左右并排显示它的完整内容：左侧为原始请求（敏感值已隐藏），右侧为实际发出的内容；最多保留最近 15 条，可在右上角下拉条切换查看。";
       itemsBox.textContent = "";
       return;
     }
@@ -700,7 +700,7 @@
       hint.textContent =
         "本次请求命中脱敏 " + lr.redactedTotal + " 处" +
         (breakdown ? "（" + breakdown + "）" : "") +
-        "。左侧是原始请求（敏感值也以红色占位符隐藏，不回显明文），右侧是实际发往 pirten 的内容；红底标出的就是被脱敏的位置。";
+        "。左侧是原始请求（敏感值也以红色占位符隐藏，不回显明文），右侧是实际发往 pirten 的内容；两侧都是完整内容（在下方列表内滚动查看），红底标出的就是被脱敏的位置。";
     } else {
       hint.textContent = "本次请求未命中敏感凭据，左右两侧内容一致。";
     }
