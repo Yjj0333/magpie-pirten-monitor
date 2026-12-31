@@ -293,6 +293,22 @@ body {
   color: var(--ink-secondary);
 }
 
+/* 发前脱敏状态条内的「脱敏供应商」多选行（读取自 Magpie providers:list） */
+.redaction-provider-row {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-line);
+}
+
+.redaction-provider-row .redact-provider-item {
+  font-size: 12px;
+  padding: 3px 9px;
+}
+
 /* Pirten 请求数据左右对比面板 */
 .request-panel {
   margin-top: 12px;

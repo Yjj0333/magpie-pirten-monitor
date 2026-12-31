@@ -70,9 +70,24 @@
     return out;
   }
 
-  function collectSelectedRedactProviders() {
+  // 供应商多选列表在页面上有两处：主面板「发前脱敏」状态条内（主）和「阈值与提醒设置」抽屉内，两处始终同步渲染
+  const REDACT_PROVIDER_LIST_IDS = ["redactProviderListMain", "redactProviderList"];
+  const REDACT_PROVIDER_STATUS_IDS = ["redactProviderStatusMain", "redactProviderStatus"];
+
+  function collectSelectedRedactProviders(scopeBox) {
+    let box = scopeBox || null;
+    if (!box) {
+      for (const boxId of REDACT_PROVIDER_LIST_IDS) {
+        const candidate = el(boxId);
+        if (candidate && candidate.querySelector("input[type=checkbox]")) {
+          box = candidate;
+          break;
+        }
+      }
+    }
+    if (!box) return normalizeRedactProviderList(userOptions.redactProviders);
     const ids = [];
-    document.querySelectorAll("#redactProviderList input[type=checkbox]").forEach(function (cb) {
+    box.querySelectorAll("input[type=checkbox]").forEach(function (cb) {
       if (cb.checked) {
         const id = cb.getAttribute("data-provider-id");
         if (id) ids.push(id);
@@ -82,31 +97,38 @@
   }
 
   function setRedactProviderInputsDisabled(disabled) {
-    document.querySelectorAll("#redactProviderList input[type=checkbox]").forEach(function (cb) {
-      cb.disabled = Boolean(disabled);
-    });
+    for (const boxId of REDACT_PROVIDER_LIST_IDS) {
+      const box = el(boxId);
+      if (!box) continue;
+      box.querySelectorAll("input[type=checkbox]").forEach(function (cb) {
+        cb.disabled = Boolean(disabled);
+      });
+    }
   }
 
   function updateRedactProviderStatus(selectedCount) {
-    const status = el("redactProviderStatus");
-    if (!status) return;
+    let text = "";
     if (magpieProvidersError) {
-      status.textContent =
-        "读取 Magpie 供应商列表失败（" + magpieProvidersError + "）；下面只列出已保存的选择与 pirten，仍可手动勾选。";
-      return;
+      text = "读取 Magpie 供应商列表失败（" + magpieProvidersError + "）；下面只列出已保存的选择与 pirten，仍可手动勾选。";
+    } else if (magpieProvidersLoading && !magpieProviders) {
+      text = "正在读取 Magpie 供应商列表…";
+    } else {
+      const total = (magpieProviders || []).length;
+      text = "已从 Magpie 读取 " + total + " 个供应商，当前勾选 " + selectedCount + " 个启用发前脱敏（改动自动保存）。";
     }
-    if (magpieProvidersLoading && !magpieProviders) {
-      status.textContent = "正在读取 Magpie 供应商列表…";
-      return;
+    for (const statusId of REDACT_PROVIDER_STATUS_IDS) {
+      const status = el(statusId);
+      if (status) status.textContent = text;
     }
-    const total = (magpieProviders || []).length;
-    status.textContent =
-      "已从 Magpie 读取 " + total + " 个供应商，当前勾选 " + selectedCount + " 个启用发前脱敏（改动自动保存）。";
   }
 
   function renderRedactProviderList(selectedValue) {
-    const box = el("redactProviderList");
-    if (!box) return;
+    const containers = [];
+    for (const boxId of REDACT_PROVIDER_LIST_IDS) {
+      const box = el(boxId);
+      if (box) containers.push(box);
+    }
+    if (containers.length === 0) return;
     const selected = normalizeRedactProviderList(selectedValue);
     const selectedSet = new Set(selected);
     const currentProviderId = String(
@@ -124,30 +146,34 @@
     for (const id of selected) if (!choices.has(id)) choices.set(id, id);
     if (!choices.has("pirten")) choices.set("pirten", "pirten");
 
-    box.textContent = "";
-    for (const entry of choices) {
-      const id = entry[0];
-      const labelText = entry[1];
-      const labelEl = document.createElement("label");
-      labelEl.className = "redact-provider-item" + (id === currentProviderId ? " is-current" : "");
-      const cb = document.createElement("input");
-      cb.type = "checkbox";
-      cb.setAttribute("data-provider-id", id);
-      cb.checked = selectedSet.has(id);
-      cb.addEventListener("change", function () {
-        onRedactProviderToggle();
-      });
-      const textEl = document.createElement("span");
-      textEl.textContent = labelText;
-      labelEl.appendChild(cb);
-      labelEl.appendChild(textEl);
-      box.appendChild(labelEl);
+    for (const box of containers) {
+      box.textContent = "";
+      for (const entry of choices) {
+        const id = entry[0];
+        const labelText = entry[1];
+        const labelEl = document.createElement("label");
+        labelEl.className = "redact-provider-item" + (id === currentProviderId ? " is-current" : "");
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.setAttribute("data-provider-id", id);
+        cb.checked = selectedSet.has(id);
+        cb.addEventListener("change", function () {
+          onRedactProviderToggle(box);
+        });
+        const textEl = document.createElement("span");
+        textEl.textContent = labelText;
+        labelEl.appendChild(cb);
+        labelEl.appendChild(textEl);
+        box.appendChild(labelEl);
+      }
     }
     updateRedactProviderStatus(selected.length);
   }
 
-  function onRedactProviderToggle() {
-    const redactProviders = collectSelectedRedactProviders();
+  function onRedactProviderToggle(scopeBox) {
+    const redactProviders = collectSelectedRedactProviders(scopeBox);
+    // 两处列表同步成同一份勾选结果
+    renderRedactProviderList(redactProviders);
     persistOptionsAndRender({ redactProviders: redactProviders });
     updateRedactProviderStatus(redactProviders.length);
     const hint = el("redactionAutoSaveHint");
@@ -685,7 +711,7 @@
     }
     if (providers.length === 0) {
       badge.textContent = "发前脱敏：已开启 · 未勾选供应商";
-      detail.textContent = "还没有勾选任何要脱敏的供应商，请求会原样发出。可在「阈值与提醒设置」里勾选。";
+      detail.textContent = "还没有勾选任何要脱敏的供应商，请求会原样发出。在下方「脱敏供应商」里勾选即可。";
       cumulative.textContent =
         "累计检查 " + (r.checkedRequests || 0) + " 次 · 已脱敏 " + (r.redactedRequests || 0) + " 次 / " + (r.redactedEntries || 0) + " 处";
       return;
@@ -834,7 +860,7 @@
       selectedRequestId = null;
       meta.textContent = "尚无请求预览";
       hint.textContent = redactProviders.length === 0
-        ? "还没有勾选任何要脱敏的供应商，所以不会生成请求预览。请先在「阈值与提醒设置」里勾选，再发送一条该供应商的请求。"
+        ? "还没有勾选任何要脱敏的供应商，所以不会生成请求预览。请在「发前脱敏」状态条里勾选要脱敏的供应商，再发送一条该供应商的请求。"
         : "发送一条 " + redactProviders.join(" / ") + " 的请求后，这里会左右并排显示它的内容：左侧为原始请求（敏感值已隐藏），右侧为实际发出的内容；默认折叠系统指令、每段只显示前 3 行，点「展开全文」或「全部展开」可看完整内容；最多保留最近 15 条，可在右上角下拉条切换。";
       itemsBox.textContent = "";
       return;
@@ -1058,6 +1084,10 @@
       if (willOpen) {
         populateSettingsForm(UI.projectViewModelWithOptions(rawSnapshot, userOptions).options);
         drawer.classList.remove("hidden");
+        // 抽屉在顶栏正下方；展开后滚动到可见位置，避免用户点了按钮却看不到变化
+        if (typeof drawer.scrollIntoView === "function") {
+          drawer.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
       } else {
         drawer.classList.add("hidden");
       }
@@ -1091,12 +1121,14 @@
       }
     });
 
-    // 重新读取 Magpie 供应商列表
-    const btnReloadProviders = el("btnReloadProviders");
-    if (btnReloadProviders) {
-      btnReloadProviders.addEventListener("click", function () {
-        refreshMagpieProviders();
-      });
+    // 重新读取 Magpie 供应商列表（主面板状态条与设置抽屉各有一个按钮）
+    for (const reloadId of ["btnReloadProviders", "btnReloadProvidersMain"]) {
+      const reloadBtn = el(reloadId);
+      if (reloadBtn) {
+        reloadBtn.addEventListener("click", function () {
+          refreshMagpieProviders();
+        });
+      }
     }
 
     el("btnResetSettings").addEventListener("click", async function () {
@@ -1156,10 +1188,13 @@
   UI.initMagpieBridge(function (savedOpts) {
     userOptions = Object.assign({}, userOptions, savedOpts);
     renderDashboard();
-    // 已保存的脱敏范围可能在桥接就绪前才同步过来，设置抽屉开着时顺手刷新选项。
+    // 已保存的脱敏范围可能在桥接就绪前才同步过来；抽屉开着就整体刷新表单，否则至少刷新两处供应商列表。
+    const savedVmOpts = UI.projectViewModelWithOptions(rawSnapshot, userOptions).options;
     const drawer = el("settingsDrawer");
     if (drawer && !drawer.classList.contains("hidden")) {
-      populateSettingsForm(UI.projectViewModelWithOptions(rawSnapshot, userOptions).options);
+      populateSettingsForm(savedVmOpts);
+    } else {
+      renderRedactProviderList(savedVmOpts.redactProviders);
     }
   });
 
