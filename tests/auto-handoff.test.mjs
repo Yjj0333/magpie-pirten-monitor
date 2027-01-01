@@ -3,12 +3,14 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { EventEmitter } from "node:events";
 import {
   createInitialState, recordGatewayRequest, recordGatewayResponse, normalizeOptions
 } from "../src/analyzer.mjs";
 import {
   createAutoHandoffManager, findCodexExecutable, buildWindowsTerminalHandoffCommand,
-  normalizeAutoHandoffMode, HANDOFF_RESUME_MESSAGE
+  buildCodexDesktopHandoffCommand, buildAutoHandoffCommand, launchCodexDesktopHandoff,
+  normalizeAutoHandoffMode, normalizeAutoHandoffBackend, HANDOFF_RESUME_MESSAGE
 } from "../src/auto-handoff.mjs";
 import { createPirtenHooksRuntime } from "../pirten.hooks.mjs";
 
@@ -141,12 +143,13 @@ test("全自动不补跑启用前旧文件，只执行新内容并保留原会�
   await manager.drain();
   assert.equal(calls.length, 1, JSON.stringify(manager.getView()));
   const command = calls[0];
-  assert.equal(command.executable, f.wtPath);
-  assert.ok(command.args.includes(f.codexPath));
-  assert.ok(command.args.includes("workspace-write"));
-  assert.ok(command.args.includes("never"));
-  assert.ok(command.args.includes("model_reasoning_effort=high"));
-  assert.equal(command.args.at(-1), HANDOFF_RESUME_MESSAGE);
+  assert.equal(command.backend, "desktop");
+  assert.equal(command.codexPath, f.codexPath);
+  assert.equal(command.project, f.project);
+  assert.equal(command.sandbox, "workspace-write");
+  assert.equal(command.approval, "never");
+  assert.equal(command.effort, "high");
+  assert.equal(command.prompt, HANDOFF_RESUME_MESSAGE);
   fs.writeFileSync(path.join(f.project, "HANDOFF.md"), HANDOFF + "第三次写入也不应重复打开。\n");
   manager.tick(f.state);
   await manager.drain();
@@ -222,6 +225,84 @@ test("命令构建拒绝缺失权限上下文，且参数不经过 shell", t => 
     { codexPath: f.codexPath, wtPath: f.wtPath }), /unsupported-profile/);
 });
 
+test("桌面接口为默认后端，完整继承权限；交互审批自动回退终端", t => {
+  const f = fixture(t);
+  const base = { id: "candidate-1", project: f.project, provider: "pirten", model: "gpt-6.3-astra", profile: {
+    model: "pirten/gpt-6.3-astra", cwd: f.project, sandbox: "danger-full-access", approval: "never", effort: "ultra"
+  } };
+  const deps = { backend: "desktop", codexPath: f.codexPath, wtPath: f.wtPath, rootDir: f.root, nodePath: process.execPath };
+  const desktop = buildCodexDesktopHandoffCommand(base, deps);
+  assert.equal(desktop.backend, "desktop");
+  assert.equal(desktop.sandbox, "danger-full-access");
+  assert.equal(desktop.approval, "never");
+  assert.equal(desktop.effort, "ultra");
+  assert.equal(desktop.prompt, HANDOFF_RESUME_MESSAGE);
+  assert.equal(desktop.args, undefined, "提示词不进入命令行");
+  assert.equal(normalizeAutoHandoffBackend("invalid"), "desktop");
+  const interactive = { ...base, profile: { ...base.profile, approval: "on-request" } };
+  const fallback = buildAutoHandoffCommand(interactive, deps);
+  assert.equal(fallback.backend, "terminal");
+  assert.equal(fallback.executable, f.wtPath);
+  assert.ok(fallback.args.includes("on-request"));
+  assert.throws(() => buildCodexDesktopHandoffCommand(interactive, deps), /interactive-approval-requires-terminal/);
+});
+
+test("桌面启动握手：明确启动才报成功，未知退出按可能创建处理，明确失败才抛错", async t => {
+  const f = fixture(t);
+  const candidate = { id: "candidate-launch", project: f.project, provider: "pirten", model: "gpt-6.3-astra", profile: {
+    model: "pirten/gpt-6.3-astra", cwd: f.project, sandbox: "workspace-write", approval: "never", effort: "high"
+  } };
+  const command = buildCodexDesktopHandoffCommand(candidate, {
+    backend: "desktop", codexPath: f.codexPath, rootDir: f.root, nodePath: process.execPath
+  });
+  const started = await launchCodexDesktopHandoff(command, (_file, args) => {
+    const request = JSON.parse(fs.readFileSync(args[1], "utf8"));
+    fs.writeFileSync(request.statusFile, JSON.stringify({ status: "started", threadId: "123e4567-e89b-42d3-a456-426614174000" }));
+    const child = new EventEmitter();
+    child.unref = () => {};
+    return child;
+  });
+  assert.equal(started.accepted, true);
+  assert.equal(started.uncertain, undefined);
+
+  const uncertain = await launchCodexDesktopHandoff(command, () => {
+    const child = new EventEmitter();
+    child.unref = () => {};
+    setImmediate(() => child.emit("exit", 1));
+    return child;
+  });
+  assert.equal(uncertain.accepted, true);
+  assert.equal(uncertain.uncertain, true);
+
+  await assert.rejects(launchCodexDesktopHandoff(command, (_file, args) => {
+    const request = JSON.parse(fs.readFileSync(args[1], "utf8"));
+    fs.writeFileSync(request.statusFile, JSON.stringify({ status: "failed", error: "synthetic-launch-failure" }));
+    const child = new EventEmitter();
+    child.unref = () => {};
+    return child;
+  }), /synthetic-launch-failure/);
+});
+
+test("桌面后端不依赖 Windows Terminal，半自动仍只执行一次", async t => {
+  const f = fixture(t);
+  fs.rmSync(f.wtPath);
+  const calls = [];
+  const manager = managerFor(f, calls);
+  t.after(() => manager.dispose());
+  manager.configure({ ...f.options, autoHandoffBackend: "desktop" }, f.state);
+  let view = manager.getView();
+  assert.equal(view.projects[0].candidate.status, "ready");
+  assert.equal(view.projects[0].candidate.backend, "desktop");
+  assert.equal(view.dependencies.terminalFound, false);
+  manager.configure({ ...f.options, autoHandoffBackend: "desktop", autoHandoffMode: "semi" }, f.state);
+  const candidate = manager.getView().projects[0].candidate;
+  manager.configure({ ...f.options, autoHandoffBackend: "desktop", autoHandoffMode: "semi",
+    autoHandoffApproveId: `${manager.getView().runId}:${candidate.id}` }, f.state);
+  await manager.drain();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].backend, "desktop");
+});
+
 test("运行时 options 通道即时写快照，持久化统计不包含 HANDOFF 正文", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pirten-handoff-runtime-"));
   const home = path.join(root, "home");
@@ -234,6 +315,7 @@ test("运行时 options 通道即时写快照，持久化统计不包含 HANDOFF
   const snapshotSource = fs.readFileSync(path.join(root, "ui", "live-state.js"), "utf8");
   const snapshot = JSON.parse(snapshotSource.slice(snapshotSource.indexOf("=") + 1).split(";\n")[0]);
   assert.equal(snapshot.autoHandoff.mode, "preview");
+  assert.equal(snapshot.autoHandoff.backend, "desktop");
   assert.deepEqual(snapshot.autoHandoff.projects, []);
   assert.ok(snapshot.autoHandoff.dependencies);
   const persisted = fs.readFileSync(path.join(root, "data", "state.json"), "utf8");
@@ -248,11 +330,13 @@ test("面板仅有一组三档控件，默认预演且危险动作需要二次�
   const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
   assert.equal((html.match(/data-handoff-mode=/g) || []).length, 3);
   assert.ok(html.includes("optAutoHandoffProjects"));
+  assert.ok(html.includes("optAutoHandoffBackend"));
   assert.ok(html.includes("optAutoHandoffCodexPath"));
   assert.ok(app.includes("requireSecondHandoffClick"));
   assert.ok(app.includes("autoHandoffApproveId"));
   assert.equal(pkg.main, "./server.js");
   assert.equal(pkg.magpie.options.autoHandoffMode, "preview");
+  assert.equal(pkg.magpie.options.autoHandoffBackend, "desktop");
   assert.equal(pkg.magpie.options.warnCalls, 67);
   assert.equal(pkg.magpie.options.warnTurns, 56);
   assert.equal(pkg.magpie.options.maxCalls, 95);

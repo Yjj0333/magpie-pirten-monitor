@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-monitor",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Read-only Magpie monitor dashboard & anti-pitfall radar for the Pirten Developer Program (gpt-6.3-astra). Zero payload mutation, zero model rotation.",
   "type": "module",
   "main": "./server.js",
@@ -67,6 +67,7 @@
       "notificationSound": true,
       "autoMergeSubagents": true,
       "autoHandoffMode": "preview",
+      "autoHandoffBackend": "desktop",
       "autoHandoffProjects": [],
       "autoHandoffCodexPath": "",
       "autoHandoffApproveId": "",

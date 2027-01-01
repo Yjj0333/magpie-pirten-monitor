@@ -48,6 +48,7 @@
     notificationSound: true,
     autoMergeSubagents: true,
     autoHandoffMode: "preview",
+    autoHandoffBackend: "desktop",
     autoHandoffProjects: [],
     autoHandoffCodexPath: "",
     autoHandoffApproveId: "",
@@ -103,6 +104,8 @@
     opts.redactProviders = normalizeRedactList(opts.redactProviders);
     const handoffMode = String(opts.autoHandoffMode || "preview").trim().toLowerCase();
     opts.autoHandoffMode = ["preview", "semi", "auto"].includes(handoffMode) ? handoffMode : "preview";
+    const handoffBackend = String(opts.autoHandoffBackend || "desktop").trim().toLowerCase();
+    opts.autoHandoffBackend = ["terminal", "cli", "windows-terminal"].includes(handoffBackend) ? "terminal" : "desktop";
     const handoffProjects = Array.isArray(opts.autoHandoffProjects) ? opts.autoHandoffProjects :
       typeof opts.autoHandoffProjects === "string" ? opts.autoHandoffProjects.split(/\r?\n/) : [];
     opts.autoHandoffProjects = handoffProjects.map(item => String(item).trim()).filter(Boolean).slice(0, 16);
@@ -324,9 +327,10 @@ function evaluateSessionStatus(session, options = {}, now = Date.now()) {
       redaction: redaction,
       autoHandoff: Object.assign({
         mode: opts.autoHandoffMode,
-        dependencies: { codexFound: false, terminalFound: false, codexPath: "", terminalPath: "" },
+        backend: opts.autoHandoffBackend,
+        dependencies: { codexFound: false, desktopProtocolFound: false, terminalFound: false, codexPath: "", terminalPath: "" },
         projects: [], lastAction: null, locksCorrupt: false
-      }, rawVm && rawVm.autoHandoff || {}, { mode: opts.autoHandoffMode }),
+      }, rawVm && rawVm.autoHandoff || {}, { mode: opts.autoHandoffMode, backend: opts.autoHandoffBackend }),
       lastRequest: resolvedLastRequest,
       recentRequests: recentRequests,
       sessions: sourceList,

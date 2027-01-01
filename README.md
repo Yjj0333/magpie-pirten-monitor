@@ -56,6 +56,7 @@ magpie plugin add github:Yjj0333/magpie-pirten-monitor
 | `notificationSound` | `true` | 提醒时同时播放系统提示音两声；提示音先于弹窗播放，弹窗被系统「专注助手 / 勿扰」拦截时也能听到 |
 | `autoMergeSubagents` | `true` | 根据明确父会话 ID 自动归并 |
 | `autoHandoffMode` | `preview` | `preview` 仅预演、`semi` 半自动、`auto` 全自动；非法值回退到仅预演。主面板只有这一组三档控件，切换自动保存，全自动需二次点击确认 |
+| `autoHandoffBackend` | `desktop` | `desktop` 使用官方 Codex app-server 协议创建会话并发送首条任务；`terminal` 使用 Windows Terminal 新标签页。桌面模式下，需要人工审批的原会话仍自动回退终端 |
 | `autoHandoffProjects` | `[]` | 允许扫描 `HANDOFF.md` 的项目绝对路径白名单数组；设置抽屉中每行一个，留空表示不监听任何项目 |
 | `autoHandoffCodexPath` | 空 | 可选原生 `codex.exe` 绝对路径；留空依次检查显式配置、环境/PATH、`.codex` 副本和 Codex Desktop 常见路径 |
 | `autoHandoffApproveId` | 空 | 半自动一次性候选确认 ID，由面板二次确认后写入并被后端消费；不建议手工填写 |
@@ -66,15 +67,19 @@ magpie plugin add github:Yjj0333/magpie-pirten-monitor
 
 ## 三档自动交接
 
-1. 在主面板展开「自动交接」，点击「项目与 CLI 设置」。每行填写一个需要监听的项目**绝对路径**；白名单为空时不会读取任何项目的 `HANDOFF.md`。Codex CLI 路径通常留空即可，自动发现覆盖 PATH、`.codex/.sandbox-bin`、`.codex/plugins/.plugin-appserver` 和 Codex Desktop 常见安装目录。
+1. 在主面板展开「自动交接」，点击「项目与启动设置」。每行填写一个需要监听的项目**绝对路径**；白名单为空时不会读取任何项目的 `HANDOFF.md`。启动方式默认是 **Codex 桌面同协议接口**，也可显式切换为 Windows Terminal。Codex 路径通常留空即可，自动发现覆盖 PATH、`.codex/.sandbox-bin`、`.codex/plugins/.plugin-appserver` 和 Codex Desktop 常见安装目录。
 2. 在原项目按工具条指令写好五小节 `HANDOFF.md`。候选必须匹配同项目、无待响应请求、属于监控范围的 Codex 会话，并达到本地 56 条目 / 67 次调用等交接预警线；同项目多个近期会话无法区分时会阻止执行。
 3. 选择模式：
-   - **仅预演（默认）**：只显示 CLI、Windows Terminal、候选文件、原会话和权限检查结果，绝不启动进程。
-   - **半自动**：已有或新出现的合格候选都可手动交接。点击「打开新标签页」后还需在 6 秒内再次点击确认；每个旧会话最多请求启动一次，不自动重试。
+   - **仅预演（默认）**：只显示接口/CLI、候选文件、原会话和权限检查结果，绝不创建会话或启动交接进程。
+   - **半自动**：已有或新出现的合格候选都可手动交接。桌面候选显示「创建新会话」，终端候选显示「打开新标签页」；点击后还需在 6 秒内再次确认，每个旧会话最多请求启动一次，不自动重试。
    - **全自动**：需要二次点击确认开启。开启时建立文件基线，只处理此后新写入或内容发生变化的合格候选；启用前的旧文件不补跑，每个旧会话最多一次。
-4. 启动命令使用参数数组和 `shell: false` 调用 `wt.exe -w 0 new-tab`，在原项目目录启动原生 `codex.exe`，续接首句为「阅读 HANDOFF.md 继续执行」。继承原会话的模型、工作目录、推理强度、沙箱与审批策略；支持的沙箱为 `read-only` / `workspace-write` / `danger-full-access`，审批为 `never` / `on-request`，无法确认时阻止执行。
+4. **桌面接口（默认）**：通过官方 `codex app-server --stdio` 调用 `project/list`、`thread/start` 和 `turn/start`，再用 `codex://threads/<id>` 请求桌面端打开新会话。独立隐藏工作进程维持到本轮完成，Magpie 刷新或重启不会顺手终止它。该方式不要求 Windows Terminal。
+5. **终端方式**：使用参数数组和 `shell: false` 调用 `wt.exe -w 0 new-tab`，在原项目目录启动原生 `codex.exe`，续接首句为「阅读 HANDOFF.md 继续执行」。
+6. 两种方式都继承原会话的模型、工作目录、推理强度、沙箱与审批策略；支持的沙箱为 `read-only` / `workspace-write` / `danger-full-access`，审批为 `never` / `on-request`，无法确认时阻止执行。桌面后台没有人工审批入口，因此 `on-request` 会回退到可见终端，绝不擅自改成 `never`。
 
-`data/auto-handoff-locks.json` 只保存原会话、候选哈希、状态和时间，用于防重复；快照只含项目路径、依赖诊断、会话短标识与权限摘要，不保存 HANDOFF 正文。交接文件还会复用敏感凭据规则做拦截，疑似含密钥时不启动。**「已请求打开」只表示已请求 Windows Terminal 打开新标签页，仍需用户核对新标签页是否出现、是否读取 HANDOFF 及任务是否真正续跑。**
+桌面版内部的 `codex_app.create_thread` 已在本机操作记录中确认，但它使用每次会话独立的命名管道和令牌。插件不提取或复用该私有令牌，而是使用官方公开的 app-server 等价协议；因此这里称为「桌面同协议接口」，不冒充正在运行的桌面内嵌工具。
+
+`data/auto-handoff-locks.json` 只保存原会话、候选哈希、状态、后端和时间，用于防重复；`data/auto-handoff-runs/` 保存单次协议状态及固定续接指令，不保存 HANDOFF 正文。快照只含项目路径、依赖诊断、会话短标识与权限摘要。交接文件还会复用敏感凭据规则做拦截，疑似含密钥时不启动。若已创建线程但首条任务结果不明确，会按「可能已创建」处理并锁死重试入口。**无论哪种方式，面板都不会仅凭接口返回或进程启动宣称续跑成功，仍需用户核对 Codex 桌面端。**
 
 ## 本地数据
 
@@ -114,7 +119,7 @@ node scripts/repair-provider-scope.mjs pirten
 npm test
 ```
 
-测试覆盖计数、后台任务分区、明确父子关联、响应绑定、交接预警、历史校正、持久化和前端投影。自动交接专项测试使用临时目录、合成 Codex rollout 与内存假执行器，覆盖预演零执行、半自动一次性确认、全自动新文件基线、同会话防重复、敏感文件拦截、权限参数继承和 options 快照；**不会打开真实 Windows Terminal，也不会发送真实续接消息**。钩子测试使用临时目录，不写入正在使用的统计文件。
+测试覆盖计数、后台任务分区、明确父子关联、响应绑定、交接预警、历史校正、持久化和前端投影。自动交接专项测试使用临时目录、合成 Codex rollout、内存假执行器及本地假 app-server，覆盖预演零执行、半自动一次性确认、全自动新文件基线、桌面协议消息、交互审批回退、同会话防重复、敏感文件拦截、权限参数继承和不确定结果防重试；**不会打开真实 Windows Terminal，也不会创建真实 Codex 会话或发送真实续接消息**。钩子测试使用临时目录，不写入正在使用的统计文件。
 
 ## 局限
 
@@ -122,7 +127,7 @@ npm test
 - 后台记忆按已知任务特征识别。隐藏卡片或归并本地统计不改变已经发送到上游的 session ID。
 - 没有匹配客户端记录的旧计数显示为待校正，后续完整请求可以重新校准；无法恢复未保存的原始对话。
 - 待响应数量表示尚未收到完成回调的请求，不代表客户端当前仍在执行。
-- 自动交接只支持 Windows Terminal 新标签页，不操作当前 Codex 标签页；插件无法仅凭进程启动证明新会话已读取文件或续跑成功，因此始终显示「待核对」。
+- 自动交接支持官方 app-server 桌面同协议接口和 Windows Terminal 新标签页。已对本机官方 app-server 做初始化与会话列表的只读连通验证，真实创建/首条任务仅通过本地假 app-server 回归，尚未触发真实自动交接；桌面深链是否按当前版本打开目标窗口仍需在首次启用后人工核对。
 - 脱敏基于明确的凭据键名、头部、存储结构和常见 Token 格式，不是通用个人信息识别器，也无法解析浏览器 SQLite 等任意二进制密码库。没有可识别键名或格式的自定义密文不保证命中；不要把插件当作公开分享敏感数据前的唯一审计手段。
 
 ## License

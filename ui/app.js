@@ -377,6 +377,10 @@
     el("optAutoMergeSubagents").checked = opts.autoMergeSubagents !== false;
     const handoffProjectsInput = el("optAutoHandoffProjects");
     const handoffCodexInput = el("optAutoHandoffCodexPath");
+    const handoffBackendInput = el("optAutoHandoffBackend");
+    if (handoffBackendInput && document.activeElement !== handoffBackendInput) {
+      handoffBackendInput.value = opts.autoHandoffBackend === "terminal" ? "terminal" : "desktop";
+    }
     if (handoffProjectsInput && document.activeElement !== handoffProjectsInput) {
       handoffProjectsInput.value = (opts.autoHandoffProjects || []).join("\n");
     }
@@ -1227,6 +1231,7 @@
     const projects = (el("optAutoHandoffProjects").value || "").split(/\r?\n/)
       .map(function (item) { return item.trim(); }).filter(Boolean).slice(0, 16);
     return {
+      autoHandoffBackend: el("optAutoHandoffBackend").value === "terminal" ? "terminal" : "desktop",
       autoHandoffProjects: projects,
       autoHandoffCodexPath: (el("optAutoHandoffCodexPath").value || "").trim()
     };
@@ -1267,12 +1272,21 @@
     const deps = handoff.dependencies || {};
     const depsBox = el("autoHandoffDeps");
     depsBox.textContent = "";
-    [
-      { ok: deps.codexFound, text: deps.codexFound ? "Codex CLI 已找到" : "未找到 Codex CLI", path: deps.codexPath },
-      { ok: deps.terminalFound, text: deps.terminalFound ? "Windows Terminal 已找到" : "未找到 Windows Terminal", path: deps.terminalPath },
+    const configuredBackend = handoff.backend === "terminal" ? "terminal" : "desktop";
+    const needsTerminal = configuredBackend === "terminal" || projects.some(function (p) {
+      return p.candidate && p.candidate.backend === "terminal";
+    });
+    const depItems = [
+      configuredBackend === "desktop"
+        ? { ok: deps.desktopProtocolFound, text: deps.desktopProtocolFound ? "Codex 桌面同协议接口已就绪" : "未找到 Codex 桌面接口", path: deps.codexPath }
+        : { ok: deps.codexFound, text: deps.codexFound ? "Codex CLI 已找到" : "未找到 Codex CLI", path: deps.codexPath },
+      needsTerminal
+        ? { ok: deps.terminalFound, text: deps.terminalFound ? "Windows Terminal 回退已就绪" : "需要 Windows Terminal，但未找到", path: deps.terminalPath }
+        : { ok: true, text: "无需 Windows Terminal；需要人工审批时才回退" },
       { ok: true, text: "仅限 Pirten 预警会话" },
       { ok: !handoff.locksCorrupt, text: handoff.locksCorrupt ? "防重复锁文件异常，已阻止执行" : "同会话防重复锁已启用" }
-    ].forEach(function (item) {
+    ];
+    depItems.forEach(function (item) {
       const chip = document.createElement("span");
       chip.className = "handoff-dep " + (item.ok ? "ok" : "missing");
       chip.textContent = item.text;
@@ -1285,10 +1299,10 @@
     if (projects.length === 0) {
       const empty = document.createElement("div");
       empty.className = "auto-handoff-empty";
-      empty.textContent = "尚未监听项目。点击“项目与 CLI 设置”，每行填写一个项目绝对路径；留空时不会扫描任何 HANDOFF。";
+      empty.textContent = "尚未监听项目。点击“项目与启动设置”，每行填写一个项目绝对路径；留空时不会扫描任何 HANDOFF。";
       list.appendChild(empty);
     }
-    const statusLabels = { none: "等待文件", waiting: "未达预警", ready: "可以交接", starting: "正在请求打开", launching: "正在请求打开", launched: "已请求打开", failed: "启动失败", blocked: "已阻止" };
+    const statusLabels = { none: "等待文件", waiting: "未达预警", ready: "可以交接", starting: "正在创建", launching: "正在创建", launched: "已请求交接", failed: "启动失败", blocked: "已阻止" };
     for (const project of projects) {
       const candidate = project.candidate;
       const row = document.createElement("div");
@@ -1305,6 +1319,7 @@
       if (!candidate) bits.push("暂无候选");
       if (candidate && candidate.sessionShortId) bits.push("原会话 #" + candidate.sessionShortId);
       if (candidate && candidate.profile) bits.push(candidate.profile.sandbox + " / " + candidate.profile.approval);
+      if (candidate && candidate.backend) bits.push(candidate.backend === "desktop" ? "桌面接口" : "终端回退");
       bits.push(candidate && candidate.reason ? candidate.reason : project.lastError || "检查项目 HANDOFF.md 与监控预警中");
       meta.textContent = bits.join(" · ");
       main.appendChild(meta);
@@ -1322,7 +1337,8 @@
         approve.className = "btn btn-small btn-primary";
         approve.setAttribute("data-approve-handoff", candidate.id);
         const confirming = pendingHandoffConfirmation === "approve:" + candidate.id;
-        approve.textContent = confirming ? "再次确认打开" : "打开新标签页";
+        const desktop = candidate.backend !== "terminal";
+        approve.textContent = confirming ? (desktop ? "再次确认创建" : "再次确认打开") : (desktop ? "创建新会话" : "打开新标签页");
         approve.disabled = handoffActionSaving;
         side.appendChild(approve);
       }
@@ -1573,10 +1589,10 @@
       el("optAutoHandoffProjects").focus();
       if (typeof drawer.scrollIntoView === "function") drawer.scrollIntoView({ behavior: "smooth", block: "start" });
     });
-    for (const inputId of ["optAutoHandoffProjects", "optAutoHandoffCodexPath"]) {
+    for (const inputId of ["optAutoHandoffBackend", "optAutoHandoffProjects", "optAutoHandoffCodexPath"]) {
       el(inputId).addEventListener("change", async function () {
         const ok = await persistOptionsAndRender(autoHandoffSettingsPatch());
-        handoffLocalNotice = ok ? "自动交接项目与 CLI 配置已保存并重新检查。" : "路径配置保存失败。";
+        handoffLocalNotice = ok ? "自动交接项目与启动配置已保存并重新检查。" : "启动配置保存失败。";
         renderAutoHandoff(currentViewModel);
       });
     }
@@ -1600,6 +1616,7 @@
         desktopNotifications: true,
         autoMergeSubagents: true,
         autoHandoffMode: "preview",
+        autoHandoffBackend: "desktop",
         autoHandoffProjects: [],
         autoHandoffCodexPath: "",
         autoHandoffApproveId: "",

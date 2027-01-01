@@ -3,12 +3,15 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { evaluateSessionStatus } from "./analyzer.mjs";
 import { findRollout } from "./reconcile.mjs";
 import { previewPirtenRedaction } from "../pirten.redaction.middleware.mjs";
 
 export const AUTO_HANDOFF_MODES = Object.freeze(["preview", "semi", "auto"]);
+export const AUTO_HANDOFF_BACKENDS = Object.freeze(["desktop", "terminal"]);
 export const HANDOFF_RESUME_MESSAGE = "请先阅读项目根目录的 HANDOFF.md，核对当前代码与进度后，直接从「下一步」继续完成剩余任务。仅执行原任务授权范围内的工作，遇到需要用户确认的操作请停下说明。";
+const DEFAULT_WORKER_PATH = fileURLToPath(new URL("./auto-handoff-worker.mjs", import.meta.url));
 const REQUIRED_SECTIONS = ["当前总目标与验收标准", "已完成改动清单", "已运行验证与真实结果", "未完成事项与下一步第一条指令", "关键约束与已排雷结论"];
 const MAX_HANDOFF_BYTES = 200_000;
 const MAX_PROFILE_BYTES = 256_000;
@@ -16,6 +19,18 @@ const MAX_PROFILE_BYTES = 256_000;
 export function normalizeAutoHandoffMode(value) {
   const mode = String(value || "preview").trim().toLowerCase();
   return AUTO_HANDOFF_MODES.includes(mode) ? mode : "preview";
+}
+
+export function normalizeAutoHandoffBackend(value) {
+  const backend = String(value || "desktop").trim().toLowerCase();
+  if (["terminal", "cli", "windows-terminal"].includes(backend)) return "terminal";
+  return "desktop";
+}
+
+export function selectAutoHandoffBackend(profile, configured = "desktop") {
+  // app-server 后台没有人工审批入口；保持原权限不变，需要交互时回退可见终端。
+  return normalizeAutoHandoffBackend(configured) === "desktop" && profile?.approval === "never"
+    ? "desktop" : "terminal";
 }
 
 export function normalizeAutoHandoffProjects(value) {
@@ -175,7 +190,112 @@ export function buildWindowsTerminalHandoffCommand(candidate, dependencies = {})
   args.push(HANDOFF_RESUME_MESSAGE);
   // Windows Terminal 会把分号当作命令分隔符；路径和参数绝不经 shell 拼接。
   if (args.some(arg => /[;\r\n\0]/.test(arg))) throw new Error("unsupported-path");
-  return { executable: wtPath, args };
+  return { backend: "terminal", executable: wtPath, args };
+}
+
+export function buildCodexDesktopHandoffCommand(candidate, dependencies = {}) {
+  const project = safeProject(candidate.project);
+  const codexPath = existingFile(dependencies.codexPath);
+  const workerPath = existingFile(dependencies.workerPath || DEFAULT_WORKER_PATH);
+  const rootDir = path.isAbsolute(dependencies.rootDir || "") ? path.resolve(dependencies.rootDir) : "";
+  if (!project || !codexPath || !workerPath || !rootDir) throw new Error("desktop-api-missing");
+  const profileError = validateProfile(candidate.profile);
+  if (profileError) throw new Error(profileError);
+  if (candidate.profile.approval !== "never") throw new Error("interactive-approval-requires-terminal");
+  const model = String(candidate.profile.model || `${candidate.provider}/${candidate.model || "gpt-6.3-astra"}`).trim();
+  if (!/^[A-Za-z0-9_.:/-]+$/.test(model)) throw new Error("unsupported-model");
+  const effort = String(candidate.profile.effort || "");
+  if (effort && !/^[a-z-]+$/.test(effort)) throw new Error("unsupported-effort");
+  return {
+    backend: "desktop",
+    codexPath,
+    workerPath,
+    rootDir,
+    nodePath: existingFile(dependencies.nodePath || process.execPath) || process.execPath,
+    project,
+    model,
+    modelProvider: "magpie",
+    sandbox: candidate.profile.sandbox,
+    approval: candidate.profile.approval,
+    effort,
+    prompt: HANDOFF_RESUME_MESSAGE,
+    candidateId: String(candidate.id || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64)
+  };
+}
+
+export function buildAutoHandoffCommand(candidate, dependencies = {}) {
+  const backend = selectAutoHandoffBackend(candidate.profile, dependencies.backend);
+  return backend === "desktop"
+    ? buildCodexDesktopHandoffCommand(candidate, dependencies)
+    : buildWindowsTerminalHandoffCommand(candidate, dependencies);
+}
+
+async function wait(ms) {
+  await new Promise(resolve => setTimeout(resolve, ms));
+}
+
+export async function launchCodexDesktopHandoff(command, spawnImpl = spawn) {
+  const runId = crypto.randomUUID();
+  const runDir = path.join(command.rootDir, "data", "auto-handoff-runs", runId);
+  const requestFile = path.join(runDir, "request.json");
+  const statusFile = path.join(runDir, "status.json");
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.writeFileSync(requestFile, JSON.stringify({
+    codexPath: command.codexPath,
+    project: command.project,
+    model: command.model,
+    modelProvider: command.modelProvider,
+    sandbox: command.sandbox,
+    approval: command.approval,
+    effort: command.effort,
+    prompt: command.prompt,
+    openDesktop: true,
+    statusFile
+  }, null, 2), { encoding: "utf8", mode: 0o600 });
+
+  let child;
+  let spawnError = null;
+  let exited = false;
+  try {
+    child = spawnImpl(command.nodePath, [command.workerPath, requestFile], {
+      stdio: "ignore", windowsHide: true, shell: false, detached: true,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }
+    });
+    child.once("error", error => { spawnError = error; });
+    child.once("exit", () => { exited = true; });
+    child.unref?.();
+  } catch (error) {
+    spawnError = error;
+  }
+
+  const deadline = Date.now() + 45_000;
+  while (Date.now() < deadline) {
+    let status = null;
+    try { status = JSON.parse(fs.readFileSync(statusFile, "utf8")); } catch { /* 等待工作进程写入 */ }
+    if (status?.status === "started" || status?.status === "completed" || status?.status === "turn-ended") {
+      return { accepted: true, backend: "desktop", threadId: status.threadId || "", statusFile };
+    }
+    if (status?.status === "uncertain" || (exited && status?.threadCreated)) {
+      return { accepted: true, backend: "desktop", uncertain: true, threadId: status.threadId || "", statusFile };
+    }
+    if (status?.status === "failed") {
+      throw new Error(String(status.error || "desktop-handoff-failed").slice(0, 240));
+    }
+    if (spawnError) throw spawnError;
+    if (exited) {
+      // 状态文件缺失不代表绝对无副作用；进程一旦启动过，未知退出也按可能创建处理。
+      return { accepted: true, backend: "desktop", uncertain: true, threadId: status?.threadId || "", statusFile };
+    }
+    await wait(100);
+  }
+  // 超时不能证明没有创建会话；按不确定成功处理，锁死重试入口。
+  return { accepted: true, backend: "desktop", uncertain: true, statusFile };
+}
+
+export function launchAutoHandoff(command, spawnImpl = spawn) {
+  return command.backend === "desktop"
+    ? launchCodexDesktopHandoff(command, spawnImpl)
+    : launchWindowsTerminal(command, spawnImpl);
 }
 
 export function launchWindowsTerminal(command, spawnImpl = spawn) {
@@ -213,7 +333,7 @@ export function createAutoHandoffManager(config = {}) {
   const rootDir = config.rootDir;
   const clock = typeof config.now === "function" ? config.now : () => Date.now();
   const onChange = typeof config.onChange === "function" ? config.onChange : () => {};
-  const executor = config.executor || launchWindowsTerminal;
+  const executor = config.executor || launchAutoHandoff;
   const lockFile = path.join(rootDir, "data", "auto-handoff-locks.json");
   const watchers = new Map();
   const consumedApprovals = new Set();
@@ -242,7 +362,11 @@ export function createAutoHandoffManager(config = {}) {
   function dependencies() {
     return {
       codexPath: findCodexExecutable({ explicitPath: options.autoHandoffCodexPath, home: config.home }),
-      wtPath: findWindowsTerminalExecutable(config.env || process.env)
+      wtPath: findWindowsTerminalExecutable(config.env || process.env),
+      backend: normalizeAutoHandoffBackend(options.autoHandoffBackend),
+      rootDir,
+      workerPath: DEFAULT_WORKER_PATH,
+      nodePath: process.execPath
     };
   }
 
@@ -323,6 +447,8 @@ export function createAutoHandoffManager(config = {}) {
       const previousLock = locks.sessions[candidate.sessionId];
       const profileError = validateProfile(candidate.profile);
       const deps = dependencies();
+      const backend = selectAutoHandoffBackend(candidate.profile, deps.backend);
+      candidate.backend = backend;
       if (previousLock && ["starting", "launched"].includes(previousLock.status)) {
         candidate.status = previousLock.status === "starting" ? "starting" : "launched";
         candidate.reason = "该原会话已有交接执行锁，不会重复启动";
@@ -332,12 +458,13 @@ export function createAutoHandoffManager(config = {}) {
       } else if (profileError) {
         candidate.status = "blocked";
         candidate.reason = "无法确认原 Codex 会话的沙箱与审批权限";
-      } else if (!deps.codexPath || !deps.wtPath) {
+      } else if (!deps.codexPath || (backend === "terminal" && !deps.wtPath)) {
         candidate.status = "blocked";
-        candidate.reason = !deps.codexPath ? "未找到原生 Codex CLI，请在设置中指定 codex.exe" : "未找到 Windows Terminal";
+        candidate.reason = !deps.codexPath ? "未找到 Codex，请在设置中指定桌面版随附的 codex.exe" : "该会话需要交互审批，但未找到 Windows Terminal 回退入口";
       } else {
         candidate.status = "ready";
-        candidate.reason = candidate.isNew ? "校验通过，可以交接" : "已有交接文件可预演或手动确认；全自动不会补跑旧文件";
+        const route = backend === "desktop" ? "Codex 桌面同协议接口" : "Windows Terminal 新标签页";
+        candidate.reason = candidate.isNew ? `校验通过，将通过${route}交接` : `已有交接文件可预演或手动确认（${route}）；全自动不会补跑旧文件`;
         candidate.canApprove = options.autoHandoffMode === "semi";
       }
     }
@@ -413,21 +540,28 @@ export function createAutoHandoffManager(config = {}) {
         return false;
       }
       candidate.profile = match.profile;
-      locks.sessions[candidate.sessionId] = { candidateId: candidate.id, status: "starting", at: clock() };
+      const command = buildAutoHandoffCommand(candidate, dependencies());
+      candidate.backend = command.backend;
+      locks.sessions[candidate.sessionId] = { candidateId: candidate.id, status: "starting", at: clock(), backend: command.backend };
       saveLocks();
       candidate.status = "starting";
       candidate.canApprove = false;
-      candidate.reason = "正在请求 Windows Terminal 打开新标签页";
-      setAction("starting", "正在请求打开新标签页，尚未确认新会话已经运行");
+      candidate.reason = command.backend === "desktop" ? "正在通过 Codex app-server 创建新会话并发送首条交接任务" : "正在请求 Windows Terminal 打开新标签页";
+      setAction("starting", command.backend === "desktop" ? "正在连接 Codex 桌面同协议接口，尚未确认新会话已经运行" : "正在请求打开新标签页，尚未确认新会话已经运行");
       notify();
-      const command = buildWindowsTerminalHandoffCommand(candidate, dependencies());
-      await executor(command);
-      locks.sessions[candidate.sessionId] = { candidateId: candidate.id, status: "launched", at: clock() };
+      const launchResult = await executor(command);
+      locks.sessions[candidate.sessionId] = { candidateId: candidate.id, status: "launched", at: clock(), backend: command.backend };
       saveLocks();
       candidate.status = "launched";
-      candidate.reason = "已请求 Windows Terminal 打开新标签页，待核对新会话是否读取 HANDOFF.md";
+      candidate.reason = launchResult?.uncertain
+        ? "桌面接口结果不完全明确，已按可能创建处理并阻止重试；请到 Codex 桌面端核对"
+        : command.backend === "desktop"
+          ? "已创建新 Codex 会话并发送首条交接任务，已请求桌面端打开，待核对"
+          : "已请求 Windows Terminal 打开新标签页，待核对新会话是否读取 HANDOFF.md";
       candidate.isNew = false;
-      setAction("launched", "已请求打开新标签页，待核对；不会自动重复发送");
+      setAction("launched", launchResult?.uncertain
+        ? "桌面接口结果不完全明确，已阻止重复发送，请人工核对"
+        : command.backend === "desktop" ? "已通过 Codex 接口发送交接任务，待核对；不会自动重复发送" : "已请求打开新标签页，待核对；不会自动重复发送");
       notify();
       return true;
     } catch (error) {
@@ -437,7 +571,9 @@ export function createAutoHandoffManager(config = {}) {
       }
       candidate.status = "failed";
       candidate.canApprove = false;
-      candidate.reason = "交接启动失败，未自动重试；请检查 CLI、项目目录与权限配置";
+      candidate.reason = candidate.backend === "desktop"
+        ? "桌面接口启动失败，未自动重试；请检查 Codex、项目目录与权限配置"
+        : "终端交接启动失败，未自动重试；请检查 CLI、项目目录与权限配置";
       setAction("failed", "启动失败，未自动重试：" + String(error?.message || "unknown").slice(0, 120));
       notify();
       return false;
@@ -512,10 +648,13 @@ export function createAutoHandoffManager(config = {}) {
     const deps = dependencies();
     return {
       mode: normalizeAutoHandoffMode(options.autoHandoffMode),
+      backend: normalizeAutoHandoffBackend(options.autoHandoffBackend),
       runId,
       dependencies: {
         codexFound: Boolean(deps.codexPath),
+        desktopProtocolFound: Boolean(deps.codexPath && existingFile(DEFAULT_WORKER_PATH)),
         terminalFound: Boolean(deps.wtPath),
+        terminalRequired: normalizeAutoHandoffBackend(options.autoHandoffBackend) === "terminal",
         codexPath: deps.codexPath,
         terminalPath: deps.wtPath
       },
@@ -528,6 +667,7 @@ export function createAutoHandoffManager(config = {}) {
           sessionShortId: shortId(entry.candidate.sessionId),
           provider: entry.candidate.provider || "",
           model: entry.candidate.model || "",
+          backend: entry.candidate.backend || "",
           profile: entry.candidate.profile ? {
             model: entry.candidate.profile.model || "",
             sandbox: entry.candidate.profile.sandbox || "",

@@ -69,10 +69,17 @@
             <textarea id="optAutoHandoffProjects" class="field-input handoff-projects-input" rows="3" placeholder="D:\Projects\my-project"></textarea>
           </label>
           <label class="field-group">
-            <span class="field-label">Codex CLI 路径（可留空，自动识别 PATH、桌面版及 .codex 副本）</span>
+            <span class="field-label">启动方式（桌面接口无需 Windows Terminal）</span>
+            <select id="optAutoHandoffBackend" class="field-input">
+              <option value="desktop">Codex 桌面同协议接口（推荐）</option>
+              <option value="terminal">Windows Terminal 新标签页</option>
+            </select>
+          </label>
+          <label class="field-group">
+            <span class="field-label">Codex 路径（可留空，自动识别 PATH、桌面版及 .codex 副本）</span>
             <input type="text" id="optAutoHandoffCodexPath" class="field-input" placeholder="自动识别 codex.exe" />
           </label>
-          <p class="session-meta handoff-settings-note">路径修改后自动保存。执行只发生在本机 Windows Terminal 新标签页；不改写请求体、会话 ID 或请求头。</p>
+          <p class="session-meta handoff-settings-note">修改后自动保存。桌面方式通过官方 app-server 的 thread/start 与 turn/start 创建会话并发送首条任务；需要人工审批的原会话自动回退到可见的 Windows Terminal，不降低权限。</p>
         </div>
         <div class="checkbox-row">
           <label>
@@ -168,7 +175,7 @@
               <button type="button" class="handoff-mode-btn" data-handoff-mode="semi" aria-pressed="false">半自动</button>
               <button type="button" class="handoff-mode-btn" data-handoff-mode="auto" aria-pressed="false">全自动</button>
             </div>
-            <button type="button" class="btn btn-small" id="btnAutoHandoffSettings">项目与 CLI 设置</button>
+            <button type="button" class="btn btn-small" id="btnAutoHandoffSettings">项目与启动设置</button>
           </div>
           <p class="auto-handoff-help" id="autoHandoffModeHelp">只检查和展示计划，绝不启动新会话。</p>
           <div class="auto-handoff-deps" id="autoHandoffDeps"></div>
@@ -240,7 +247,7 @@
 
     <script src="_magpie/bridge.js"></script>
     <script src="./live-state.js"></script>
-    <script src="./shared-ui.js?v=20270101g"></script>
-    <script src="./app.js?v=20270101g"></script>
+    <script src="./shared-ui.js?v=20270101h"></script>
+    <script src="./app.js?v=20270101h"></script>
   </body>
 </html>

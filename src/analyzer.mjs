@@ -36,6 +36,7 @@ export const DEFAULT_OPTIONS = Object.freeze({
   notificationSound: true,
   autoMergeSubagents: true,
   autoHandoffMode: "preview",
+  autoHandoffBackend: "desktop",
   autoHandoffProjects: [],
   autoHandoffCodexPath: "",
   autoHandoffApproveId: "",
@@ -64,6 +65,7 @@ export function normalizeOptions(raw = {}) {
     return Number.isFinite(parsed) && parsed >= min ? parsed : fallback;
   };
   const autoHandoffMode = String(raw.autoHandoffMode || "preview").trim().toLowerCase();
+  const autoHandoffBackend = String(raw.autoHandoffBackend || "desktop").trim().toLowerCase();
   const autoHandoffProjects = Array.isArray(raw.autoHandoffProjects)
     ? raw.autoHandoffProjects
     : typeof raw.autoHandoffProjects === "string" ? raw.autoHandoffProjects.split(/\r?\n/) : [];
@@ -87,6 +89,7 @@ export function normalizeOptions(raw = {}) {
     notificationSound: raw.notificationSound !== false,
     autoMergeSubagents: raw.autoMergeSubagents !== false,
     autoHandoffMode: ["preview", "semi", "auto"].includes(autoHandoffMode) ? autoHandoffMode : "preview",
+    autoHandoffBackend: ["terminal", "cli", "windows-terminal"].includes(autoHandoffBackend) ? "terminal" : "desktop",
     autoHandoffProjects: autoHandoffProjects.map(item => String(item).trim()).filter(Boolean).slice(0, 16),
     autoHandoffCodexPath: typeof raw.autoHandoffCodexPath === "string" ? raw.autoHandoffCodexPath.trim() : "",
     autoHandoffApproveId: typeof raw.autoHandoffApproveId === "string" ? raw.autoHandoffApproveId.trim() : "",
