@@ -208,9 +208,9 @@ test("网关日志可以确认并移除误收的其他提供商历史", () => {
   assert.deepEqual(result.removed.map(item => item.id), ["misclassified"]);
 });
 
-test("设置界面允许的高预警值不会落在紧急线之后", () => {
+test("超过 95 次硬上限的高预警值会被钳制，且不会落在紧急线之后", () => {
   const options = normalizeOptions({ warnCalls: 99, dangerCalls: 88, warnTokens: 220000, dangerTokens: 200000 });
-  assert.equal(options.dangerCalls, 99);
+  assert.equal(options.dangerCalls, 95);
   assert.equal(options.dangerTokens, 220000);
   const state = createInitialState();
   request(state, "main");
@@ -218,8 +218,14 @@ test("设置界面允许的高预警值不会落在紧急线之后", () => {
   const raw = buildDashboardViewModel(state, options);
   assert.equal(raw.activeSessions[0].status.isDangerLimit, false);
   const projected = uiModel(raw, { warnCalls: 99, dangerCalls: 88, warnTokens: 220000, dangerTokens: 200000 });
-  assert.equal(projected.options.dangerCalls, 99);
+  assert.equal(projected.options.dangerCalls, 95);
   assert.equal(projected.activeSessions[0].status.isDangerLimit, false);
+
+  const legacyProjection = uiModel(raw, { warnCalls: 78, warnTurns: 78, dangerTurns: 85, maxCalls: 100 });
+  assert.equal(legacyProjection.options.warnCalls, 67);
+  assert.equal(legacyProjection.options.warnTurns, 56);
+  assert.equal(legacyProjection.options.dangerTurns, 80);
+  assert.equal(legacyProjection.options.maxCalls, 95);
 });
 
 test("自定义请求预算和紧急线正确映射到航道位置", () => {

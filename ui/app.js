@@ -567,7 +567,7 @@
     const metricsRow = document.createElement("div");
     metricsRow.className = "metrics-row";
 
-    // 格子 A：单会话累计 API 总调用（上限 100 次）
+    // 格子 A：单会话累计 API 总调用（上限 95 次）
     const callCell = document.createElement("div");
     callCell.className = "metric-item";
     const callLevel =
@@ -1314,8 +1314,8 @@
       await persistOptionsAndRender({
         ...monitorProviderSelectionPatch(),
         targetModel: el("optTargetModel").value.trim() || "gpt-6.3-astra",
-        warnCalls: Number(el("optWarnCalls").value) || 78,
-        warnTurns: Number(el("optWarnTurns").value) || 78,
+        warnCalls: Number(el("optWarnCalls").value) || 67,
+        warnTurns: Number(el("optWarnTurns").value) || 56,
         warnTokens: Number(el("optWarnTokens").value) || 180000,
         minQualifyRounds: Number(el("optMinQualifyRounds").value) || 15,
         idleRescueMinutes: Number(el("optIdleRescueMinutes").value) || 15,
@@ -1354,11 +1354,11 @@
         providerId: "pirten",
         monitorProviders: ["pirten"],
         targetModel: "gpt-6.3-astra",
-        warnCalls: 78,
+        warnCalls: 67,
         dangerCalls: 88,
-        maxCalls: 100,
-        warnTurns: 78,
-        dangerTurns: 85,
+        maxCalls: 95,
+        warnTurns: 56,
+        dangerTurns: 80,
         minUserTurns: 2,
         minQualifyRounds: 15,
         warnTokens: 180000,

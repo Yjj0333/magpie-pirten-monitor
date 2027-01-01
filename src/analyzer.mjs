@@ -10,15 +10,22 @@
 import crypto from "node:crypto";
 import { previewPirtenRedaction, normalizeRedactProviders } from "../pirten.redaction.middleware.mjs";
 
+export const SESSION_LIMITS = Object.freeze({
+  warnCalls: 67,
+  maxCalls: 95,
+  warnTurns: 56,
+  maxTurns: 80
+});
+
 export const DEFAULT_OPTIONS = Object.freeze({
   providerId: "pirten",
   monitorProviders: ["pirten"],
   targetModel: "gpt-6.3-astra",
-  warnCalls: 78,
+  warnCalls: SESSION_LIMITS.warnCalls,
   dangerCalls: 88,
-  maxCalls: 100,
-  warnTurns: 78,
-  dangerTurns: 85,
+  maxCalls: SESSION_LIMITS.maxCalls,
+  warnTurns: SESSION_LIMITS.warnTurns,
+  dangerTurns: SESSION_LIMITS.maxTurns,
   minUserTurns: 2,
   minQualifyRounds: 15,
   warnTokens: 180000,
@@ -56,11 +63,12 @@ export function normalizeOptions(raw = {}) {
     providerId: String(raw.providerId ?? DEFAULT_OPTIONS.providerId).trim().toLowerCase() || "pirten",
     monitorProviders: normalizeMonitorProviders(raw.monitorProviders, raw.providerId ?? DEFAULT_OPTIONS.providerId),
     targetModel: String(raw.targetModel ?? DEFAULT_OPTIONS.targetModel).trim().toLowerCase() || "gpt-6.3-astra",
-    warnCalls: num(raw.warnCalls, DEFAULT_OPTIONS.warnCalls),
+    // 迁移旧版默认预警线；其它更低的自定义安全阈值保持原样。
+    warnCalls: Number(raw.warnCalls) === 78 ? DEFAULT_OPTIONS.warnCalls : num(raw.warnCalls, DEFAULT_OPTIONS.warnCalls),
     dangerCalls: num(raw.dangerCalls, DEFAULT_OPTIONS.dangerCalls),
     maxCalls: num(raw.maxCalls, DEFAULT_OPTIONS.maxCalls),
-    warnTurns: num(raw.warnTurns, DEFAULT_OPTIONS.warnTurns),
-    dangerTurns: num(raw.dangerTurns, DEFAULT_OPTIONS.dangerTurns),
+    warnTurns: Number(raw.warnTurns) === 78 ? DEFAULT_OPTIONS.warnTurns : num(raw.warnTurns, DEFAULT_OPTIONS.warnTurns),
+    dangerTurns: Number(raw.dangerTurns) === 85 ? DEFAULT_OPTIONS.dangerTurns : num(raw.dangerTurns, DEFAULT_OPTIONS.dangerTurns),
     minUserTurns: num(raw.minUserTurns, DEFAULT_OPTIONS.minUserTurns),
     minQualifyRounds: num(raw.minQualifyRounds, DEFAULT_OPTIONS.minQualifyRounds),
     warnTokens: num(raw.warnTokens, DEFAULT_OPTIONS.warnTokens, 1000),
@@ -80,9 +88,11 @@ export function normalizeOptions(raw = {}) {
         : {},
     clearBeforeTimestamp: Number.isFinite(Number(raw.clearBeforeTimestamp)) ? Number(raw.clearBeforeTimestamp) : 0
   };
+  opts.maxCalls = Math.min(opts.maxCalls, SESSION_LIMITS.maxCalls);
   opts.warnCalls = Math.min(opts.warnCalls, opts.maxCalls);
   opts.dangerCalls = Math.min(opts.maxCalls, Math.max(opts.dangerCalls, opts.warnCalls));
-  opts.dangerTurns = Math.max(opts.dangerTurns, opts.warnTurns);
+  opts.warnTurns = Math.min(opts.warnTurns, SESSION_LIMITS.maxTurns);
+  opts.dangerTurns = Math.min(SESSION_LIMITS.maxTurns, Math.max(opts.dangerTurns, opts.warnTurns));
   opts.warnTokens = Math.min(opts.warnTokens, opts.maxTokens);
   opts.dangerTokens = Math.min(opts.maxTokens, Math.max(opts.dangerTokens, opts.warnTokens));
   return opts;
@@ -1282,7 +1292,7 @@ export function recordGatewayRequest(state, body = {}, ctx = {}, rawOptions = {}
     historyToolCalls: parsed.isIncremental ? session.toolCallCount : parsed.toolCallItems
   };
 
-  // 9. 检查是否触发 78~80 交接预警或 88+ 紧急红线通知
+  // 9. 检查是否触发 56 轮 / 67 次建议交接预警或 80 轮 / 88 次紧急红线通知
   collectThresholdNotifications(session, opts, now, notifications);
 
   return {
