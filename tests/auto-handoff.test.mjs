@@ -422,7 +422,7 @@ test("从预演切到全自动时，空闲预警会话立即发起一次两段�
   manager.configure(f.options, f.state);
   const previewCandidate = manager.getView().projects[0].candidate;
   assert.equal(previewCandidate.status, "ready");
-  assert.match(previewCandidate.reason, /立即打断原会话/);
+  assert.match(previewCandidate.reason, /先向桌面原会话发送催写/);
   assert.equal(calls.length, 0, "仅预演绝不发送催写指令或新建会话");
   fs.writeFileSync(path.join(f.project, "HANDOFF.md"), HANDOFF + "预演期间新增。\n");
   manager.tick(f.state);
@@ -877,7 +877,7 @@ test("面板仅有一组三档控件，默认预演且危险动作需要二次�
   assert.ok(html.includes("optAutoHandoffBackend"));
   assert.ok(html.includes("optAutoHandoffCodexPath"));
   assert.ok(html.includes("optAutoHandoffOrcaPath"));
-  assert.ok(html.includes('value="orca"'), "设置中应提供 Orca 聊天代理选项");
+  assert.ok(html.includes('data-handoff-backend="orca"') && html.includes('data-handoff-backend="desktop"') && html.includes('id="autoHandoffBackendList"'), "设置中应提供可多选的启动方式（含 Orca / 桌面 / Windows Terminal）");
   assert.ok(app.includes("Orca CLI 已就绪"));
   assert.ok(app.includes("autoHandoffOrcaPath"));
   assert.ok(app.includes("requireSecondHandoffClick"));
@@ -932,8 +932,70 @@ test("仅工具条目达预警但请求尝试很少时不判红不打断（防�
   t.after(() => manager2.dispose());
   manager2.configure({ ...g.options, autoHandoffMode: "auto" }, g.state);
   await manager2.drain();
-  assert.equal(calls2.length, 1, "请求尝试已达 55 且工具条目超线时辅助触发");
+  assert.equal(calls2.length, 0, "请求尝试 55/67 且工具条目 61/56 超线时也不触发（复现 #014f5497 54/95 被误交接场景）");
+  assert.equal(manager2.getView().projects[0].candidate.status, "waiting");
+  g.session.totalCalls = 67;
+  manager2.tick(g.state);
+  await manager2.drain();
+  assert.equal(calls2.length, 1, "真实请求尝试达到 warnCalls（67）时才触发交接");
 });
+
+test("启动方式多选：Orca 内会话与桌面端会话同时达到红线时按各自来源分配后端", async t => {
+  const f = fixture(t);
+  // 桌面端第二个会话：不同 id，同项目同 cwd，originator 为 codex_work_desktop 且不在 Orca 里
+  const desktopThreadId = "01a2d999-1111-7222-8333-444444444444";
+  const rolloutDir = path.join(f.codexHome, "sessions", "2027", "01", "01");
+  fs.mkdirSync(rolloutDir, { recursive: true });
+  const templateRollout = fs.readFileSync(findRolloutForFixture(f), "utf8").split("\n").filter(Boolean);
+  const firstMeta = JSON.parse(templateRollout[0]);
+  firstMeta.payload = { ...firstMeta.payload, id: desktopThreadId, originator: "codex_work_desktop", source: "vscode" };
+  fs.writeFileSync(path.join(rolloutDir, `rollout-desk-${desktopThreadId}.jsonl`), templateRollout.map((line, i) => i === 0 ? JSON.stringify(firstMeta) : line).join("\n") + "\n");
+
+  f.session.totalCalls = 70;
+  f.session.strictTurns = 62;
+  f.state.sessions[desktopThreadId] = {
+    ...f.session, id: desktopThreadId, clientSessionId: desktopThreadId, totalCalls: 72, strictTurns: 65, inFlightCount: 1
+  };
+  const codexExe = path.join(f.root, "bin", "codex.exe");
+  fs.mkdirSync(path.dirname(codexExe), { recursive: true });
+  fs.writeFileSync(codexExe, "synthetic");
+  const orcaThreadId = f.session.id;
+  const calls = [];
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => f.now + 5000, home: f.home, codexHome: f.codexHome,
+    env: { LOCALAPPDATA: f.localAppData, PATH: "" },
+    codexPath: codexExe,
+    orcaSessionLookup: id => id === orcaThreadId ? { orcaSessionId: "33333333-3333-4333-8333-333333333333", modality: "chat" } : { orcaSessionId: "", modality: "" },
+    executor: async (command) => { calls.push(command); return { accepted: true, handoffMode: "nudged", threadId: "44444444-4444-4444-8444-444444444444" }; }
+  });
+  t.after(() => manager.dispose());
+  manager.configure(normalizeOptions({
+    ...f.options, autoHandoffMode: "semi", autoHandoffBackends: ["orca", "desktop"], autoHandoffBackend: "orca"
+  }), f.state);
+  await manager.drain();
+
+  const candidates = manager.getView().projects[0].candidates;
+  assert.equal(candidates.length, 2, "两个同项目会话各自独立成为候选");
+  const orcaCand = candidates.find(c => c.backend === "orca");
+  const deskCand = candidates.find(c => c.backend === "desktop");
+  assert.ok(orcaCand && deskCand, JSON.stringify(candidates));
+  assert.equal(orcaCand.status, "ready");
+  assert.equal(orcaCand.orcaTargetSurface, "chat", "在 Orca 里的会话分配 Orca 后端且跟随聊天类型");
+  assert.equal(deskCand.status, "ready", "不在 Orca 且勾选了桌面接口的桌面会话分配 desktop 后端");
+});
+
+function findRolloutForFixture(f) {
+  const sessionsDir = path.join(f.codexHome, "sessions");
+  const walk = dir => {
+    for (const name of fs.readdirSync(dir)) {
+      const full = path.join(dir, name);
+      if (fs.statSync(full).isDirectory()) { const r = walk(full); if (r) return r; }
+      else if (name.endsWith(`${f.session.id}.jsonl`) || name.includes(f.session.id)) return full;
+    }
+    return "";
+  };
+  return walk(sessionsDir);
+}
 
 test("Orca 新会话类型支持跟随原会话或强制聊天 Chat", async t => {
   const f = fixture(t);

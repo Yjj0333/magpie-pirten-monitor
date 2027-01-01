@@ -81,6 +81,22 @@ export function normalizeOptions(raw = {}) {
   };
   const autoHandoffMode = String(raw.autoHandoffMode || "preview").trim().toLowerCase();
   const autoHandoffBackend = String(raw.autoHandoffBackend || "desktop").trim().toLowerCase();
+  const singleBackend = ["orca", "orca-chat"].includes(autoHandoffBackend)
+    ? "orca"
+    : ["terminal", "cli", "windows-terminal"].includes(autoHandoffBackend) ? "terminal" : "desktop";
+  let autoHandoffBackends = [];
+  if (Array.isArray(raw.autoHandoffBackends)) {
+    for (const item of raw.autoHandoffBackends) {
+      const s = String(item || "").trim().toLowerCase();
+      const b = ["orca", "orca-chat"].includes(s) ? "orca" : ["terminal", "cli", "windows-terminal"].includes(s) ? "terminal" : "desktop";
+      if (!autoHandoffBackends.includes(b)) autoHandoffBackends.push(b);
+    }
+  }
+  // 兼容只 patch 单值 autoHandoffBackend 的旧调用：若显式单值与数组首项不一致，说明改的是单值，以单值为准。
+  if (autoHandoffBackends.length > 0 && typeof raw.autoHandoffBackend === "string" && raw.autoHandoffBackend.trim() && singleBackend !== autoHandoffBackends[0]) {
+    autoHandoffBackends = [singleBackend];
+  }
+  if (autoHandoffBackends.length === 0) autoHandoffBackends = [singleBackend];
   const autoHandoffProjects = Array.isArray(raw.autoHandoffProjects)
     ? raw.autoHandoffProjects
     : typeof raw.autoHandoffProjects === "string" ? raw.autoHandoffProjects.split(/\r?\n/) : [];
@@ -104,9 +120,8 @@ export function normalizeOptions(raw = {}) {
     notificationSound: raw.notificationSound !== false,
     autoMergeSubagents: raw.autoMergeSubagents !== false,
     autoHandoffMode: ["preview", "semi", "auto"].includes(autoHandoffMode) ? autoHandoffMode : "preview",
-    autoHandoffBackend: ["orca", "orca-chat"].includes(autoHandoffBackend)
-      ? "orca"
-      : ["terminal", "cli", "windows-terminal"].includes(autoHandoffBackend) ? "terminal" : "desktop",
+    autoHandoffBackend: autoHandoffBackends[0],
+    autoHandoffBackends,
     autoHandoffProjects: autoHandoffProjects.map(item => String(item).trim()).filter(Boolean).slice(0, 16),
     autoHandoffCodexPath: typeof raw.autoHandoffCodexPath === "string" ? raw.autoHandoffCodexPath.trim() : "",
     autoHandoffOrcaPath: typeof raw.autoHandoffOrcaPath === "string" ? raw.autoHandoffOrcaPath.trim() : "",

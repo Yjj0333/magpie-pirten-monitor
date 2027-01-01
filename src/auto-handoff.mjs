@@ -44,6 +44,18 @@ export function normalizeAutoHandoffBackend(value) {
   return "desktop";
 }
 
+export function normalizeAutoHandoffBackends(raw = {}) {
+  if (Array.isArray(raw.autoHandoffBackends)) {
+    const out = [];
+    for (const item of raw.autoHandoffBackends) {
+      const b = normalizeAutoHandoffBackend(item);
+      if (!out.includes(b)) out.push(b);
+    }
+    if (out.length > 0) return out;
+  }
+  return [normalizeAutoHandoffBackend(raw.autoHandoffBackend)];
+}
+
 export function selectAutoHandoffBackend(profile, configured = "desktop") {
   const backend = normalizeAutoHandoffBackend(configured);
   if (backend === "orca") return "orca";
@@ -367,6 +379,8 @@ export function readCodexSessionProfile(file) {
       id: typeof metadata?.id === "string" ? metadata.id : "",
       cwd: typeof metadata?.cwd === "string" ? metadata.cwd : typeof turn.cwd === "string" ? turn.cwd : "",
       model: typeof turn.model === "string" ? turn.model : "",
+      originator: typeof metadata?.originator === "string" ? metadata.originator : "",
+      source: typeof metadata?.source === "string" ? metadata.source : "",
       sandbox: turn.sandbox_policy?.type || turn.sandboxPolicy?.type || "",
       approval: turn.approval_policy || turn.approvalPolicy || "",
       effort: turn.effort || turn.model_reasoning_effort || ""
@@ -736,16 +750,43 @@ export function createAutoHandoffManager(config = {}) {
     const inputTokens = Number(s.inputTokens || 0);
     const warnTokens = Number(opts.warnTokens || 180000);
     const tokenSource = String(s.tokenSource || "");
-    const strictTurns = Number(s.strictTurns || 0);
-    const warnTurns = Number(opts.warnTurns || 56);
-    // 1) 真实请求尝试次数达到预警线（最贴近上游 100 次硬上限，且不受单次多工具调用干扰）。
+    // 自动交接只按两项硬指标触发：真实请求尝试次数或真实 usage 上下文达到预警线。
+    // strictTurns（助手+工具条目数）会因单次多工具调用/子代理虚高，绝不单独触发打断新建。
     if (totalCalls >= warnCalls) return true;
-    // 2) 上下文达到预警线时必须有真实 usage 基准，纯体积保守估算（estimated）不触发自动打断。
     if (inputTokens >= warnTokens && tokenSource !== "estimated") return true;
-    // 3) 工具/助手条目数只在调用尝试已较高（>=50 次）时作辅助确认；仅工具条目多绝不打断会话。
-    const minCallsForTurns = Math.min(50, Math.max(20, warnCalls - 17));
-    if (strictTurns >= warnTurns && totalCalls >= minCallsForTurns) return true;
     return false;
+  }
+
+  // 多选启动方式时按会话实际归属分配后端：在 Orca 中打开的会话归 Orca；
+  // 不在 Orca 的桌面端会话归 Codex 桌面接口（需 approval=never）；其余已勾选终端兜底归 Windows Terminal。
+  function resolveBackendForMultiSelect(match, candidate, deps, selectedBackends) {
+    const threadId = candidate.clientSessionId || candidate.sessionId || "";
+    if (selectedBackends.includes("orca")) {
+      try {
+        const lookup = deps.orcaSessionLookup(threadId);
+        const mapped = typeof lookup === "string" ? lookup : lookup?.orcaSessionId || "";
+        if (mapped) {
+          const modality = (typeof lookup === "object" && lookup && lookup.modality) ||
+            (String(match.profile?.originator || "") === "orca_desktop" ? "chat" : "terminal");
+          return { backend: "orca", orcaSessionId: mapped, orcaModality: modality === "terminal" ? "terminal" : "chat" };
+        }
+      } catch { /* 查询失败继续尝试其它已勾选后端 */ }
+    }
+    if (selectedBackends.includes("desktop") && deps.codexPath && match.profile?.approval === "never") {
+      return { backend: "desktop", orcaSessionId: "", orcaModality: "" };
+    }
+    if (selectedBackends.includes("terminal")) {
+      return { backend: "terminal", orcaSessionId: "", orcaModality: "" };
+    }
+    // 已勾选后端均无法安全承接该会话：保留一个最有针对性的候选，交由下方给出明确原因而不是硬塞执行。
+    const origin = String(match.profile?.originator || "");
+    if (selectedBackends.includes("desktop") && (origin === "codex_work_desktop" || origin === "Codex Desktop")) {
+      return { backend: "desktop", orcaSessionId: "", orcaModality: "", unassignedReason: deps.codexPath ? `当前会话审批策略为 ${match.profile?.approval || "未知"}，桌面后台接口需要 never 且不支持人工确认` : "未找到 Codex 可执行文件（codex.exe）" };
+    }
+    if (selectedBackends.includes("desktop") && match.profile?.approval !== "never") {
+      return { backend: "desktop", orcaSessionId: "", orcaModality: "", unassignedReason: `该会话不在已勾选的 Orca 中，且审批策略为 ${match.profile?.approval || "未知"}（桌面后台接口仅支持 never），也未勾选 Windows Terminal 兜底` };
+    }
+    return { backend: selectedBackends[0], orcaSessionId: "", orcaModality: "", unassignedReason: "未匹配到可安全交接的已勾选启动方式（例如该会话不在 Orca 中打开）" };
   }
 
   function attachSession(candidate, match) {
@@ -755,7 +796,8 @@ export function createAutoHandoffManager(config = {}) {
     candidate.provider = session.provider;
     candidate.model = session.primaryModel;
     candidate.profile = match.profile;
-    candidate.backend = selectAutoHandoffBackend(match.profile, options.autoHandoffBackend);
+    const selectedBackends = normalizeAutoHandoffBackends(options);
+    candidate.backend = selectAutoHandoffBackend(match.profile, selectedBackends[0]);
     candidate.sessionTitle = typeof session.title === "string" ? session.title.slice(0, 160) : "";
     candidate.sessionCreatedAt = Number(session.createdAt) || 0;
     candidate.lastActivityAt = Number(session.lastActivityAt) || 0;
@@ -807,14 +849,31 @@ export function createAutoHandoffManager(config = {}) {
     if (!isHandoffRedline(match, options)) {
       candidate.status = "waiting";
       candidate.waitingKind = match.running ? "running" : "threshold";
-      candidate.reason = match.running
-        ? `已识别原会话，本轮运行中（请求尝试 ${candidate.totalCalls}/${options.warnCalls} 次），未达交接红线；变红后立即打断`
-        : `尚未达到交接预警线（当前请求尝试 ${candidate.totalCalls}/${options.warnCalls} 次；仅工具条目多不会触发打断）`;
+      if (match.running) {
+        candidate.reason = `本轮运行中（当前请求尝试 ${candidate.totalCalls}/${options.warnCalls} 次），尚未达到交接预警线；仅工具条目多不会触发打断`;
+      } else {
+        const tokensK = Math.round(Number(candidate.inputTokens || 0) / 1000);
+        const turnsNote = candidate.strictTurns >= options.warnTurns
+          ? `；工具条目虽到 ${candidate.strictTurns}，但请求次数/真实上下文未达线，不自动打断`
+          : "";
+        candidate.reason = `尚未达到交接预警线（当前请求尝试 ${candidate.totalCalls}/${options.warnCalls} 次、上下文约 ${tokensK}K/${Math.round(options.warnTokens / 1000)}K${turnsNote}）`;
+      }
       return;
     }
 
     const profileError = validateProfile(candidate.profile);
     const deps = dependencies();
+    const selectedBackends = normalizeAutoHandoffBackends(options);
+    const multiPick = selectedBackends.length >= 2
+      ? resolveBackendForMultiSelect(match, candidate, deps, selectedBackends)
+      : null;
+    if (multiPick) {
+      candidate.backend = multiPick.backend;
+      if (multiPick.orcaSessionId) {
+        candidate.orcaSessionId = multiPick.orcaSessionId;
+        candidate.orcaModality = multiPick.orcaModality;
+      }
+    }
     const backend = candidate.backend;
     const blockedByCredentials = () => {
       candidate.status = "blocked";
@@ -824,12 +883,14 @@ export function createAutoHandoffManager(config = {}) {
     if (locksCorrupt) {
       candidate.status = "blocked";
       candidate.reason = "交接锁文件损坏，为避免重复启动已停止执行";
+    } else if (multiPick?.unassignedReason) {
+      candidate.status = "blocked";
+      candidate.reason = multiPick.unassignedReason;
     } else if (profileError) {
       candidate.status = "blocked";
       candidate.reason = "无法确认原 Codex 会话的沙箱与审批权限";
     } else if (backend === "orca") {
-      candidate.orcaSessionId = "";
-      candidate.orcaModality = "";
+      if (!candidate.orcaSessionId) candidate.orcaModality = "";
       if (candidate.profile?.approval !== "never") {
         candidate.status = "blocked";
         candidate.reason = "当前会话需要人工审批，无法自动发送催写指令；请在 Orca 中手动发送催写并生成 HANDOFF.md";
@@ -837,7 +898,9 @@ export function createAutoHandoffManager(config = {}) {
         candidate.status = "blocked";
         candidate.reason = "未找到 Orca CLI，请在设置中指定 Orca 安装目录下的 resources\\bin\\orca.exe";
       } else {
-        const lookup = deps.orcaSessionLookup(candidate.clientSessionId || candidate.sessionId || "");
+        const lookup = candidate.orcaSessionId
+          ? { orcaSessionId: candidate.orcaSessionId, modality: candidate.orcaModality }
+          : deps.orcaSessionLookup(candidate.clientSessionId || candidate.sessionId || "");
         const mapped = typeof lookup === "string" ? lookup : lookup?.orcaSessionId || "";
         const modality = typeof lookup === "object" && lookup ? lookup.modality || "" : "chat";
         if (!mapped) {
@@ -870,7 +933,7 @@ export function createAutoHandoffManager(config = {}) {
     } else {
       candidate.status = "ready";
       candidate.canApprove = options.autoHandoffMode === "semi";
-      candidate.reason = "校验通过：一旦变红立即打断原会话（不等本轮完成），直接用本地最新会话记录生成交接上下文并新建桌面会话续接";
+      candidate.reason = "校验通过：达到交接红线后先向桌面原会话发送催写并校验 5 节 HANDOFF.md，再新建桌面会话续接（若原会话无法写入则本地兜底）";
     }
   }
 
@@ -1099,12 +1162,13 @@ export function createAutoHandoffManager(config = {}) {
     const hadWatchers = watchers.size > 0;
     const signature = JSON.stringify({
       mode: nextMode,
-      backend: normalizeAutoHandoffBackend(options.autoHandoffBackend),
+      backend: normalizeAutoHandoffBackends(options).join(","),
       projects: [...selected.keys()],
       codexPath: options.autoHandoffCodexPath || "",
       orcaPath: options.autoHandoffOrcaPath || "",
       orcaSurface: options.autoHandoffOrcaSurface || "auto",
-      warnCalls: Number(options.warnCalls) || 67
+      warnCalls: Number(options.warnCalls) || 67,
+      warnTokens: Number(options.warnTokens) || 180000
     });
     for (const [project, entry] of watchers) {
       if (selected.has(project)) continue;

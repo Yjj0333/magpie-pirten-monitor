@@ -380,10 +380,12 @@
     const handoffProjectsInput = el("optAutoHandoffProjects");
     const handoffCodexInput = el("optAutoHandoffCodexPath");
     const handoffOrcaInput = el("optAutoHandoffOrcaPath");
-    const handoffBackendInput = el("optAutoHandoffBackend");
-    if (handoffBackendInput && document.activeElement !== handoffBackendInput) {
-      const backendValue = ["terminal", "orca"].includes(opts.autoHandoffBackend) ? opts.autoHandoffBackend : "desktop";
-      handoffBackendInput.value = backendValue;
+    const backendsBox = el("autoHandoffBackendList");
+    if (backendsBox) {
+      const list = Array.isArray(opts.autoHandoffBackends) && opts.autoHandoffBackends.length
+        ? opts.autoHandoffBackends
+        : [opts.autoHandoffBackend || "desktop"];
+      renderHandoffBackendChecks(list);
     }
     if (handoffProjectsInput && document.activeElement !== handoffProjectsInput) {
       handoffProjectsInput.value = (opts.autoHandoffProjects || []).join("\n");
@@ -1145,12 +1147,43 @@
     return false;
   }
 
+  function renderHandoffBackendChecks(selectedList) {
+    const box = el("autoHandoffBackendList");
+    const selected = (Array.isArray(selectedList) ? selectedList : []).filter(v => ["orca", "desktop", "terminal"].includes(v));
+    const effective = selected.length ? selected : ["desktop"];
+    if (box) {
+      box.querySelectorAll("input[type=checkbox][data-handoff-backend]").forEach(function (cb) {
+        cb.checked = effective.includes(cb.getAttribute("data-handoff-backend"));
+      });
+    }
+    const hidden = el("optAutoHandoffBackend");
+    if (hidden) hidden.value = effective[0];
+  }
+
+  function collectHandoffBackends() {
+    const box = el("autoHandoffBackendList");
+    const out = [];
+    if (box) {
+      box.querySelectorAll("input[type=checkbox][data-handoff-backend]").forEach(function (cb) {
+        const v = cb.getAttribute("data-handoff-backend");
+        if (cb.checked && ["orca", "desktop", "terminal"].includes(v) && !out.includes(v)) out.push(v);
+      });
+    }
+    if (out.length === 0) {
+      const hidden = el("optAutoHandoffBackend");
+      const fallback = hidden && hidden.value;
+      out.push(["orca", "desktop", "terminal"].includes(fallback) ? fallback : "desktop");
+    }
+    return out;
+  }
+
   function autoHandoffSettingsPatch() {
     const projects = (el("optAutoHandoffProjects").value || "").split(/\r?\n/)
       .map(function (item) { return item.trim(); }).filter(Boolean).slice(0, 16);
-    const backendValue = el("optAutoHandoffBackend").value;
+    const backends = collectHandoffBackends();
     return {
-      autoHandoffBackend: ["orca", "terminal"].includes(backendValue) ? backendValue : "desktop",
+      autoHandoffBackend: backends[0],
+      autoHandoffBackends: backends,
       autoHandoffProjects: projects,
       autoHandoffCodexPath: (el("optAutoHandoffCodexPath").value || "").trim(),
       autoHandoffOrcaPath: (el("optAutoHandoffOrcaPath").value || "").trim(),
@@ -1646,7 +1679,26 @@
       el("optAutoHandoffProjects").focus();
       if (typeof drawer.scrollIntoView === "function") drawer.scrollIntoView({ behavior: "smooth", block: "start" });
     });
-    for (const inputId of ["optAutoHandoffBackend", "optAutoHandoffProjects", "optAutoHandoffCodexPath", "optAutoHandoffOrcaPath", "optAutoHandoffOrcaSurface"]) {
+    const backendChecksBox = el("autoHandoffBackendList");
+    if (backendChecksBox) {
+      backendChecksBox.querySelectorAll("input[type=checkbox][data-handoff-backend]").forEach(function (cb) {
+        cb.addEventListener("change", async function () {
+          const selected = collectHandoffBackends();
+          if (selected.length === 0 || backendChecksBox.querySelectorAll("input[type=checkbox][data-handoff-backend]:checked").length === 0) {
+            cb.checked = true;
+            handoffLocalNotice = "启动方式至少保留勾选 1 项。";
+            renderAutoHandoff(currentViewModel);
+            return;
+          }
+          const ok = await persistOptionsAndRender(autoHandoffSettingsPatch());
+          handoffLocalNotice = ok
+            ? ("启动方式已保存（当前勾选 " + selected.length + " 项），桌面端与 Orca/CLI 会话将按来源分别交接。")
+            : "启动配置保存失败。";
+          renderAutoHandoff(currentViewModel);
+        });
+      });
+    }
+    for (const inputId of ["optAutoHandoffProjects", "optAutoHandoffCodexPath", "optAutoHandoffOrcaPath", "optAutoHandoffOrcaSurface"]) {
       el(inputId).addEventListener("change", async function () {
         const ok = await persistOptionsAndRender(autoHandoffSettingsPatch());
         handoffLocalNotice = ok ? "自动交接项目与启动配置已保存并重新检查。" : "启动配置保存失败。";
@@ -1674,6 +1726,7 @@
         autoMergeSubagents: true,
         autoHandoffMode: "preview",
         autoHandoffBackend: "desktop",
+        autoHandoffBackends: ["desktop"],
         autoHandoffProjects: [],
         autoHandoffCodexPath: "",
         autoHandoffOrcaPath: "",

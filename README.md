@@ -56,7 +56,7 @@ magpie plugin add github:Yjj0333/magpie-pirten-monitor
 | `notificationSound` | `true` | 提醒时同时播放系统提示音两声；提示音先于弹窗播放，弹窗被系统「专注助手 / 勿扰」拦截时也能听到 |
 | `autoMergeSubagents` | `true` | 根据明确父会话 ID 自动归并 |
 | `autoHandoffMode` | `preview` | `preview` 仅预演、`semi` 半自动、`auto` 全自动；非法值回退到仅预演。主面板只有这一组三档控件，切换自动保存，全自动需二次点击确认 |
-| `autoHandoffBackend` | `desktop` | `desktop` 使用官方 Codex app-server 协议；`orca` 通过 Orca CLI 驱动 Orca 聊天代理（Chat）或终端 CLI 代理（terminal）；`terminal`（旧 Windows Terminal 新标签页）不支持自动打断与续接，会阻止执行 |
+| `autoHandoffBackend` / `autoHandoffBackends` | `desktop` / 由前者派生 | 启动方式（设置面板支持**多选**同时生效）：`orca` 通过 Orca CLI 驱动 Orca 内的会话（聊天 Chat 或终端 CLI），`desktop` 使用官方 Codex app-server 协议（`approval=never` 的非 Orca 桌面会话），`terminal`（Windows Terminal 兜底）不支持自动催写。多选时按会话来源自动分配：在 Orca 中映射到的优先走 `orca`，其余桌面端 `approval=never` 会话走 `desktop`；单选时保持指定后端严格过滤 |
 | `autoHandoffProjects` | `[]` | 允许监听并自动交接的项目绝对路径白名单数组；设置抽屉中每行一个，留空表示不监听任何项目 |
 | `autoHandoffCodexPath` | 空 | 可选原生 `codex.exe` 绝对路径；留空依次检查显式配置、环境/PATH、`.codex` 副本和 Codex Desktop 常见路径 |
 | `autoHandoffOrcaPath` | 空 | 可选 Orca CLI（`resources\bin\orca.exe`）绝对路径；留空依次检查显式配置、`ORCA_CLI_PATH`、PATH（兼容 `Path` 大小写）、常见安装目录、正在运行的 Orca 进程路径与 Windows 卸载注册表 |
@@ -74,7 +74,7 @@ magpie plugin add github:Yjj0333/magpie-pirten-monitor
 自动交接默认采用**两段式「先催写 HANDOFF.md，再新建续接」**：会话达到交接红线后（若本轮仍在运行，先向原终端/原会话发一次中断停止当前回合），**先向原会话发送完整的催写指令**（要求立即停止新任务、把当前最小改动收尾到可编译状态、在项目根目录写入包含 5 节的 `HANDOFF.md` 并立即停下）；**等它写完并校验通过（文件更新、5 节齐全、无敏感凭据）后，才新建会话发送「阅读 HANDOFF.md 继续执行」的续接指令**。只有当原会话已无法执行催写（例如已触发上游 100 次 HTTP 400 硬上限、90 秒内未开始处理或催写超时/失败）时，才自动降级使用本机最新 rollout 提取的本地上下文兜底新建（绝不跳过 HANDOFF 直接新建仍能正常工作的原会话）。
 
 1. 在主面板展开「自动交接」，点击「项目与启动设置」。每行填写一个需要监听的项目**绝对路径**；白名单为空时不会监听任何项目。启动方式默认是 **Codex 桌面同协议接口**；使用 Orca 的聊天代理或终端 CLI 代理时选择 **Orca 代理（聊天 Chat / 终端 CLI）**（自动识别 Orca CLI，也可填写 `resources\bin\orca.exe`）。Codex 路径通常留空即可，自动发现覆盖 PATH、`.codex/.sandbox-bin`、`.codex/plugins/.plugin-appserver` 和 Codex Desktop 常见安装目录。
-2. 候选必须匹配同项目、属于监控范围的未归档 Codex 会话，并达到**自动交接红线**：请求尝试次数 `totalCalls >= warnCalls`（默认 67 次），或真实 usage 上下文达到 `warnTokens`（180K，纯体积估算 `estimated` 不触发），或请求尝试已达 50 次以上且助手与工具条目超过 `warnTurns`（56）。**仅工具调用条目多而请求尝试很少（例如热重载后只记到几次请求）绝不触发打断**。未达线的运行中会话会显示「运行中」继续观察，一旦达到红线即使在运行中也会立即打断。同一项目可同时列出多个候选：本轮观察到的运行中/曾运行会话、最近活跃会话以及已有交接锁的会话都会单独跟踪；更早且未在运行的旧历史会话不会混入。每个候选显示脱敏标题、短标识、最近活跃时间、调用/回合/tokens 计数，并可在面板直接填写备注名（如「登录修复」）加以区分。**同一项目同一时间只执行一个交接**：一次交接完成后有 60 秒冷却期再评估下一个。
+2. 候选必须匹配同项目、属于监控范围的未归档 Codex 会话，并达到**自动交接红线**：请求尝试次数 `totalCalls >= warnCalls`（默认 67 次），或真实 usage 上下文达到 `warnTokens`（180K，纯体积估算 `estimated` 不触发）。**助手与工具条目数（`warnTurns` / 56）只用于卡片上的黄色预警提醒，绝不单独触发自动交接**——例如「54/95 次请求、上下文 163.7K 未达线，仅工具条目 62/56」这种情况只会提示预警，不会打断或新建会话。未达线的运行中会话会显示「运行中」继续观察，一旦达到红线即使在运行中也会立即进入催写交接。同一项目可同时列出多个候选：本轮观察到的运行中/曾运行会话、最近活跃会话以及已有交接锁的会话都会单独跟踪；更早且未在运行的旧历史会话不会混入。每个候选显示脱敏标题、短标识、最近活跃时间、调用/回合/tokens 计数，并可在面板直接填写备注名（如「登录修复」）加以区分。**同一项目同一时间只执行一个交接**：一次交接完成后有 60 秒冷却期再评估下一个。
 3. 选择模式：
    - **仅预演（默认）**：只显示会话、接口、权限与计划，绝不打断原会话或创建会话。
    - **半自动**：候选可交接时显示「开始交接」，点击后还需在 6 秒内再次点击确认；随后立即打断原会话、生成本地上下文并新建会话续接。每个旧会话最多自动/单次确认执行一次，不自动重试。

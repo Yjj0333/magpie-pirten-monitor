@@ -109,9 +109,23 @@
     const handoffMode = String(opts.autoHandoffMode || "preview").trim().toLowerCase();
     opts.autoHandoffMode = ["preview", "semi", "auto"].includes(handoffMode) ? handoffMode : "preview";
     const handoffBackend = String(opts.autoHandoffBackend || "desktop").trim().toLowerCase();
-    opts.autoHandoffBackend = ["orca", "orca-chat"].includes(handoffBackend)
+    const singleBackend = ["orca", "orca-chat"].includes(handoffBackend)
       ? "orca"
       : ["terminal", "cli", "windows-terminal"].includes(handoffBackend) ? "terminal" : "desktop";
+    const backends = [];
+    if (Array.isArray(opts.autoHandoffBackends)) {
+      for (const item of opts.autoHandoffBackends) {
+        const s = String(item || "").trim().toLowerCase();
+        const b = ["orca", "orca-chat"].includes(s) ? "orca" : ["terminal", "cli", "windows-terminal"].includes(s) ? "terminal" : "desktop";
+        if (!backends.includes(b)) backends.push(b);
+      }
+    }
+    if (backends.length > 0 && typeof opts.autoHandoffBackend === "string" && opts.autoHandoffBackend.trim() && singleBackend !== backends[0]) {
+      backends.splice(0, backends.length, singleBackend);
+    }
+    if (backends.length === 0) backends.push(singleBackend);
+    opts.autoHandoffBackends = backends;
+    opts.autoHandoffBackend = backends[0];
     const handoffProjects = Array.isArray(opts.autoHandoffProjects) ? opts.autoHandoffProjects :
       typeof opts.autoHandoffProjects === "string" ? opts.autoHandoffProjects.split(/\r?\n/) : [];
     opts.autoHandoffProjects = handoffProjects.map(item => String(item).trim()).filter(Boolean).slice(0, 16);
