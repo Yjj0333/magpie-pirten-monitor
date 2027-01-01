@@ -40,6 +40,7 @@ export const DEFAULT_OPTIONS = Object.freeze({
   autoHandoffProjects: [],
   autoHandoffCodexPath: "",
   autoHandoffApproveId: "",
+  autoHandoffSessionLabels: {},
   pirtenRedactionEnabled: true,
   redactProviders: ["pirten"]
 });
@@ -57,6 +58,17 @@ export function normalizeMonitorProviders(value, fallbackProvider = "pirten") {
   }
   // 监控范围至少保留一个供应商；与允许显式空数组的脱敏范围不同。
   return out.length > 0 ? out : [fallback];
+}
+
+function normalizeSessionLabels(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const out = {};
+  for (const [key, label] of Object.entries(value).slice(0, 64)) {
+    const cleanKey = String(key || "").trim().slice(0, 64);
+    const cleanLabel = String(label || "").replace(/[\r\n\t]+/g, " ").trim().slice(0, 40);
+    if (cleanKey && cleanLabel) out[cleanKey] = cleanLabel;
+  }
+  return out;
 }
 
 export function normalizeOptions(raw = {}) {
@@ -93,6 +105,7 @@ export function normalizeOptions(raw = {}) {
     autoHandoffProjects: autoHandoffProjects.map(item => String(item).trim()).filter(Boolean).slice(0, 16),
     autoHandoffCodexPath: typeof raw.autoHandoffCodexPath === "string" ? raw.autoHandoffCodexPath.trim() : "",
     autoHandoffApproveId: typeof raw.autoHandoffApproveId === "string" ? raw.autoHandoffApproveId.trim() : "",
+    autoHandoffSessionLabels: normalizeSessionLabels(raw.autoHandoffSessionLabels),
     pirtenRedactionEnabled: raw.pirtenRedactionEnabled !== false,
     redactProviders: normalizeRedactProviders(raw.redactProviders),
     archivedSessions: Array.isArray(raw.archivedSessions) ? raw.archivedSessions.map(String) : [],

@@ -117,6 +117,101 @@ test("同项目存在多个会话时优先最近活跃会话，不被更早的�
   assert.equal(calls[0].oldThreadId, newerId);
 });
 
+test("同项目多个并行会话分别跟踪、可备注区分，并按项目串行交接加冷却", async t => {
+  const f = fixture(t);
+  const secondId = "22222222-2222-4222-8222-222222222222";
+  const reqA = recordGatewayRequest(f.state,
+    { model: "pirten/gpt-6.3-astra", input: "继续重构登录页" },
+    { session: SESSION_ID, provider: "pirten" }, {}, f.now + 2000);
+  const reqB = recordGatewayRequest(f.state,
+    { model: "pirten/gpt-6.3-astra", input: "修复支付回调" },
+    { session: secondId, provider: "pirten" }, {}, f.now + 3000);
+  const second = f.state.sessions[secondId];
+  assert.ok(second, "第二个同项目会话应已建立");
+  const day = path.join(f.codexHome, "sessions", "2027", "01", "01");
+  fs.writeFileSync(path.join(day, `rollout-test-${secondId}.jsonl`), [
+    JSON.stringify({ type: "session_meta", payload: { id: secondId, cwd: f.project } }),
+    JSON.stringify({ type: "turn_context", payload: { cwd: f.project, model: "pirten/gpt-6.3-astra", sandbox_policy: { type: "workspace-write" }, approval_policy: "never", effort: "high" } })
+  ].join("\n"));
+
+  let clock = f.now + 4500;
+  const calls = [];
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => clock, home: f.home, codexHome: f.codexHome,
+    env: { LOCALAPPDATA: f.localAppData, PATH: "" },
+    executor: async command => { calls.push(command); return { accepted: true }; }
+  });
+  t.after(() => manager.dispose());
+  manager.configure({ ...f.options, autoHandoffMode: "preview" }, f.state);
+  await manager.drain();
+  let view = manager.getView();
+  assert.equal(view.projects[0].candidates.length, 2, "两个同时运行的会话都应被跟踪");
+  const shortIds = view.projects[0].candidates.map(c => c.sessionShortId).sort();
+  assert.deepEqual(shortIds, ["111111…1111", "222222…2222"]);
+  assert.ok(view.projects[0].candidates.every(c => c.status === "waiting" && c.waitingKind === "running"));
+
+  recordGatewayResponse(f.state, { output: [{ type: "message", role: "assistant", content: "登录页已整理" }] },
+    { session: SESSION_ID, provider: "pirten", status: 200 }, {}, f.now + 5000, reqA.requestId);
+  recordGatewayResponse(f.state, { output: [{ type: "message", role: "assistant", content: "支付回调已修复" }] },
+    { session: secondId, provider: "pirten", status: 200 }, {}, f.now + 5100, reqB.requestId);
+  for (const session of [f.session, second]) {
+    session.totalCalls = 67;
+    session.strictTurns = 56;
+    session.countSource = "client_history";
+  }
+  f.session.title = "重构登录页";
+  second.title = "修复支付回调";
+  clock = f.now + 9000;
+  manager.tick(f.state);
+  await manager.drain();
+  view = manager.getView();
+  const candidates = view.projects[0].candidates;
+  assert.equal(candidates.length, 2);
+  assert.ok(candidates.every(c => c.status === "ready"), "两个达标会话都应显示可以交接");
+  const newer = candidates.find(c => c.sessionShortId === "222222…2222");
+  const older = candidates.find(c => c.sessionShortId === "111111…1111");
+  assert.equal(newer.sessionTitle, "修复支付回调");
+  assert.equal(newer.totalCalls, 67);
+  assert.equal(newer.strictTurns, 56);
+  assert.equal(newer.lastActivityAt, f.now + 5100);
+  assert.equal(older.sessionTitle, "重构登录页");
+
+  manager.configure(normalizeOptions({
+    ...f.options, autoHandoffMode: "semi",
+    autoHandoffSessionLabels: { [newer.id]: "  支付修复  ", [older.id]: "登录重构" }
+  }), f.state);
+  view = manager.getView();
+  const labeled = view.projects[0].candidates;
+  assert.equal(labeled.find(c => c.id === newer.id).alias, "支付修复");
+  assert.equal(labeled.find(c => c.id === older.id).alias, "登录重构");
+  assert.ok(labeled.every(c => c.canApprove === true));
+
+  manager.configure({ ...f.options, autoHandoffMode: "auto" }, f.state);
+  await manager.drain();
+  assert.equal(calls.length, 1, "同一项目一次只执行一个交接");
+  assert.equal(calls[0].oldThreadId, secondId, "优先最近活跃的达标会话");
+  view = manager.getView();
+  assert.equal(view.projects[0].candidates.find(c => c.id === newer.id).status, "launched");
+  const busy = view.projects[0].candidates.find(c => c.id === older.id);
+  assert.equal(busy.status, "waiting");
+  assert.equal(busy.waitingKind, "project-busy");
+  assert.equal(busy.canApprove, false);
+
+  manager.tick(f.state);
+  await manager.drain();
+  assert.equal(calls.length, 1, "冷却期内第二个会话不会立刻覆盖 HANDOFF.md");
+  const cooling = manager.getView().projects[0].candidates.find(c => c.id === older.id);
+  assert.equal(cooling.waitingKind, "project-busy");
+  assert.match(cooling.reason, /刚完成一次交接|等待 \d+ 秒/);
+
+  clock += 61_000;
+  manager.tick(f.state);
+  await manager.drain();
+  assert.equal(calls.length, 2, "冷却结束后第二个达标会话可以继续交接");
+  assert.equal(calls[1].oldThreadId, SESSION_ID);
+  assert.equal(manager.getView().projects[0].candidates.find(c => c.id === older.id).status, "launched");
+});
+
 test("仅预演不执行；半自动确认后执行一次且重复确认不重复启动", async t => {
   const f = fixture(t);
   const calls = [];
@@ -551,6 +646,9 @@ test("面板仅有一组三档控件，默认预演且危险动作需要二次�
   assert.ok(app.includes("requireSecondHandoffClick"));
   assert.ok(app.includes("autoHandoffApproveId"));
   assert.ok(app.includes('+ ":" + candidateId + ":" + Date.now()'), "半自动确认应带点击时间以避免跨运行上下文误判旧确认");
+  assert.ok(app.includes("autoHandoffSessionLabels"), "应支持给同项目并行会话设置备注名");
+  assert.ok(app.includes("handoff-candidate-alias"), "面板应提供备注名输入框");
+  assert.equal(pkg.magpie.options.autoHandoffSessionLabels && typeof pkg.magpie.options.autoHandoffSessionLabels, "object");
   assert.equal(pkg.main, "./server.js");
   assert.equal(pkg.magpie.options.autoHandoffMode, "preview");
   assert.equal(pkg.magpie.options.autoHandoffBackend, "desktop");

@@ -52,6 +52,7 @@
     autoHandoffProjects: [],
     autoHandoffCodexPath: "",
     autoHandoffApproveId: "",
+    autoHandoffSessionLabels: {},
     pirtenRedactionEnabled: true,
     redactProviders: ["pirten"],
     archivedSessions: [],
@@ -111,6 +112,18 @@
     opts.autoHandoffProjects = handoffProjects.map(item => String(item).trim()).filter(Boolean).slice(0, 16);
     opts.autoHandoffCodexPath = typeof opts.autoHandoffCodexPath === "string" ? opts.autoHandoffCodexPath.trim() : "";
     opts.autoHandoffApproveId = typeof opts.autoHandoffApproveId === "string" ? opts.autoHandoffApproveId.trim() : "";
+    const rawLabels = opts.autoHandoffSessionLabels;
+    if (rawLabels && typeof rawLabels === "object" && !Array.isArray(rawLabels)) {
+      const labels = {};
+      for (const [key, value] of Object.entries(rawLabels).slice(0, 64)) {
+        const cleanKey = String(key || "").trim().slice(0, 64);
+        const cleanValue = String(value || "").replace(/[\r\n\t]+/g, " ").trim().slice(0, 40);
+        if (cleanKey && cleanValue) labels[cleanKey] = cleanValue;
+      }
+      opts.autoHandoffSessionLabels = labels;
+    } else {
+      opts.autoHandoffSessionLabels = {};
+    }
     opts.maxCalls = Math.min(opts.maxCalls, 95);
     opts.warnCalls = Math.min(opts.warnCalls, opts.maxCalls);
     opts.dangerCalls = Math.min(opts.maxCalls, Math.max(opts.dangerCalls, opts.warnCalls));

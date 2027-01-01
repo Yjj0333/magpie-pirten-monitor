@@ -1346,15 +1346,33 @@ body {
 .auto-handoff-project-list { display: grid; gap: 7px; }
 .auto-handoff-project {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 12px;
+  gap: 8px;
   padding: 9px 11px;
   border: 1px solid var(--border-line);
   border-radius: 6px;
   background: var(--bg-canvas);
 }
+.auto-handoff-project-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .auto-handoff-project-name { font-size: 12.5px; font-weight: 700; color: var(--ink-primary); overflow-wrap: anywhere; }
+.auto-handoff-project-count { padding: 2px 7px; border-radius: 999px; background: var(--bg-subtle); color: var(--ink-secondary); font-size: 11px; white-space: nowrap; }
+.auto-handoff-candidate-list { display: grid; gap: 6px; }
+.auto-handoff-candidate-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 9px;
+  border: 1px solid var(--border-line);
+  border-radius: 5px;
+  background: var(--bg-subtle);
+}
+.auto-handoff-candidate-main { min-width: 0; }
+.auto-handoff-candidate-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
+.auto-handoff-candidate-name { color: var(--ink-primary); font-size: 12.5px; overflow-wrap: anywhere; }
+.auto-handoff-candidate-id { color: var(--ink-secondary); font-size: 11px; white-space: nowrap; }
+.auto-handoff-candidate-reason { margin-top: 3px; color: var(--ink-secondary); font-size: 11.5px; line-height: 1.5; }
+.handoff-candidate-alias { margin-top: 6px; width: 100%; max-width: 320px; padding: 4px 7px; border: 1px solid var(--border-line); border-radius: 4px; background: var(--bg-canvas); color: var(--ink-primary); font-size: 11.5px; }
+.handoff-candidate-alias:focus { outline: none; border-color: var(--ink-secondary); }
 .auto-handoff-project-meta { margin-top: 3px; color: var(--ink-secondary); font-size: 11.5px; line-height: 1.5; }
 .auto-handoff-project-side { display: flex; align-items: center; gap: 8px; }
 .handoff-candidate-status { font-size: 12px; font-weight: 700; color: var(--ink-secondary); white-space: nowrap; }
@@ -1379,7 +1397,7 @@ body {
     grid-template-columns: 1fr;
   }
   .handoff-settings { grid-template-columns: 1fr; }
-  .auto-handoff-project { grid-template-columns: 1fr; }
+  .auto-handoff-candidate-row { grid-template-columns: 1fr; }
   .auto-handoff-project-side { justify-content: space-between; }
   .auto-handoff-toolbar { align-items: flex-start; flex-direction: column; }
 }

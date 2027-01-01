@@ -20,6 +20,7 @@ export const HANDOFF_WRITE_MESSAGE = "当前会话已达到建议交接条件（
 export const HANDOFF_RESUME_MESSAGE = "请先阅读项目根目录的 HANDOFF.md，核对当前代码与进度后，直接从「下一步」继续完成剩余任务。仅执行原任务授权范围内的工作，遇到需要用户确认的操作请停下说明。";
 const DEFAULT_WORKER_PATH = fileURLToPath(new URL("./auto-handoff-worker.mjs", import.meta.url));
 const MAX_PROFILE_BYTES = 256_000;
+const PROJECT_HANDOFF_COOLDOWN_MS = 60_000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HANDOFF_PROGRESS = Object.freeze({
   "starting": "正在准备向原会话发送催写 HANDOFF.md 指令",
@@ -411,9 +412,8 @@ export function createAutoHandoffManager(config = {}) {
     return promise;
   }
 
-  function matchingSession(project) {
-    const matches = [];
-    const running = [];
+  function findProjectMatches(project) {
+    const active = [];
     const archived = [];
     for (const session of Object.values(state.sessions || {})) {
       try {
@@ -423,34 +423,34 @@ export function createAutoHandoffManager(config = {}) {
         const profile = readCodexSessionProfile(rollout);
         if (!profile || profile.id !== (session.clientSessionId || session.id) || !samePath(profile.cwd, project)) continue;
         const status = evaluateSessionStatus(session, options, clock());
-        const item = { session, profile, rollout, status };
+        const item = { session, profile, rollout, status, running: Number(session.inFlightCount || 0) > 0 };
         if (session.archived) archived.push(item);
-        else if (session.inFlightCount > 0) running.push(item);
-        else matches.push(item);
+        else active.push(item);
       } catch {
         // 单个客户端记录损坏时跳过，不影响其他会话。
       }
     }
-    // 同项目有会话正在运行时，它才是当前原会话；绝不能越过它去匹配更早的空闲会话。
-    if (running.length > 0) {
-      running.sort((a, b) => (b.session.lastActivityAt || 0) - (a.session.lastActivityAt || 0));
-      return { ...running[0], running: true };
-    }
-    matches.sort((a, b) => (b.session.lastActivityAt || 0) - (a.session.lastActivityAt || 0));
-    // 同项目有多个空闲会话时以最近活跃的为准：自动交接刚产生的新会话通常会紧邻旧会话，
-    // 旧会话可能刚好达到预警线，不能因此把当前新会话误判为“无法区分”而整项阻止。
-    if (matches.length > 0) return matches[0];
-    if (archived.length > 0) return { archivedOnly: true, count: archived.length };
-    return null;
+    const newestFirst = (a, b) => (b.session.lastActivityAt || 0) - (a.session.lastActivityAt || 0);
+    active.sort(newestFirst);
+    archived.sort(newestFirst);
+    return { active, archived };
   }
 
   function attachSession(candidate, match) {
-    candidate.sessionId = match.session.id;
-    candidate.clientSessionId = match.session.clientSessionId || match.session.id;
-    candidate.provider = match.session.provider;
-    candidate.model = match.session.primaryModel;
+    const session = match.session;
+    candidate.sessionId = session.id;
+    candidate.clientSessionId = session.clientSessionId || session.id;
+    candidate.provider = session.provider;
+    candidate.model = session.primaryModel;
     candidate.profile = match.profile;
     candidate.backend = selectAutoHandoffBackend(match.profile, options.autoHandoffBackend);
+    candidate.sessionTitle = typeof session.title === "string" ? session.title.slice(0, 160) : "";
+    candidate.sessionCreatedAt = Number(session.createdAt) || 0;
+    candidate.lastActivityAt = Number(session.lastActivityAt) || 0;
+    candidate.totalCalls = Number(session.totalCalls) || 0;
+    candidate.strictTurns = Number(session.strictTurns) || 0;
+    candidate.inputTokens = Number(session.inputTokens) || 0;
+    candidate.userTurns = Number(session.userTurns) || 0;
   }
 
   function clearSession(candidate) {
@@ -465,27 +465,11 @@ export function createAutoHandoffManager(config = {}) {
   function validateCandidate(entry, candidate, match, fileInfo) {
     candidate.canApprove = false;
     candidate.waitingKind = "";
-    if (match?.ambiguous) {
-      clearSession(candidate);
-      candidate.status = "blocked";
-      candidate.reason = "同一项目存在多个近期会话，无法安全确定原会话";
-      notify();
-      return;
-    }
-    if (match?.archivedOnly) {
-      clearSession(candidate);
-      candidate.status = "waiting";
-      candidate.waitingKind = "unmatched";
-      candidate.reason = `同项目有 ${match.count} 个会话已归档，不参与自动交接；请保留未归档的当前会话`;
-      notify();
-      return;
-    }
     if (!match) {
       clearSession(candidate);
       candidate.status = "waiting";
       candidate.waitingKind = "unmatched";
       candidate.reason = "未找到同项目、属于监控范围的 Codex 会话";
-      notify();
       return;
     }
     attachSession(candidate, match);
@@ -503,21 +487,18 @@ export function createAutoHandoffManager(config = {}) {
         candidate.status = "failed";
         candidate.reason = "该原会话上次交接未完成，不会自动重试" + (previousLock.error ? `：${previousLock.error}` : "");
       }
-      notify();
       return;
     }
     if (match.running) {
       candidate.status = "waiting";
       candidate.waitingKind = "running";
       candidate.reason = "已识别原会话，但本轮请求仍在运行；等响应结束后再评估交接";
-      notify();
       return;
     }
     if (!match.status.isWarnHandoff && !match.status.isDangerLimit) {
       candidate.status = "waiting";
       candidate.waitingKind = "threshold";
       candidate.reason = "已识别原会话，但尚未达到交接预警线（56 条目 / 67 次调用 / 180K 上下文任一）";
-      notify();
       return;
     }
 
@@ -547,34 +528,95 @@ export function createAutoHandoffManager(config = {}) {
       candidate.canApprove = options.autoHandoffMode === "semi";
       candidate.reason = "校验通过：将先向原会话发送催写 HANDOFF.md 指令，等本轮结束并校验新文件后，再创建新会话续接";
     }
-    notify();
-    if (candidate.status === "ready" && options.autoHandoffMode === "auto" && !locksCorrupt) {
-      track(executeCandidate(entry, candidate, true));
-    }
+  }
+
+  function candidateIdFor(project, sessionId) {
+    return crypto.createHash("sha256").update(project + "\0" + (sessionId || "no-session")).digest("hex").slice(0, 24);
   }
 
   function scanProject(entry, initial = false) {
-    const match = matchingSession(entry.project);
-    const sessionId = match?.session?.id || "";
-    const id = crypto.createHash("sha256").update(entry.project + "\0" + (sessionId || "no-session")).digest("hex").slice(0, 24);
-    if (!entry.candidate || entry.candidate.id !== id) {
-      entry.candidate = {
-        id,
-        project: entry.project,
-        file: path.join(entry.project, "HANDOFF.md"),
-        observedAt: clock(),
-        isNew: false,
-        status: "checking",
-        reason: "正在检查原会话与交接条件",
-        canApprove: false
+    const file = path.join(entry.project, "HANDOFF.md");
+    const fileInfo = inspectHandoffFile(file);
+    const { active, archived } = findProjectMatches(entry.project);
+    if (active.length === 0) {
+      entry.observedActive.clear();
+      const id = candidateIdFor(entry.project, "");
+      const placeholder = {
+        id, project: entry.project, file, observedAt: clock(), isNew: false,
+        status: "waiting", waitingKind: "unmatched", canApprove: false,
+        hash: fileInfo.readable ? fileInfo.hash : "", mtime: fileInfo.mtimeMs || 0,
+        reason: archived.length > 0
+          ? `同项目有 ${archived.length} 个会话已归档，不参与自动交接；请保留未归档的当前会话`
+          : "未找到同项目、属于监控范围的 Codex 会话"
       };
+      entry.candidates = new Map([[id, placeholder]]);
+      notify();
+      return;
     }
-    const candidate = entry.candidate;
-    candidate.observedAt = clock();
-    const fileInfo = inspectHandoffFile(candidate.file);
-    candidate.hash = fileInfo.readable ? fileInfo.hash : "";
-    candidate.mtime = fileInfo.mtimeMs || 0;
-    validateCandidate(entry, candidate, match, fileInfo);
+    const activeById = new Map(active.map(item => [item.session.id, item]));
+    for (const sessionId of [...entry.observedActive]) {
+      if (!activeById.has(sessionId)) entry.observedActive.delete(sessionId);
+    }
+    const newestId = active[0].session.id;
+    const tracked = [];
+    for (const item of active) {
+      const sessionId = item.session.id;
+      if (item.running) entry.observedActive.add(sessionId);
+      const hasLock = Boolean(locks.sessions[sessionId]);
+      // 同一项目可同时跟踪：最近活跃会话、本轮观察到的运行中/曾运行会话、已有交接锁的会话。
+      // 其余更早的空闲历史会话不参与，避免把旧会话误当并行任务。
+      if (item.running || sessionId === newestId || entry.observedActive.has(sessionId) || hasLock) tracked.push(item);
+    }
+    const nextCandidates = new Map();
+    for (const item of tracked) {
+      const id = candidateIdFor(entry.project, item.session.id);
+      const previous = entry.candidates.get(id);
+      const candidate = previous || {
+        id, project: entry.project, file, observedAt: clock(), isNew: false,
+        status: "checking", reason: "正在检查原会话与交接条件", canApprove: false
+      };
+      candidate.observedAt = clock();
+      candidate.hash = fileInfo.readable ? fileInfo.hash : "";
+      candidate.mtime = fileInfo.mtimeMs || 0;
+      nextCandidates.set(id, candidate);
+    }
+    entry.candidates = nextCandidates;
+    for (const item of tracked) {
+      const candidate = nextCandidates.get(candidateIdFor(entry.project, item.session.id));
+      validateCandidate(entry, candidate, item, fileInfo);
+    }
+    const now = clock();
+    const starting = [...entry.candidates.values()].some(candidate =>
+      candidate.status === "starting" || (candidate.sessionId && locks.sessions[candidate.sessionId]?.status === "starting"));
+    const cooling = Number(entry.cooldownUntil || 0) > now;
+    if (starting || cooling) {
+      for (const candidate of entry.candidates.values()) {
+        if (candidate.status !== "ready") continue;
+        candidate.status = "waiting";
+        candidate.waitingKind = "project-busy";
+        candidate.canApprove = false;
+        candidate.reason = starting
+          ? "同项目另一会话正在交接，完成后会重新评估"
+          : `同项目刚完成一次交接，等待 ${Math.max(1, Math.ceil((entry.cooldownUntil - now) / 1000))} 秒后再处理，避免覆盖 HANDOFF.md`;
+      }
+    }
+    notify();
+    if (options.autoHandoffMode === "auto" && !locksCorrupt && !starting && !cooling) {
+      const ready = [...entry.candidates.values()]
+        .filter(candidate => candidate.status === "ready" && candidate.sessionId)
+        .sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0));
+      if (ready.length > 0) {
+        const chosen = ready[0];
+        for (const candidate of entry.candidates.values()) {
+          if (candidate === chosen || candidate.status !== "ready") continue;
+          candidate.status = "waiting";
+          candidate.waitingKind = "project-busy";
+          candidate.canApprove = false;
+          candidate.reason = "同项目另一会话正在交接，完成后会重新评估";
+        }
+        track(executeCandidate(entry, chosen, true));
+      }
+    }
   }
 
   async function executeCandidate(entry, candidate, automatic) {
@@ -584,22 +626,33 @@ export function createAutoHandoffManager(config = {}) {
     const previousLock = locks.sessions[candidate.sessionId];
     if (previousLock) return false;
     if (locksCorrupt) return false;
+    const siblingStarting = [...(entry.candidates?.values() || [])].some(other =>
+      other !== candidate && (other.status === "starting" || (other.sessionId && locks.sessions[other.sessionId]?.status === "starting")));
+    if (siblingStarting || Number(entry.cooldownUntil || 0) > clock()) {
+      candidate.status = "waiting";
+      candidate.waitingKind = "project-busy";
+      candidate.canApprove = false;
+      candidate.reason = siblingStarting
+        ? "同项目另一会话正在交接，本次未执行；完成后会重新评估"
+        : "同项目刚完成一次交接，冷却期内本次未执行；稍后会重新评估";
+      notify();
+      return false;
+    }
     try {
-      const match = matchingSession(entry.project);
-      const stillWarned = match && !match.ambiguous && !match.running && (match.status.isWarnHandoff || match.status.isDangerLimit);
-      if (!stillWarned || match.session.id !== candidate.sessionId) {
-        candidate.status = match?.ambiguous ? "blocked" : "waiting";
+      const { active } = findProjectMatches(entry.project);
+      const match = active.find(item => item.session.id === candidate.sessionId);
+      const stillWarned = match && !match.running && (match.status.isWarnHandoff || match.status.isDangerLimit);
+      if (!stillWarned || !match) {
+        candidate.status = "waiting";
         candidate.canApprove = false;
         if (match?.running) {
           attachSession(candidate, match);
           candidate.waitingKind = "running";
           candidate.reason = "原会话正在运行（有在途请求），已取消本次交接";
-        } else if (match?.ambiguous) {
-          clearSession(candidate);
-          candidate.reason = "执行前出现多个近期会话，已取消本次交接";
         } else {
-          if (match?.session) attachSession(candidate, match);
+          if (match) attachSession(candidate, match);
           else clearSession(candidate);
+          candidate.waitingKind = match ? "threshold" : "unmatched";
           candidate.reason = "执行前原会话状态已变化，已取消本次交接";
         }
         notify();
@@ -617,6 +670,13 @@ export function createAutoHandoffManager(config = {}) {
       candidate.status = "starting";
       candidate.canApprove = false;
       candidate.reason = HANDOFF_PROGRESS.starting;
+      for (const other of entry.candidates?.values() || []) {
+        if (other === candidate || other.status !== "ready") continue;
+        other.status = "waiting";
+        other.waitingKind = "project-busy";
+        other.canApprove = false;
+        other.reason = "同项目另一会话正在交接，完成后会重新评估";
+      }
       setAction("starting", "正在向原会话发送催写 HANDOFF.md 指令，尚未创建新会话");
       notify();
       const onProgress = (stage) => {
@@ -632,6 +692,7 @@ export function createAutoHandoffManager(config = {}) {
         oldThreadId: command.oldThreadId, newThreadId: launchResult?.threadId || ""
       };
       saveLocks();
+      entry.cooldownUntil = clock() + PROJECT_HANDOFF_COOLDOWN_MS;
       candidate.status = "launched";
       candidate.isNew = false;
       candidate.reason = launchResult?.uncertain
@@ -684,7 +745,7 @@ export function createAutoHandoffManager(config = {}) {
     }
     for (const project of selected.keys()) {
       if (watchers.has(project)) continue;
-      const entry = { project, watch: null, timer: null, candidate: null };
+      const entry = { project, watch: null, timer: null, candidates: new Map(), observedActive: new Set(), cooldownUntil: 0 };
       watchers.set(project, entry);
       scanProject(entry, true);
       try {
@@ -719,8 +780,9 @@ export function createAutoHandoffManager(config = {}) {
       const timestamped = parts.length >= 3 && issuedAt > 0;
       const fresh = timestamped ? Math.abs(clock() - issuedAt) <= 60_000 : false;
       const valid = timestamped ? fresh : approvalRunId === runId && Boolean(candidateId);
-      const entry = valid ? [...watchers.values()].find(item => item.candidate?.id === candidateId) : null;
-      if (valid && entry && options.autoHandoffMode === "semi") track(executeCandidate(entry, entry.candidate, false));
+      const entry = valid ? [...watchers.values()].find(item => [...(item.candidates?.values() || [])].some(candidate => candidate.id === candidateId)) : null;
+      const approved = entry ? [...entry.candidates.values()].find(candidate => candidate.id === candidateId) : null;
+      if (valid && approved && options.autoHandoffMode === "semi") track(executeCandidate(entry, approved, false));
       else if (timestamped && !fresh) setAction("approval-skipped", "交接确认已过期（超过 60 秒），请重新点击开始交接并二次确认");
       else if (!valid) setAction("approval-skipped", "旧运行的确认已失效并被忽略，请在当前面板重新确认");
       else setAction("approval-skipped", "确认请求已消费，但候选已变化、无效或不处于半自动模式");
@@ -747,31 +809,46 @@ export function createAutoHandoffManager(config = {}) {
         codexPath: deps.codexPath,
         terminalPath: deps.wtPath
       },
-      projects: [...watchers.values()].map(entry => ({
-        project: entry.project,
-        watching: Boolean(entry.watch),
-        candidate: entry.candidate ? {
-          id: entry.candidate.id,
-          session: shortId(entry.candidate.sessionId),
-          sessionShortId: shortId(entry.candidate.sessionId),
-          provider: entry.candidate.provider || "",
-          model: entry.candidate.model || "",
-          backend: entry.candidate.backend || "",
-          profile: entry.candidate.profile ? {
-            model: entry.candidate.profile.model || "",
-            sandbox: entry.candidate.profile.sandbox || "",
-            approval: entry.candidate.profile.approval || "",
-            effort: entry.candidate.profile.effort || ""
+      projects: [...watchers.values()].map(entry => {
+        const labels = options.autoHandoffSessionLabels && typeof options.autoHandoffSessionLabels === "object"
+          ? options.autoHandoffSessionLabels : {};
+        const candidates = [...(entry.candidates?.values() || [])].map(candidate => ({
+          id: candidate.id,
+          session: shortId(candidate.sessionId),
+          sessionShortId: shortId(candidate.sessionId),
+          sessionTitle: candidate.sessionTitle || "",
+          alias: typeof labels[candidate.id] === "string" ? labels[candidate.id] : "",
+          createdAt: candidate.sessionCreatedAt || 0,
+          lastActivityAt: candidate.lastActivityAt || 0,
+          totalCalls: candidate.totalCalls || 0,
+          strictTurns: candidate.strictTurns || 0,
+          inputTokens: candidate.inputTokens || 0,
+          userTurns: candidate.userTurns || 0,
+          provider: candidate.provider || "",
+          model: candidate.model || "",
+          backend: candidate.backend || "",
+          profile: candidate.profile ? {
+            model: candidate.profile.model || "",
+            sandbox: candidate.profile.sandbox || "",
+            approval: candidate.profile.approval || "",
+            effort: candidate.profile.effort || ""
           } : null,
-          status: entry.candidate.status,
-          waitingKind: entry.candidate.waitingKind || "",
-          reason: entry.candidate.reason,
-          canApprove: entry.candidate.canApprove === true,
-          isNew: entry.candidate.isNew === true,
-          mtime: entry.candidate.mtime,
-          updatedAt: entry.candidate.observedAt
-        } : null
-      })),
+          status: candidate.status,
+          waitingKind: candidate.waitingKind || "",
+          reason: candidate.reason,
+          canApprove: candidate.canApprove === true,
+          isNew: candidate.isNew === true,
+          mtime: candidate.mtime,
+          updatedAt: candidate.observedAt
+        }));
+        return {
+          project: entry.project,
+          watching: Boolean(entry.watch),
+          // 兼容旧调用方：candidate 始终是排在最前的主候选（通常为最近活跃会话）。
+          candidate: candidates[0] || null,
+          candidates
+        };
+      }),
       lastAction,
       locksCorrupt
     };

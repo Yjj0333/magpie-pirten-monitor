@@ -1146,7 +1146,14 @@
     const mode = vm.options.autoHandoffMode || "preview";
     const modeLabels = { preview: "仅预演", semi: "半自动", auto: "全自动" };
     const projects = Array.isArray(handoff.projects) ? handoff.projects : [];
-    const readyCount = projects.filter(function (p) { return p.candidate && p.candidate.status === "ready"; }).length;
+    const listCandidates = function (project) {
+      if (!project) return [];
+      if (Array.isArray(project.candidates) && project.candidates.length > 0) return project.candidates;
+      return project.candidate ? [project.candidate] : [];
+    };
+    const readyCount = projects.reduce(function (total, p) {
+      return total + listCandidates(p).filter(function (c) { return c && c.status === "ready"; }).length;
+    }, 0);
     el("autoHandoffSummary").textContent = projects.length === 0
       ? modeLabels[mode] + " · 未配置项目白名单"
       : modeLabels[mode] + " · " + readyCount + " 个可交接候选 / " + projects.length + " 个白名单项目";
@@ -1177,7 +1184,7 @@
     depsBox.textContent = "";
     const configuredBackend = handoff.backend === "terminal" ? "terminal" : "desktop";
     const needsTerminal = configuredBackend === "terminal" || projects.some(function (p) {
-      return p.candidate && p.candidate.backend === "terminal";
+      return listCandidates(p).some(function (c) { return c && c.backend === "terminal"; });
     });
     const depItems = [
       configuredBackend === "desktop"
@@ -1206,52 +1213,136 @@
       list.appendChild(empty);
     }
     const statusLabels = { none: "等待文件", waiting: "未达预警", ready: "可以交接", starting: "正在交接", launching: "正在交接", launched: "已请求交接", failed: "交接失败", blocked: "已阻止" };
+    const aliasMap = userOptions.autoHandoffSessionLabels && typeof userOptions.autoHandoffSessionLabels === "object"
+      ? userOptions.autoHandoffSessionLabels : {};
     for (const project of projects) {
-      const candidate = project.candidate;
+      const candidates = listCandidates(project);
       const row = document.createElement("div");
       row.className = "auto-handoff-project";
-      const main = document.createElement("div");
+      const head = document.createElement("div");
+      head.className = "auto-handoff-project-head";
       const name = document.createElement("div");
       name.className = "auto-handoff-project-name";
       name.textContent = project.project;
       name.title = project.project;
-      main.appendChild(name);
-      const meta = document.createElement("div");
-      meta.className = "auto-handoff-project-meta";
-      const bits = [];
-      if (!candidate) bits.push("暂无候选");
-      if (candidate && candidate.sessionShortId) bits.push("原会话 #" + candidate.sessionShortId);
-      if (candidate && candidate.profile) bits.push(candidate.profile.sandbox + " / " + candidate.profile.approval);
-      if (candidate && candidate.backend) bits.push(candidate.backend === "desktop" ? "桌面接口" : "终端回退");
-      bits.push(candidate && candidate.reason ? candidate.reason : project.lastError || "检查项目 HANDOFF.md 与监控预警中");
-      meta.textContent = bits.join(" · ");
-      main.appendChild(meta);
-      row.appendChild(main);
-      const side = document.createElement("div");
-      side.className = "auto-handoff-project-side";
-      const status = document.createElement("span");
-      const statusName = candidate ? candidate.status : "none";
-      status.className = "handoff-candidate-status " + statusName;
-      let statusText = statusLabels[statusName] || statusName;
-      if (statusName === "waiting") {
-        if (candidate.waitingKind === "running") statusText = "运行中";
-        else if (candidate.waitingKind === "unmatched") statusText = "未找到会话";
-        else if (candidate.waitingKind === "threshold") statusText = "未达预警";
+      head.appendChild(name);
+      if (candidates.length > 1) {
+        const count = document.createElement("span");
+        count.className = "auto-handoff-project-count";
+        count.textContent = candidates.length + " 个并行会话";
+        head.appendChild(count);
       }
-      status.textContent = statusText;
-      side.appendChild(status);
-      if (candidate && candidate.canApprove && mode === "semi" && candidate.status === "ready") {
-        const approve = document.createElement("button");
-        approve.type = "button";
-        approve.className = "btn btn-small btn-primary";
-        approve.setAttribute("data-approve-handoff", candidate.id);
-        const confirming = pendingHandoffConfirmation === "approve:" + candidate.id;
-        const desktop = candidate.backend !== "terminal";
-        approve.textContent = confirming ? (desktop ? "再次确认交接" : "再次确认打开") : (desktop ? "开始交接" : "打开新标签页");
-        approve.disabled = handoffActionSaving;
-        side.appendChild(approve);
+      row.appendChild(head);
+      const candidateList = document.createElement("div");
+      candidateList.className = "auto-handoff-candidate-list";
+      if (candidates.length === 0) {
+        const none = document.createElement("div");
+        none.className = "auto-handoff-project-meta";
+        none.textContent = "暂无候选 · " + (project.lastError || "检查项目 HANDOFF.md 与监控预警中");
+        candidateList.appendChild(none);
       }
-      row.appendChild(side);
+      for (const candidate of candidates) {
+        const candidateRow = document.createElement("div");
+        candidateRow.className = "auto-handoff-candidate-row";
+        const main = document.createElement("div");
+        main.className = "auto-handoff-candidate-main";
+        const alias = String(aliasMap[candidate.id] || candidate.alias || "").replace(/[\r\n\t]+/g, " ").trim();
+        const rawTitle = String(candidate.sessionTitle || "").replace(/[`*]+/g, "").replace(/\s+/g, " ").trim();
+        const genericTitle = !rawTitle || /^阅读\s*HANDOFF\.md\s*继续执行$/i.test(rawTitle) || rawTitle === "未命名会话";
+        const displayTitle = alias || (genericTitle ? "未命名会话" : (rawTitle.length > 28 ? rawTitle.slice(0, 28) + "…" : rawTitle));
+        const titleLine = document.createElement("div");
+        titleLine.className = "auto-handoff-candidate-title";
+        const titleName = document.createElement("strong");
+        titleName.className = "auto-handoff-candidate-name";
+        titleName.textContent = displayTitle;
+        titleName.title = alias ? ("备注名：" + alias + (rawTitle ? "（原会话标题：" + rawTitle + "）" : "")) : rawTitle;
+        titleLine.appendChild(titleName);
+        if (candidate.sessionShortId) {
+          const idTag = document.createElement("span");
+          idTag.className = "auto-handoff-candidate-id";
+          idTag.textContent = "原会话 #" + candidate.sessionShortId;
+          titleLine.appendChild(idTag);
+        }
+        main.appendChild(titleLine);
+
+        const metaBits = [];
+        if (candidate.lastActivityAt) metaBits.push("最近活跃 " + UI.formatRelativeTime(candidate.lastActivityAt));
+        if (candidate.totalCalls || candidate.strictTurns || candidate.inputTokens) {
+          metaBits.push((candidate.totalCalls || 0) + " 次调用 / " + (candidate.strictTurns || 0) + " 回合 / " + UI.formatTokens(candidate.inputTokens || 0) + " tokens");
+        }
+        if (candidate.profile) metaBits.push(candidate.profile.sandbox + " / " + candidate.profile.approval);
+        if (candidate.model) metaBits.push(candidate.model);
+        if (metaBits.length > 0) {
+          const meta = document.createElement("div");
+          meta.className = "auto-handoff-project-meta";
+          meta.textContent = metaBits.join(" · ");
+          main.appendChild(meta);
+        }
+        const reasonLine = document.createElement("div");
+        reasonLine.className = "auto-handoff-candidate-reason";
+        reasonLine.textContent = candidate.reason || "检查项目 HANDOFF.md 与监控预警中";
+        main.appendChild(reasonLine);
+        if (candidate.sessionShortId) {
+          const aliasInput = document.createElement("input");
+          aliasInput.type = "text";
+          aliasInput.className = "handoff-candidate-alias";
+          aliasInput.maxLength = 40;
+          aliasInput.placeholder = "给这个会话起个备注名，便于区分（如：登录修复）";
+          aliasInput.value = alias;
+          aliasInput.setAttribute("aria-label", "给会话 " + candidate.sessionShortId + " 设置备注名");
+          aliasInput.addEventListener("keydown", function (event) {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              aliasInput.blur();
+            }
+          });
+          aliasInput.addEventListener("change", async function () {
+            if (handoffActionSaving) return;
+            const value = String(aliasInput.value || "").replace(/[\r\n\t]+/g, " ").trim().slice(0, 40);
+            const nextLabels = Object.assign({}, userOptions.autoHandoffSessionLabels || {});
+            if (value) nextLabels[candidate.id] = value;
+            else delete nextLabels[candidate.id];
+            handoffActionSaving = true;
+            aliasInput.disabled = true;
+            const ok = await persistOptionsAndRender({ autoHandoffSessionLabels: nextLabels });
+            handoffActionSaving = false;
+            handoffLocalNotice = ok
+              ? (value ? "备注名已保存，仅本机显示。" : "已清除备注名。")
+              : "备注名保存失败，请检查 Magpie 连接。";
+            if (currentViewModel) renderAutoHandoff(currentViewModel);
+          });
+          main.appendChild(aliasInput);
+        }
+        candidateRow.appendChild(main);
+        const side = document.createElement("div");
+        side.className = "auto-handoff-project-side";
+        const status = document.createElement("span");
+        const statusName = candidate.status || "none";
+        status.className = "handoff-candidate-status " + statusName;
+        let statusText = statusLabels[statusName] || statusName;
+        if (statusName === "waiting") {
+          if (candidate.waitingKind === "running") statusText = "运行中";
+          else if (candidate.waitingKind === "unmatched") statusText = "未找到会话";
+          else if (candidate.waitingKind === "threshold") statusText = "未达预警";
+          else if (candidate.waitingKind === "project-busy") statusText = "等待交接";
+        }
+        status.textContent = statusText;
+        side.appendChild(status);
+        if (candidate.canApprove && mode === "semi" && candidate.status === "ready") {
+          const approve = document.createElement("button");
+          approve.type = "button";
+          approve.className = "btn btn-small btn-primary";
+          approve.setAttribute("data-approve-handoff", candidate.id);
+          const confirming = pendingHandoffConfirmation === "approve:" + candidate.id;
+          const desktop = candidate.backend !== "terminal";
+          approve.textContent = confirming ? (desktop ? "再次确认交接" : "再次确认打开") : (desktop ? "开始交接" : "打开新标签页");
+          approve.disabled = handoffActionSaving;
+          side.appendChild(approve);
+        }
+        candidateRow.appendChild(side);
+        candidateList.appendChild(candidateRow);
+      }
+      row.appendChild(candidateList);
       list.appendChild(row);
     }
 
@@ -1271,7 +1362,7 @@
       const approvalIssuedAt = Number(approvalParts[2]) || 0;
       const staleRun = approvalRun !== String(handoff.runId || "");
       const expired = approvalIssuedAt > 0 && Date.now() - approvalIssuedAt > 60_000;
-      const approved = projects.map(function (p) { return p.candidate; }).find(function (c) {
+      const approved = projects.reduce(function (all, p) { return all.concat(listCandidates(p)); }, []).find(function (c) {
         return c && c.id === approvalCandidate && (c.status === "launched" || c.status === "failed" || c.status === "starting");
       });
       if (staleRun || expired || approved) {
@@ -1305,8 +1396,10 @@
 
   async function approveAutoHandoff(candidateId) {
     if (handoffActionSaving || !currentViewModel) return;
-    const candidate = (currentViewModel.autoHandoff.projects || []).map(function (p) { return p.candidate; })
-      .find(function (c) { return c && c.id === candidateId && c.canApprove && c.status === "ready"; });
+    const candidate = (currentViewModel.autoHandoff.projects || []).reduce(function (all, p) {
+      const list = Array.isArray(p.candidates) && p.candidates.length > 0 ? p.candidates : (p.candidate ? [p.candidate] : []);
+      return all.concat(list);
+    }, []).find(function (c) { return c && c.id === candidateId && c.canApprove && c.status === "ready"; });
     if (!candidate) return;
     if (!requireSecondHandoffClick("approve:" + candidateId)) {
       handoffLocalNotice = "请再次点击“再次确认交接”；只会执行一次，6 秒内未确认则取消。";
