@@ -6,15 +6,28 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { evaluateSessionStatus } from "./analyzer.mjs";
 import { findRollout } from "./reconcile.mjs";
-import { previewPirtenRedaction } from "../pirten.redaction.middleware.mjs";
+import { inspectHandoffFile, sensitiveCredentialCount } from "./handoff-file.mjs";
 
 export const AUTO_HANDOFF_MODES = Object.freeze(["preview", "semi", "auto"]);
 export const AUTO_HANDOFF_BACKENDS = Object.freeze(["desktop", "terminal"]);
+export const HANDOFF_WRITE_MESSAGE = "当前会话已达到建议交接条件（约 56 轮、67 次调用或 180K tokens，满足任一即可）。请立即停止开启新的重构或扩展任务，将手头正在进行的最小改动收尾到可编译/可定位状态，并在项目根目录创建或覆盖写入 `HANDOFF.md`，必须完整包含以下 5 节（严禁写入任何真实 API Key、Token 或私钥）：\n\n" +
+  "1. **当前总目标与验收标准**（一句话说明最终要做成什么、怎么算通过）\n" +
+  "2. **已完成改动清单**（精确列出改过的文件路径、关键函数/符号与改动要点）\n" +
+  "3. **已运行验证与真实结果**（已执行的命令、通过项、当前仍存在的失败点与原样报错摘要）\n" +
+  "4. **未完成事项与下一步第一条指令**（按顺序写明新会话接手后立刻要做的 1~3 步）\n" +
+  "5. **关键约束与已排雷结论**（明确不能碰的边界、已经试过但行不通的方案）\n\n" +
+  "写完 `HANDOFF.md` 后请立即停下并告知我开新会话续接，不要再继续执行后续步骤。";
 export const HANDOFF_RESUME_MESSAGE = "请先阅读项目根目录的 HANDOFF.md，核对当前代码与进度后，直接从「下一步」继续完成剩余任务。仅执行原任务授权范围内的工作，遇到需要用户确认的操作请停下说明。";
 const DEFAULT_WORKER_PATH = fileURLToPath(new URL("./auto-handoff-worker.mjs", import.meta.url));
-const REQUIRED_SECTIONS = ["当前总目标与验收标准", "已完成改动清单", "已运行验证与真实结果", "未完成事项与下一步第一条指令", "关键约束与已排雷结论"];
-const MAX_HANDOFF_BYTES = 200_000;
 const MAX_PROFILE_BYTES = 256_000;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const HANDOFF_PROGRESS = Object.freeze({
+  "starting": "正在准备向原会话发送催写 HANDOFF.md 指令",
+  "nudge-started": "已向原会话发送催写 HANDOFF.md 指令，等待本轮完成",
+  "nudge-completed": "原会话已完成催写，正在校验新的 HANDOFF.md",
+  "handoff-validated": "新的 HANDOFF.md 校验通过，正在创建新会话",
+  "thread-created": "新会话已创建，正在发送续接任务"
+});
 
 export function normalizeAutoHandoffMode(value) {
   const mode = String(value || "preview").trim().toLowerCase();
@@ -202,6 +215,8 @@ export function buildCodexDesktopHandoffCommand(candidate, dependencies = {}) {
   const profileError = validateProfile(candidate.profile);
   if (profileError) throw new Error(profileError);
   if (candidate.profile.approval !== "never") throw new Error("interactive-approval-requires-terminal");
+  const oldThreadId = String(candidate.clientSessionId || candidate.sessionId || "").trim();
+  if (!UUID_RE.test(oldThreadId)) throw new Error("原会话 ID 无效，无法发送催写指令");
   const model = String(candidate.profile.model || `${candidate.provider}/${candidate.model || "gpt-6.3-astra"}`).trim();
   if (!/^[A-Za-z0-9_.:/-]+$/.test(model)) throw new Error("unsupported-model");
   const effort = String(candidate.profile.effort || "");
@@ -213,11 +228,13 @@ export function buildCodexDesktopHandoffCommand(candidate, dependencies = {}) {
     rootDir,
     nodePath: existingFile(dependencies.nodePath || process.execPath) || process.execPath,
     project,
+    oldThreadId,
     model,
     modelProvider: "magpie",
     sandbox: candidate.profile.sandbox,
     approval: candidate.profile.approval,
     effort,
+    nudgePrompt: HANDOFF_WRITE_MESSAGE,
     prompt: HANDOFF_RESUME_MESSAGE,
     candidateId: String(candidate.id || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64)
   };
@@ -234,7 +251,9 @@ async function wait(ms) {
   await new Promise(resolve => setTimeout(resolve, ms));
 }
 
-export async function launchCodexDesktopHandoff(command, spawnImpl = spawn) {
+const DESKTOP_HANDOFF_TIMEOUT_MS = 25 * 60_000;
+
+export async function launchCodexDesktopHandoff(command, spawnImpl = spawn, onProgress = null) {
   const runId = crypto.randomUUID();
   const runDir = path.join(command.rootDir, "data", "auto-handoff-runs", runId);
   const requestFile = path.join(runDir, "request.json");
@@ -243,11 +262,13 @@ export async function launchCodexDesktopHandoff(command, spawnImpl = spawn) {
   fs.writeFileSync(requestFile, JSON.stringify({
     codexPath: command.codexPath,
     project: command.project,
+    oldThreadId: command.oldThreadId,
     model: command.model,
     modelProvider: command.modelProvider,
     sandbox: command.sandbox,
     approval: command.approval,
     effort: command.effort,
+    nudgePrompt: command.nudgePrompt,
     prompt: command.prompt,
     openDesktop: true,
     statusFile
@@ -268,10 +289,15 @@ export async function launchCodexDesktopHandoff(command, spawnImpl = spawn) {
     spawnError = error;
   }
 
-  const deadline = Date.now() + 45_000;
+  let lastProgress = "";
+  const deadline = Date.now() + DESKTOP_HANDOFF_TIMEOUT_MS;
   while (Date.now() < deadline) {
     let status = null;
     try { status = JSON.parse(fs.readFileSync(statusFile, "utf8")); } catch { /* 等待工作进程写入 */ }
+    if (status?.status && HANDOFF_PROGRESS[status.status] && status.status !== lastProgress) {
+      lastProgress = status.status;
+      try { onProgress?.(status.status, status); } catch { /* 进度回调失败不影响执行 */ }
+    }
     if (status?.status === "started" || status?.status === "completed" || status?.status === "turn-ended") {
       return { accepted: true, backend: "desktop", threadId: status.threadId || "", statusFile };
     }
@@ -292,9 +318,9 @@ export async function launchCodexDesktopHandoff(command, spawnImpl = spawn) {
   return { accepted: true, backend: "desktop", uncertain: true, statusFile };
 }
 
-export function launchAutoHandoff(command, spawnImpl = spawn) {
+export function launchAutoHandoff(command, spawnImpl = spawn, onProgress = null) {
   return command.backend === "desktop"
-    ? launchCodexDesktopHandoff(command, spawnImpl)
+    ? launchCodexDesktopHandoff(command, spawnImpl, onProgress)
     : launchWindowsTerminal(command, spawnImpl);
 }
 
@@ -345,6 +371,7 @@ export function createAutoHandoffManager(config = {}) {
   let lastAction = null;
   let locksCorrupt = false;
   let locks = emptyLocks();
+  let lastWatcherSignature = "";
   try {
     if (fs.existsSync(lockFile)) {
       const parsed = JSON.parse(fs.readFileSync(lockFile, "utf8"));
@@ -436,141 +463,129 @@ export function createAutoHandoffManager(config = {}) {
     candidate.backend = "";
   }
 
-  function validateCandidate(entry, candidate, text, initial = false) {
+  function validateCandidate(entry, candidate, match, fileInfo) {
     candidate.canApprove = false;
     candidate.waitingKind = "";
-    const missing = REQUIRED_SECTIONS.filter(section => !text.includes(section));
-    if (missing.length > 0) {
-      candidate.status = "blocked";
-      candidate.reason = `HANDOFF.md 缺少 ${missing.length} 个必需小节`;
-      notify();
-      return;
-    }
-    let secretCount = 0;
-    try {
-      secretCount = previewPirtenRedaction({ input: text }).total;
-    } catch {
-      secretCount = 1;
-    }
-    if (secretCount > 0) {
-      candidate.status = "blocked";
-      candidate.reason = "交接文件疑似含敏感凭据，已停止自动交接";
-      setAction("blocked", "交接文件疑似含敏感凭据，未启动任何进程");
-      notify();
-      return;
-    }
-    const match = matchingSession(entry.project);
     if (match?.ambiguous) {
       clearSession(candidate);
       candidate.status = "blocked";
       candidate.reason = "同一项目存在多个近期会话，无法安全确定原会话";
-    } else if (match?.running) {
-      attachSession(candidate, match);
-      candidate.status = "waiting";
-      candidate.waitingKind = "running";
-      candidate.reason = "已识别原会话，但本轮请求仍在运行；等响应结束后再评估交接";
-    } else if (match?.archivedOnly) {
+      notify();
+      return;
+    }
+    if (match?.archivedOnly) {
       clearSession(candidate);
       candidate.status = "waiting";
       candidate.waitingKind = "unmatched";
       candidate.reason = `同项目有 ${match.count} 个会话已归档，不参与自动交接；请保留未归档的当前会话`;
-    } else if (!match) {
+      notify();
+      return;
+    }
+    if (!match) {
       clearSession(candidate);
       candidate.status = "waiting";
       candidate.waitingKind = "unmatched";
       candidate.reason = "未找到同项目、属于监控范围的 Codex 会话";
-    } else if (!match.status.isWarnHandoff && !match.status.isDangerLimit) {
-      attachSession(candidate, match);
+      notify();
+      return;
+    }
+    attachSession(candidate, match);
+    const previousLock = locks.sessions[candidate.sessionId];
+    if (previousLock) {
+      if (previousLock.status === "starting") {
+        if (candidate.status !== "starting") {
+          candidate.status = "starting";
+          candidate.reason = "该原会话正在交接中（先催写 HANDOFF.md，再创建新会话），不会重复启动";
+        }
+      } else if (previousLock.status === "launched") {
+        candidate.status = "launched";
+        candidate.reason = "该原会话已发起交接，不会重复启动";
+      } else {
+        candidate.status = "failed";
+        candidate.reason = "该原会话上次交接未完成，不会自动重试" + (previousLock.error ? `：${previousLock.error}` : "");
+      }
+      notify();
+      return;
+    }
+    if (match.running) {
+      candidate.status = "waiting";
+      candidate.waitingKind = "running";
+      candidate.reason = "已识别原会话，但本轮请求仍在运行；等响应结束后再评估交接";
+      notify();
+      return;
+    }
+    if (!match.status.isWarnHandoff && !match.status.isDangerLimit) {
       candidate.status = "waiting";
       candidate.waitingKind = "threshold";
       candidate.reason = "已识别原会话，但尚未达到交接预警线（56 条目 / 67 次调用 / 180K 上下文任一）";
+      notify();
+      return;
+    }
+
+    const profileError = validateProfile(candidate.profile);
+    const deps = dependencies();
+    const backend = candidate.backend;
+    if (locksCorrupt) {
+      candidate.status = "blocked";
+      candidate.reason = "交接锁文件损坏，为避免重复启动已停止执行";
+    } else if (profileError) {
+      candidate.status = "blocked";
+      candidate.reason = "无法确认原 Codex 会话的沙箱与审批权限";
+    } else if (backend !== "desktop") {
+      candidate.status = "blocked";
+      candidate.reason = candidate.profile?.approval !== "never"
+        ? "当前会话需要人工审批，无法自动发送催写指令；请手动复制催写指令并生成 HANDOFF.md"
+        : "当前启动方式为 Windows Terminal，无法自动发送催写指令；请改回桌面接口或手动复制催写指令";
+    } else if (!deps.codexPath) {
+      candidate.status = "blocked";
+      candidate.reason = "未找到 Codex，请在设置中指定桌面版随附的 codex.exe";
+    } else if (fileInfo?.readable && sensitiveCredentialCount(fileInfo.text) > 0) {
+      candidate.status = "blocked";
+      candidate.reason = "当前 HANDOFF.md 疑似含敏感凭据，请先清理后再交接";
+      setAction("blocked", "当前 HANDOFF.md 疑似含敏感凭据，未启动任何进程");
     } else {
-      attachSession(candidate, match);
-      const previousLock = locks.sessions[candidate.sessionId];
-      const profileError = validateProfile(candidate.profile);
-      const deps = dependencies();
-      const backend = candidate.backend;
-      if (previousLock && ["starting", "launched"].includes(previousLock.status)) {
-        candidate.status = previousLock.status === "starting" ? "starting" : "launched";
-        candidate.reason = "该原会话已有交接执行锁，不会重复启动";
-      } else if (locksCorrupt) {
-        candidate.status = "blocked";
-        candidate.reason = "交接锁文件损坏，为避免重复启动已停止执行";
-      } else if (profileError) {
-        candidate.status = "blocked";
-        candidate.reason = "无法确认原 Codex 会话的沙箱与审批权限";
-      } else if (!deps.codexPath || (backend === "terminal" && !deps.wtPath)) {
-        candidate.status = "blocked";
-        candidate.reason = !deps.codexPath ? "未找到 Codex，请在设置中指定桌面版随附的 codex.exe" : "该会话需要交互审批，但未找到 Windows Terminal 回退入口";
-      } else {
-        candidate.status = "ready";
-        const route = backend === "desktop" ? "Codex 桌面同协议接口" : "Windows Terminal 新标签页";
-        candidate.reason = candidate.isNew ? `校验通过，将通过${route}交接` : `已有交接文件可预演或手动确认（${route}）；全自动不会补跑旧文件`;
-        candidate.canApprove = options.autoHandoffMode === "semi";
-      }
+      candidate.status = "ready";
+      candidate.canApprove = options.autoHandoffMode === "semi";
+      candidate.reason = "校验通过：将先向原会话发送催写 HANDOFF.md 指令，等本轮结束并校验新文件后，再创建新会话续接";
     }
     notify();
-    if (candidate.status === "ready" && options.autoHandoffMode === "auto" && candidate.isNew && !initial) {
+    if (candidate.status === "ready" && options.autoHandoffMode === "auto" && !locksCorrupt) {
       track(executeCandidate(entry, candidate, true));
     }
   }
 
   function scanProject(entry, initial = false) {
-    const file = path.join(entry.project, "HANDOFF.md");
-    let text;
-    let stat;
-    try {
-      stat = fs.statSync(file);
-      if (!stat.isFile() || stat.size < 40 || stat.size > MAX_HANDOFF_BYTES) throw new Error("size");
-      text = fs.readFileSync(file, "utf8");
-    } catch {
-      if (entry.candidate) {
-        entry.candidate.status = "waiting";
-        entry.candidate.reason = "等待有效 HANDOFF.md（40～200000 字节）";
-        entry.candidate.canApprove = false;
-      }
-      notify();
-      return;
+    const match = matchingSession(entry.project);
+    const sessionId = match?.session?.id || "";
+    const id = crypto.createHash("sha256").update(entry.project + "\0" + (sessionId || "no-session")).digest("hex").slice(0, 24);
+    if (!entry.candidate || entry.candidate.id !== id) {
+      entry.candidate = {
+        id,
+        project: entry.project,
+        file: path.join(entry.project, "HANDOFF.md"),
+        observedAt: clock(),
+        isNew: false,
+        status: "checking",
+        reason: "正在检查原会话与交接条件",
+        canApprove: false
+      };
     }
-    const hash = crypto.createHash("sha256").update(text).digest("hex");
-    if (entry.candidate?.hash === hash) {
-      if (!["starting", "launched", "failed"].includes(entry.candidate.status)) {
-        validateCandidate(entry, entry.candidate, text, initial);
-      } else {
-        notify();
-      }
-      return;
-    }
-    const candidate = {
-      id: crypto.createHash("sha256").update(entry.project + "\0" + hash).digest("hex").slice(0, 24),
-      project: entry.project,
-      file,
-      hash,
-      mtime: stat.mtimeMs,
-      observedAt: clock(),
-      isNew: !initial,
-      status: "checking",
-      reason: "正在校验交接文件",
-      canApprove: false
-    };
-    entry.candidate = candidate;
-    validateCandidate(entry, candidate, text, initial);
+    const candidate = entry.candidate;
+    candidate.observedAt = clock();
+    const fileInfo = inspectHandoffFile(candidate.file);
+    candidate.hash = fileInfo.readable ? fileInfo.hash : "";
+    candidate.mtime = fileInfo.mtimeMs || 0;
+    validateCandidate(entry, candidate, match, fileInfo);
   }
 
   async function executeCandidate(entry, candidate, automatic) {
     const mode = normalizeAutoHandoffMode(options.autoHandoffMode);
-    if (mode === "preview" || (automatic && (mode !== "auto" || !candidate.isNew)) || (!automatic && mode === "preview")) return false;
+    if (mode === "preview" || (automatic && mode !== "auto")) return false;
     if (candidate.status !== "ready") return false;
     const previousLock = locks.sessions[candidate.sessionId];
-    if (previousLock && ["starting", "launched"].includes(previousLock.status)) return false;
+    if (previousLock) return false;
     if (locksCorrupt) return false;
     try {
-      const current = fs.readFileSync(candidate.file, "utf8");
-      const currentHash = crypto.createHash("sha256").update(current).digest("hex");
-      if (currentHash !== candidate.hash) {
-        scanProject(entry, false);
-        return false;
-      }
       const match = matchingSession(entry.project);
       const stillWarned = match && !match.ambiguous && !match.running && (match.status.isWarnHandoff || match.status.isDangerLimit);
       if (!stillWarned || match.session.id !== candidate.sessionId) {
@@ -593,47 +608,60 @@ export function createAutoHandoffManager(config = {}) {
       }
       candidate.profile = match.profile;
       const command = buildAutoHandoffCommand(candidate, dependencies());
+      if (command.backend !== "desktop") throw new Error("当前会话需要人工审批或启动方式为终端，无法自动发送催写指令");
       candidate.backend = command.backend;
-      locks.sessions[candidate.sessionId] = { candidateId: candidate.id, status: "starting", at: clock(), backend: command.backend };
+      locks.sessions[candidate.sessionId] = {
+        candidateId: candidate.id, status: "starting", at: clock(), backend: command.backend,
+        oldThreadId: command.oldThreadId
+      };
       saveLocks();
       candidate.status = "starting";
       candidate.canApprove = false;
-      candidate.reason = command.backend === "desktop" ? "正在通过 Codex app-server 创建新会话并发送首条交接任务" : "正在请求 Windows Terminal 打开新标签页";
-      setAction("starting", command.backend === "desktop" ? "正在连接 Codex 桌面同协议接口，尚未确认新会话已经运行" : "正在请求打开新标签页，尚未确认新会话已经运行");
+      candidate.reason = HANDOFF_PROGRESS.starting;
+      setAction("starting", "正在向原会话发送催写 HANDOFF.md 指令，尚未创建新会话");
       notify();
-      const launchResult = await executor(command);
-      locks.sessions[candidate.sessionId] = { candidateId: candidate.id, status: "launched", at: clock(), backend: command.backend };
+      const onProgress = (stage) => {
+        const message = HANDOFF_PROGRESS[stage];
+        if (!message) return;
+        candidate.reason = message;
+        setAction("starting", message);
+        notify();
+      };
+      const launchResult = await executor(command, onProgress);
+      locks.sessions[candidate.sessionId] = {
+        candidateId: candidate.id, status: "launched", at: clock(), backend: command.backend,
+        oldThreadId: command.oldThreadId, newThreadId: launchResult?.threadId || ""
+      };
       saveLocks();
       candidate.status = "launched";
-      candidate.reason = launchResult?.uncertain
-        ? "桌面接口结果不完全明确，已按可能创建处理并阻止重试；请到 Codex 桌面端核对"
-        : command.backend === "desktop"
-          ? "已创建新 Codex 会话并发送首条交接任务，已请求桌面端打开，待核对"
-          : "已请求 Windows Terminal 打开新标签页，待核对新会话是否读取 HANDOFF.md";
       candidate.isNew = false;
+      candidate.reason = launchResult?.uncertain
+        ? "交接过程结果不完全明确，已按可能已创建处理并阻止重试；请到 Codex 桌面端核对"
+        : "已先向原会话发送催写并校验新的 HANDOFF.md，再创建新会话发送续接任务，待核对";
       setAction("launched", launchResult?.uncertain
-        ? "桌面接口结果不完全明确，已阻止重复发送，请人工核对"
-        : command.backend === "desktop" ? "已通过 Codex 接口发送交接任务，待核对；不会自动重复发送" : "已请求打开新标签页，待核对；不会自动重复发送");
+        ? "交接结果不完全明确，已阻止重复发送，请人工核对"
+        : "已先催写 HANDOFF.md 再创建新会话续接，待核对；不会自动重复发送");
       notify();
       return true;
     } catch (error) {
+      const message = String(error?.message || "unknown").replace(/[\r\n]+/g, " ").slice(0, 180);
       if (candidate.sessionId) {
-        locks.sessions[candidate.sessionId] = { candidateId: candidate.id, status: "failed", at: clock() };
+        locks.sessions[candidate.sessionId] = {
+          candidateId: candidate.id, status: "failed", at: clock(), backend: candidate.backend,
+          oldThreadId: candidate.clientSessionId || "", error: message
+        };
         try { saveLocks(); } catch { /* 保留内存失败状态 */ }
       }
       candidate.status = "failed";
       candidate.canApprove = false;
-      candidate.reason = candidate.backend === "desktop"
-        ? "桌面接口启动失败，未自动重试；请检查 Codex、项目目录与权限配置"
-        : "终端交接启动失败，未自动重试；请检查 CLI、项目目录与权限配置";
-      setAction("failed", "启动失败，未自动重试：" + String(error?.message || "unknown").slice(0, 120));
+      candidate.reason = `交接失败，未自动重试：${message}`;
+      setAction("failed", "交接失败，未自动重试：" + message.slice(0, 120));
       notify();
       return false;
     }
   }
 
   function configure(rawOptions = {}, nextState = state) {
-    const previousMode = normalizeAutoHandoffMode(options.autoHandoffMode);
     options = rawOptions || {};
     const nextMode = normalizeAutoHandoffMode(options.autoHandoffMode);
     state = nextState || { sessions: {}, rawToRoot: {} };
@@ -642,6 +670,13 @@ export function createAutoHandoffManager(config = {}) {
       const project = safeProject(rawProject);
       if (project) selected.set(project, true);
     }
+    const hadWatchers = watchers.size > 0;
+    const signature = JSON.stringify({
+      mode: nextMode,
+      backend: normalizeAutoHandoffBackend(options.autoHandoffBackend),
+      projects: [...selected.keys()],
+      codexPath: options.autoHandoffCodexPath || ""
+    });
     for (const [project, entry] of watchers) {
       if (selected.has(project)) continue;
       clearTimeout(entry.timer);
@@ -668,14 +703,11 @@ export function createAutoHandoffManager(config = {}) {
         setAction("watch-error", "无法监听项目目录；仅保留定时扫描");
       }
     }
-    for (const entry of watchers.values()) {
-      if (nextMode === "auto" && previousMode !== "auto" && entry.candidate) {
-        // 切到全自动的那一刻建立新基线：此前在预演/半自动下出现的文件不补跑。
-        entry.candidate.isNew = false;
-      }
-      if (!entry.candidate) continue;
-      entry.candidate.canApprove = entry.candidate.status === "ready" && options.autoHandoffMode === "semi";
+    if (hadWatchers && signature !== lastWatcherSignature) {
+      // 模式、启动方式或白名单发生变化时立即重新评估，不等 30 秒定时器。
+      for (const entry of watchers.values()) scanProject(entry, false);
     }
+    lastWatcherSignature = signature;
     const approval = typeof options.autoHandoffApproveId === "string" ? options.autoHandoffApproveId.trim() : "";
     if (approval && !consumedApprovals.has(approval)) {
       consumedApprovals.add(approval);

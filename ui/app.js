@@ -1261,12 +1261,12 @@
       button.textContent = confirming ? "确认全自动" : modeLabels[buttonMode];
     });
     const help = {
-      preview: "只检查和展示计划，绝不启动新会话。已有 HANDOFF 也只用于预演或半自动确认。",
-      semi: "识别候选后，每个候选都需要二次点击确认；同一旧会话最多请求打开一次。",
-      auto: "仅处理启用后新写入或内容发生变化的合格 HANDOFF；不会补跑旧文件，同一旧会话最多一次。"
+      preview: "只检查和展示计划，绝不发送催写指令或创建新会话。",
+      semi: "识别预警会话后，点击并二次确认：先向原会话发送催写 HANDOFF.md 指令，校验新文件后再创建新会话续接；同一旧会话最多一次。",
+      auto: "达到预警线且响应结束后，自动先催写并校验 HANDOFF.md，再创建新会话发送续接任务；同一旧会话最多一次。"
     };
     el("autoHandoffModeHelp").textContent = pendingHandoffConfirmation === "mode:auto"
-      ? "再次点击“确认全自动”才会保存。执行前仍会校验项目、会话、五小节、敏感凭据和原会话权限。"
+      ? "再次点击“确认全自动”才会保存。执行时会先向原会话发送催写指令，等本轮结束并校验新的 HANDOFF.md 后才创建新会话。"
       : help[mode];
 
     const deps = handoff.dependencies || {};
@@ -1282,7 +1282,7 @@
         : { ok: deps.codexFound, text: deps.codexFound ? "Codex CLI 已找到" : "未找到 Codex CLI", path: deps.codexPath },
       needsTerminal
         ? { ok: deps.terminalFound, text: deps.terminalFound ? "Windows Terminal 回退已就绪" : "需要 Windows Terminal，但未找到", path: deps.terminalPath }
-        : { ok: true, text: "无需 Windows Terminal；需要人工审批时才回退" },
+        : { ok: true, text: "无需 Windows Terminal；仅桌面同协议接口可执行两段式交接" },
       { ok: true, text: "仅限 Pirten 预警会话" },
       { ok: !handoff.locksCorrupt, text: handoff.locksCorrupt ? "防重复锁文件异常，已阻止执行" : "同会话防重复锁已启用" }
     ];
@@ -1299,10 +1299,10 @@
     if (projects.length === 0) {
       const empty = document.createElement("div");
       empty.className = "auto-handoff-empty";
-      empty.textContent = "尚未监听项目。点击“项目与启动设置”，每行填写一个项目绝对路径；留空时不会扫描任何 HANDOFF。";
+      empty.textContent = "尚未监听项目。点击“项目与启动设置”，每行填写一个项目绝对路径；留空时不会监听任何项目。";
       list.appendChild(empty);
     }
-    const statusLabels = { none: "等待文件", waiting: "未达预警", ready: "可以交接", starting: "正在创建", launching: "正在创建", launched: "已请求交接", failed: "启动失败", blocked: "已阻止" };
+    const statusLabels = { none: "等待文件", waiting: "未达预警", ready: "可以交接", starting: "正在交接", launching: "正在交接", launched: "已请求交接", failed: "交接失败", blocked: "已阻止" };
     for (const project of projects) {
       const candidate = project.candidate;
       const row = document.createElement("div");
@@ -1344,7 +1344,7 @@
         approve.setAttribute("data-approve-handoff", candidate.id);
         const confirming = pendingHandoffConfirmation === "approve:" + candidate.id;
         const desktop = candidate.backend !== "terminal";
-        approve.textContent = confirming ? (desktop ? "再次确认创建" : "再次确认打开") : (desktop ? "创建新会话" : "打开新标签页");
+        approve.textContent = confirming ? (desktop ? "再次确认交接" : "再次确认打开") : (desktop ? "开始交接" : "打开新标签页");
         approve.disabled = handoffActionSaving;
         side.appendChild(approve);
       }

@@ -10,11 +10,12 @@ import {
 import {
   createAutoHandoffManager, findCodexExecutable, buildWindowsTerminalHandoffCommand,
   buildCodexDesktopHandoffCommand, buildAutoHandoffCommand, launchCodexDesktopHandoff,
-  normalizeAutoHandoffMode, normalizeAutoHandoffBackend, HANDOFF_RESUME_MESSAGE
+  normalizeAutoHandoffMode, normalizeAutoHandoffBackend, HANDOFF_RESUME_MESSAGE, HANDOFF_WRITE_MESSAGE
 } from "../src/auto-handoff.mjs";
 import { createPirtenHooksRuntime } from "../pirten.hooks.mjs";
 
 const HANDOFF = `# 当前总目标与验收标准\n完成交接测试。\n# 已完成改动清单\n已修改测试文件。\n# 已运行验证与真实结果\n测试通过。\n# 未完成事项与下一步第一条指令\n继续下一步。\n# 关键约束与已排雷结论\n不得执行真实终端。\n`;
+const SESSION_ID = "11111111-1111-4111-8111-111111111111";
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pirten-auto-handoff-"));
@@ -37,17 +38,17 @@ function fixture(t) {
   const state = createInitialState(now);
   const request = recordGatewayRequest(state,
     { model: "pirten/gpt-6.3-astra", input: "完成自动交接隔离测试" },
-    { session: "session-1", provider: "pirten" }, {}, now);
+    { session: SESSION_ID, provider: "pirten" }, {}, now);
   recordGatewayResponse(state, { output: [{ type: "message", role: "assistant", content: "已写好交接文件" }] },
-    { session: "session-1", provider: "pirten", status: 200 }, {}, now + 1000, request.requestId);
-  const session = state.sessions["session-1"];
+    { session: SESSION_ID, provider: "pirten", status: 200 }, {}, now + 1000, request.requestId);
+  const session = state.sessions[SESSION_ID];
   session.totalCalls = 67;
   session.strictTurns = 56;
   session.countSource = "client_history";
   const day = path.join(codexHome, "sessions", "2027", "01", "01");
   fs.mkdirSync(day, { recursive: true });
-  fs.writeFileSync(path.join(day, "rollout-test-session-1.jsonl"), [
-    JSON.stringify({ type: "session_meta", payload: { id: "session-1", cwd: project } }),
+  fs.writeFileSync(path.join(day, `rollout-test-${SESSION_ID}.jsonl`), [
+    JSON.stringify({ type: "session_meta", payload: { id: SESSION_ID, cwd: project } }),
     JSON.stringify({ type: "turn_context", payload: { cwd: project, model: "pirten/gpt-6.3-astra", sandbox_policy: { type: "workspace-write" }, approval_policy: "never", effort: "high" } })
   ].join("\n"));
   const options = normalizeOptions({
@@ -128,32 +129,29 @@ test("重启后遗留的半自动确认自动失效，必须在新运行中重�
   assert.equal(calls.length, 1, "当前运行中确认后只执行一次");
 });
 
-test("全自动不补跑启用前旧文件，只执行新内容并保留原会话权限参数", async t => {
+test("全自动对已达到预警的空闲会话自动发起两段式交接，同一旧会话只执行一次", async t => {
   const f = fixture(t);
   const calls = [];
   const manager = managerFor(f, calls);
   t.after(() => manager.dispose());
   manager.configure({ ...f.options, autoHandoffMode: "auto" }, f.state);
   await manager.drain();
-  assert.equal(manager.getView().projects[0].candidate.isNew, false);
-  assert.equal(calls.length, 0, "旧 HANDOFF 不得自动补跑");
-
-  fs.writeFileSync(path.join(f.project, "HANDOFF.md"), HANDOFF + "新的验证记录。\n");
-  manager.tick(f.state);
-  await manager.drain();
   assert.equal(calls.length, 1, JSON.stringify(manager.getView()));
   const command = calls[0];
   assert.equal(command.backend, "desktop");
   assert.equal(command.codexPath, f.codexPath);
   assert.equal(command.project, f.project);
+  assert.equal(command.oldThreadId, SESSION_ID);
+  assert.equal(command.nudgePrompt, HANDOFF_WRITE_MESSAGE);
+  assert.match(command.nudgePrompt, /当前会话已达到建议交接条件/);
+  assert.match(command.nudgePrompt, /写完 `HANDOFF\.md` 后请立即停下/);
+  assert.equal(command.prompt, HANDOFF_RESUME_MESSAGE);
   assert.equal(command.sandbox, "workspace-write");
   assert.equal(command.approval, "never");
   assert.equal(command.effort, "high");
-  assert.equal(command.prompt, HANDOFF_RESUME_MESSAGE);
-  fs.writeFileSync(path.join(f.project, "HANDOFF.md"), HANDOFF + "第三次写入也不应重复打开。\n");
   manager.tick(f.state);
   await manager.drain();
-  assert.equal(calls.length, 1, "同一旧会话即使再次改写 HANDOFF 也不能重复启动");
+  assert.equal(calls.length, 1, "同一旧会话不得重复发送催写或重复创建新会话");
 });
 
 test("文件不变也会随原会话达到预警而更新候选，执行前状态变化会取消", async t => {
@@ -188,7 +186,7 @@ test("同项目运行中的会话应显示运行中并保留会话身份，响�
   let candidate = manager.getView().projects[0].candidate;
   assert.equal(candidate.status, "waiting");
   assert.equal(candidate.waitingKind, "running");
-  assert.equal(candidate.sessionShortId, "session-1");
+  assert.equal(candidate.sessionShortId, "111111…1111");
   assert.ok(candidate.profile);
   assert.match(candidate.reason, /运行/);
   assert.equal(calls.length, 0, "运行中不得执行交接");
@@ -247,25 +245,26 @@ test("请求进入与响应结束都会立即触发自动交接重新评估", as
   assert.equal(ticks, 2, "响应结束应再次触发自动交接评估");
 });
 
-test("预演期间出现的文件在切换全自动时成为旧基线，不补跑", async t => {
+test("从预演切到全自动时，空闲预警会话立即发起一次两段式交接", async t => {
   const f = fixture(t);
   const calls = [];
   const manager = managerFor(f, calls);
   t.after(() => manager.dispose());
   manager.configure(f.options, f.state);
+  const previewCandidate = manager.getView().projects[0].candidate;
+  assert.equal(previewCandidate.status, "ready");
+  assert.match(previewCandidate.reason, /先向原会话发送催写/);
+  assert.equal(calls.length, 0, "仅预演绝不发送催写指令或新建会话");
   fs.writeFileSync(path.join(f.project, "HANDOFF.md"), HANDOFF + "预演期间新增。\n");
   manager.tick(f.state);
   await manager.drain();
-  assert.equal(manager.getView().projects[0].candidate.isNew, true);
   assert.equal(calls.length, 0);
   manager.configure({ ...f.options, autoHandoffMode: "auto" }, f.state);
-  manager.tick(f.state);
   await manager.drain();
-  assert.equal(calls.length, 0);
-  fs.writeFileSync(path.join(f.project, "HANDOFF.md"), HANDOFF + "全自动启用后新增。\n");
-  manager.tick(f.state);
-  await manager.drain();
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 1, "切换全自动后应立即为该空闲预警会话发起两段式交接");
+  assert.equal(calls[0].oldThreadId, SESSION_ID);
+  assert.equal(calls[0].nudgePrompt, HANDOFF_WRITE_MESSAGE);
+  assert.equal(calls[0].prompt, HANDOFF_RESUME_MESSAGE);
 });
 
 test("交接说明里的 pass=false 布尔标记不会被误判为敏感凭据", async t => {
@@ -279,6 +278,23 @@ test("交接说明里的 pass=false 布尔标记不会被误判为敏感凭据",
   assert.equal(candidate.status, "ready", JSON.stringify(candidate));
   assert.equal(candidate.canApprove, true);
   assert.doesNotMatch(candidate.reason, /敏感凭据/);
+  assert.equal(calls.length, 0);
+});
+
+test("需要人工审批的会话不会自动发送催写指令", async t => {
+  const f = fixture(t);
+  const rollout = path.join(f.codexHome, "sessions", "2027", "01", "01", `rollout-test-${SESSION_ID}.jsonl`);
+  fs.appendFileSync(rollout, "\n" + JSON.stringify({ type: "turn_context", payload: {
+    cwd: f.project, model: "pirten/gpt-6.3-astra", sandbox_policy: { type: "workspace-write" }, approval_policy: "on-request", effort: "high"
+  } }));
+  const calls = [];
+  const manager = managerFor(f, calls);
+  t.after(() => manager.dispose());
+  manager.configure({ ...f.options, autoHandoffMode: "auto" }, f.state);
+  await manager.drain();
+  const candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "blocked");
+  assert.match(candidate.reason, /人工审批/);
   assert.equal(calls.length, 0);
 });
 
@@ -310,12 +326,14 @@ test("命令构建拒绝缺失权限上下文，且参数不经过 shell", t => 
 
 test("桌面接口为默认后端，完整继承权限；交互审批自动回退终端", t => {
   const f = fixture(t);
-  const base = { id: "candidate-1", project: f.project, provider: "pirten", model: "gpt-6.3-astra", profile: {
+  const base = { id: "candidate-1", project: f.project, provider: "pirten", model: "gpt-6.3-astra", clientSessionId: SESSION_ID, profile: {
     model: "pirten/gpt-6.3-astra", cwd: f.project, sandbox: "danger-full-access", approval: "never", effort: "ultra"
   } };
   const deps = { backend: "desktop", codexPath: f.codexPath, wtPath: f.wtPath, rootDir: f.root, nodePath: process.execPath };
   const desktop = buildCodexDesktopHandoffCommand(base, deps);
   assert.equal(desktop.backend, "desktop");
+  assert.equal(desktop.oldThreadId, SESSION_ID);
+  assert.equal(desktop.nudgePrompt, HANDOFF_WRITE_MESSAGE);
   assert.equal(desktop.sandbox, "danger-full-access");
   assert.equal(desktop.approval, "never");
   assert.equal(desktop.effort, "ultra");
@@ -332,7 +350,7 @@ test("桌面接口为默认后端，完整继承权限；交互审批自动回�
 
 test("桌面启动握手：明确启动才报成功，未知退出按可能创建处理，明确失败才抛错", async t => {
   const f = fixture(t);
-  const candidate = { id: "candidate-launch", project: f.project, provider: "pirten", model: "gpt-6.3-astra", profile: {
+  const candidate = { id: "candidate-launch", project: f.project, provider: "pirten", model: "gpt-6.3-astra", clientSessionId: SESSION_ID, profile: {
     model: "pirten/gpt-6.3-astra", cwd: f.project, sandbox: "workspace-write", approval: "never", effort: "high"
   } };
   const command = buildCodexDesktopHandoffCommand(candidate, {
@@ -384,6 +402,47 @@ test("桌面后端不依赖 Windows Terminal，半自动仍只执行一次", asy
   await manager.drain();
   assert.equal(calls.length, 1);
   assert.equal(calls[0].backend, "desktop");
+});
+
+test("两段式交接进度会实时反映在候选状态中，完成后才标记已请求交接", async t => {
+  const f = fixture(t);
+  const calls = [];
+  let progress = null;
+  let finish = null;
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => f.now + 5000, home: f.home, codexHome: f.codexHome,
+    env: { LOCALAPPDATA: f.localAppData, PATH: "" },
+    executor: (command, onProgress) => {
+      calls.push(command);
+      progress = onProgress;
+      return new Promise(resolve => { finish = () => resolve({ accepted: true, threadId: "22222222-2222-4222-8222-222222222222" }); });
+    }
+  });
+  t.after(() => manager.dispose());
+  manager.configure({ ...f.options, autoHandoffMode: "semi" }, f.state);
+  const candidate = manager.getView().projects[0].candidate;
+  manager.configure({ ...f.options, autoHandoffMode: "semi",
+    autoHandoffApproveId: `${manager.getView().runId}:${candidate.id}` }, f.state);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 1);
+  assert.equal(typeof progress, "function");
+  assert.equal(manager.getView().projects[0].candidate.status, "starting");
+  assert.match(manager.getView().projects[0].candidate.reason, /正在准备向原会话发送催写/);
+  progress("nudge-started");
+  assert.match(manager.getView().projects[0].candidate.reason, /已向原会话发送催写 HANDOFF\.md 指令，等待本轮完成/);
+  f.session.inFlightCount = 1;
+  manager.tick(f.state);
+  assert.equal(manager.getView().projects[0].candidate.status, "starting", "催写轮次进行中仍应显示交接进度");
+  assert.match(manager.getView().projects[0].candidate.reason, /等待本轮完成/);
+  progress("handoff-validated");
+  assert.match(manager.getView().projects[0].candidate.reason, /校验通过，正在创建新会话/);
+  finish();
+  await manager.drain();
+  const done = manager.getView().projects[0].candidate;
+  assert.equal(done.status, "launched");
+  assert.match(done.reason, /先向原会话发送催写并校验新的 HANDOFF\.md/);
+  assert.equal(calls[0].nudgePrompt, HANDOFF_WRITE_MESSAGE);
+  assert.equal(calls[0].prompt, HANDOFF_RESUME_MESSAGE);
 });
 
 test("运行时 options 通道即时写快照，持久化统计不包含 HANDOFF 正文", async t => {
