@@ -508,9 +508,58 @@ test("Orca 请求在启动前校验请求 ID 与 Orca 会话 ID", t => {
   const f = orcaFixture(t);
   assert.throws(() => normalizeOrcaHandoffRequest({ ...f.request, orcaSessionId: "bad" }), /Orca 原会话 ID 无效/);
   assert.throws(() => normalizeOrcaHandoffRequest({ ...f.request, oldThreadId: "bad" }), /原会话 ID 无效/);
-  const normalized = normalizeOrcaHandoffRequest(f.request);
+  const normalized = normalizeOrcaHandoffRequest({ ...f.request, orcaTargetSurface: "chat" });
+  assert.equal(normalized.orcaTargetSurface, "chat", "orcaTargetSurface 必须透传不被白名单丢弃");
   assert.equal(normalized.backend, "orca");
   assert.equal(normalized.orcaSessionId, f.orcaSessionId);
   assert.equal(normalized.modality, "chat");
   assert.equal(normalizeOrcaHandoffRequest({ ...f.request, modality: "terminal" }).modality, "terminal");
+});
+
+
+test("Orca 套娃防护：剔除上一代交接 prompt、优先响应用户最新指令，并支持强制新建聊天 Chat", async t => {
+  const f = orcaFixture(t);
+  const rolloutDir = path.join(f.codexHome, "sessions", "2027", "01", "01");
+  const rolloutFile = path.join(rolloutDir, `rollout-2027-01-01T10-00-00-${OLD_THREAD_ID}.jsonl`);
+  const extra = [
+    JSON.stringify({ timestamp: "2027-01-01T10:3:00Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: `请立即接手原会话未完成的任务。原会话已中断且无法继续执行催写（原因：测试）。\n1. 先完整阅读交接上下文摘要文件：${f.project}\\HANDOFF-FALLBACK-prev.md（交接上下文摘要文件）。` }] } }),
+    JSON.stringify({ timestamp: "2027-01-01T10:4:00Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "$plan:plan 我感觉现在的rust端操作感觉很重，并不便捷，我应该怎么优化调节" }] } })
+  ].join("\n");
+  fs.appendFileSync(rolloutFile, "\n" + extra + "\n", "utf8");
+
+  const terminalHandle = "term_77777777-7777-4777-8777-777777777777";
+  const calls = [];
+  const runOrcaCli = async (_exe, args) => {
+    calls.push(args);
+    if (args[0] === "agent" && args[1] === "show") {
+      return { code: 0, json: { ok: true, result: { places: [{ kind: "terminal", state: "working", terminalHandle }] } } };
+    }
+    if (args[0] === "terminal" && args[1] === "send") {
+      return { code: 0, json: { ok: true, result: { stage: "interrupt_sent" } } };
+    }
+    if (args[0] === "agent" && args[1] === "launch") {
+      return {
+        code: 0,
+        json: { ok: true, result: { launch: { outcome: { kind: "structured", handle: `orca_session_id:${NEW_THREAD_ID}` }, prompt: { outcome: "journaled" } } } }
+      };
+    }
+    throw new Error("不应调用：" + args.join(" "));
+  };
+  const result = await runOrcaHandoff(
+    { ...f.request, nudgeFirst: false, modality: "terminal", orcaTargetSurface: "chat", totalCalls: 61 },
+    { runOrcaCli }
+  );
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const launch = calls.find(args => args[0] === "agent" && args[1] === "launch");
+  assert.equal(launch[launch.indexOf("--surface") + 1], "chat", "配置强制聊天时即使原会话是终端也应新建聊天");
+  const prompt = launch[launch.indexOf("--prompt") + 1];
+  assert.ok(!prompt.includes("请立即接手原会话未完成的任务"), "首句不再重复上一代机器人交接指令");
+  assert.ok(prompt.includes("最高优先级：我最后输入的最新要求"), "prompt 显式突出用户最后输入的要求");
+  assert.ok(prompt.includes("$plan:plan 我感觉现在的rust端操作感觉很重"), "prompt 直接携带用户最新的 $plan:plan 指令");
+
+  const contextFile = fs.readdirSync(f.project).find(name => name.startsWith("HANDOFF-FALLBACK-"));
+  const contextText = fs.readFileSync(path.join(f.project, contextFile), "utf8");
+  assert.ok(contextText.includes("修复剩余两个 P0 问题并补齐回归测试"), "最初真实人类任务不被上一代交接 prompt 覆盖");
+  assert.ok(!contextText.includes("HANDOFF-FALLBACK-prev.md"), "上一代交接 prompt 被从用户指令列表中剔除");
+  assert.ok(contextText.includes("用户最新一条真实指令") && contextText.includes("$plan:plan"), "上下文摘要单列最新真实指令");
 });

@@ -52,6 +52,7 @@
     autoHandoffProjects: [],
     autoHandoffCodexPath: "",
     autoHandoffOrcaPath: "",
+    autoHandoffOrcaSurface: "auto",
     autoHandoffApproveId: "",
     autoHandoffResetId: "",
     autoHandoffSessionLabels: {},
@@ -116,6 +117,8 @@
     opts.autoHandoffProjects = handoffProjects.map(item => String(item).trim()).filter(Boolean).slice(0, 16);
     opts.autoHandoffCodexPath = typeof opts.autoHandoffCodexPath === "string" ? opts.autoHandoffCodexPath.trim() : "";
     opts.autoHandoffOrcaPath = typeof opts.autoHandoffOrcaPath === "string" ? opts.autoHandoffOrcaPath.trim() : "";
+    const orcaSurface = String(opts.autoHandoffOrcaSurface || "auto").trim().toLowerCase();
+    opts.autoHandoffOrcaSurface = ["auto", "chat", "terminal"].includes(orcaSurface) ? orcaSurface : "auto";
     opts.autoHandoffApproveId = typeof opts.autoHandoffApproveId === "string" ? opts.autoHandoffApproveId.trim() : "";
     opts.autoHandoffResetId = typeof opts.autoHandoffResetId === "string" ? opts.autoHandoffResetId.trim() : "";
     const rawLabels = opts.autoHandoffSessionLabels;

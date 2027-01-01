@@ -29,6 +29,14 @@ function truncate(text, maxLength) {
   return value.slice(0, maxLength) + "\n…（已截断）";
 }
 
+function isPluginHandoffPrompt(value) {
+  const text = String(value || "");
+  if (!text) return false;
+  if (/^请立即接手原会话未完成的任务/.test(text) && text.includes("HANDOFF-FALLBACK-")) return true;
+  if (/请立即接手原会话未完成的任务/.test(text) && text.includes("交接上下文摘要文件")) return true;
+  return false;
+}
+
 function stripSystemWrappers(text) {
   let value = String(text || "");
   const blocks = [
@@ -44,6 +52,7 @@ function stripSystemWrappers(text) {
   if (!value) return "";
   if (/^<[^>]+>[\s\S]*<\/[^>]+>$/.test(value) && !/[\u4e00-\u9fa5]/.test(value)) return "";
   if (value.startsWith("当前会话已达到建议交接条件") && value.includes("HANDOFF.md") && value.includes("5 节")) return "";
+  if (isPluginHandoffPrompt(value)) return "";
   return value;
 }
 
@@ -135,7 +144,7 @@ function readTailText(file, maxBytes = MAX_ROLLOUT_TAIL_BYTES) {
 export function extractRolloutSummary(codexHome, threadId) {
   const file = findRolloutFile(codexHome, threadId);
   const result = {
-    rolloutFile: file, firstUserMessage: "", userMessages: [], assistantMessages: [],
+    rolloutFile: file, firstUserMessage: "", latestUserMessage: "", userMessages: [], assistantMessages: [],
     changedFiles: [], toolSummaries: [], lastTimestamp: ""
   };
   if (!file) return result;
@@ -167,6 +176,7 @@ export function extractRolloutSummary(codexHome, threadId) {
     }
   }
   result.firstUserMessage = users[0] || "";
+  result.latestUserMessage = users.length ? users[users.length - 1] : "";
   result.userMessages = users.slice(-6);
   result.assistantMessages = assistants.slice(-5);
   result.toolSummaries = tools.slice(-30);
@@ -211,10 +221,9 @@ export function writeFallbackContext(options = {}) {
     "## 一、最初任务目标（首条真实用户指令）",
     summary.firstUserMessage ? truncate(summary.firstUserMessage, 1500) : "（未在本地记录中提取到，请结合下方用户指令与 git 状态核对）",
     "",
-    "## 二、最近真实用户指令（由早到晚）",
-    summary.userMessages.length
-      ? summary.userMessages.map((m, i) => `${i + 1}. ${truncate(m, 1000)}`).join("\n\n")
-      : "（未提取到额外用户指令）",
+    summary.latestUserMessage
+      ? `## 二、用户最新一条真实指令（优先响应这条）\n\n${truncate(summary.latestUserMessage, 2000)}\n\n### 更早的真实用户指令（由早到晚，供参考）\n\n${summary.userMessages.slice(0, -1).length ? summary.userMessages.slice(0, -1).map((m, i) => `${i + 1}. ${truncate(m, 1000)}`).join("\n\n") : "（无更早用户指令）"}`
+      : `## 二、最近真实用户指令\n\n${summary.userMessages.length ? summary.userMessages.map((m, i) => `${i + 1}. ${truncate(m, 1000)}`).join("\n\n") : "（未提取到真实用户指令，请以代码与 git 状态为准）"}`,
     "",
     "## 三、最近助手回复与进展说明（由早到晚）",
     summary.assistantMessages.length
@@ -240,17 +249,56 @@ export function writeFallbackContext(options = {}) {
     throw new Error("兜底上下文疑似含敏感凭据，已停止写入");
   }
   atomicWriteText(contextFile, safeText);
-  return { contextFile, extracted: Boolean(summary.rolloutFile) };
+  return {
+    contextFile,
+    extracted: Boolean(summary.rolloutFile),
+    firstUserMessage: redactText(summary.firstUserMessage).slice(0, 2000),
+    latestUserMessage: redactText(summary.latestUserMessage).slice(0, 2000)
+  };
 }
 
-export function buildFallbackResumePrompt(contextFile, reason = "") {
-  const cleanReason = String(reason || "原会话达到上限或未能更新 HANDOFF.md").replace(/\s+/g, " ").slice(0, 160);
-  return [
-    `请立即接手原会话未完成的任务。原会话已中断且无法继续执行催写（原因：${cleanReason}），未能更新 HANDOFF.md。`,
-    "请按顺序完成以下步骤，然后直接继续干活，不要只输出计划就停下：",
-    `1. 先完整阅读交接上下文摘要文件：${contextFile}（包含原会话的任务目标、最近用户指令、助手最后进展、改动文件与工具命令记录，已脱敏）。`,
-    "2. 如果项目根目录存在 HANDOFF.md，也读一遍作为背景参考（注意它可能早于最近进展，不要当最新进度）。",
-    "3. 运行 git status 与 git diff --stat（非 git 仓库则直接检查相关文件），核对上下文摘要里提到的改动和验证结果，分清哪些已完成、哪些还没做完。",
-    "4. 接着原会话中断的地方继续完成剩余任务，不要重复已经完成的修改，也不要重做已通过且代码未变的测试。仅执行原任务授权范围内的工作，遇到需要用户确认的操作再停下说明。"
-  ].join("\n");
+export function buildFallbackResumePrompt(contextFile, reason = "", meta = {}) {
+  const cleanReason = String(reason || "原会话达到交接红线，已直接打断")
+    .replace(/\s+/g, " ").replace(/，?未能更新 HANDOFF\.md/g, "").slice(0, 140);
+  const project = String(meta.project || path.dirname(contextFile) || "当前项目").trim();
+  const projectName = path.basename(project) || project;
+  const shortId = String(meta.oldThreadId || path.basename(contextFile).replace(/^HANDOFF-FALLBACK-/, "").replace(/\.md$/, ""))
+    .replace(/[^a-zA-Z0-9]/g, "").slice(0, 8) || "next";
+  const latest = redactText(meta.latestUserMessage || "").trim();
+  const first = redactText(meta.firstUserMessage || "").trim();
+
+  // 首句按项目、用户最新真实指令与原会话短号定制，杜绝多次交接首句 100% 雷同被判“重复派发”。
+  let headline;
+  if (latest) {
+    const brief = latest.replace(/\s+/g, " ").slice(0, 120);
+    headline = `继续处理「${projectName}」项目：优先响应我最后提出的要求——${brief}`;
+  } else if (first) {
+    const brief = first.replace(/\s+/g, " ").slice(0, 120);
+    headline = `继续推进「${projectName}」项目的既定任务（${brief}）`;
+  } else {
+    headline = `继续推进「${projectName}」项目尚未完成的工作（接续自会话 ${shortId}）`;
+  }
+
+  const lines = [
+    `${headline}（原会话已中断：${cleanReason}）`,
+    ""
+  ];
+  if (latest && latest !== first) {
+    lines.push(
+      "【最高优先级：我最后输入的最新要求】",
+      `我最后输入的指令是：「${truncate(latest, 800)}」`,
+      "请先响应并完成这条最新要求（如果是方案咨询/规划问题，先给出清晰结论；如需改代码再按确认范围执行），不要忽略它去重复跑更早的旧任务。",
+      ""
+    );
+  } else if (latest) {
+    lines.push(`【本次任务目标】「${truncate(latest, 600)}」`, "");
+  }
+  lines.push(
+    "【上下文与接手步骤】",
+    `1. 先阅读交接上下文摘要：${contextFile}（内含原会话真实任务目标、最近人类指令、助手最后进展、改动文件与命令记录，已脱敏；已剔除历史交接指令本身）。`,
+    "2. 如果项目根目录存在 HANDOFF.md，也读一遍了解背景与验收约束（注意以最新对话与代码状态为准）。",
+    "3. 运行 git status 与 git diff --stat 核对工作区真实改动，分清哪些已完成、哪些尚未完成。",
+    "4. 结合上述上下文接着推进剩余工作，不重复已完成且验证通过的修改与测试。仅执行原任务授权范围内的工作，遇到需要我确认的操作请停下说明。"
+  );
+  return lines.join("\n").slice(0, 3800);
 }

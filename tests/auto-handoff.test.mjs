@@ -893,3 +893,83 @@ test("面板仅有一组三档控件，默认预演且危险动作需要二次�
   assert.equal(pkg.magpie.options.warnTurns, 56);
   assert.equal(pkg.magpie.options.maxCalls, 95);
 });
+
+
+test("仅工具条目达预警但请求尝试很少时不判红不打断（防热重载计数丢失误伤会话）", async t => {
+  const f = fixture(t);
+  f.session.totalCalls = 1;
+  f.session.strictTurns = 61;
+  f.session.inFlightCount = 1;
+  f.session.tokenSource = "usage";
+  f.session.inputTokens = 48000;
+  const calls = [];
+  const manager = managerFor(f, calls);
+  t.after(() => manager.dispose());
+  manager.configure({ ...f.options, autoHandoffMode: "auto" }, f.state);
+  await manager.drain();
+  assert.equal(calls.length, 0, "请求尝试只有 1 次时即使工具条目 61 也绝不打断");
+  assert.equal(manager.getView().projects[0].candidate.status, "waiting");
+
+  f.session.inputTokens = 190000;
+  f.session.tokenSource = "estimated";
+  f.session.inFlightCount = 0;
+  manager.tick(f.state);
+  await manager.drain();
+  assert.equal(calls.length, 0, "纯体积估算的上下文超 180K 也不触发自动打断");
+
+  f.session.tokenSource = "usage";
+  manager.tick(f.state);
+  await manager.drain();
+  assert.equal(calls.length, 1, "真实 usage 上下文超 180K 达红线立即打断交接");
+
+  const g = fixture(t);
+  g.session.totalCalls = 55;
+  g.session.strictTurns = 61;
+  g.session.inputTokens = 78000;
+  g.session.tokenSource = "estimated";
+  const calls2 = [];
+  const manager2 = managerFor(g, calls2);
+  t.after(() => manager2.dispose());
+  manager2.configure({ ...g.options, autoHandoffMode: "auto" }, g.state);
+  await manager2.drain();
+  assert.equal(calls2.length, 1, "请求尝试已达 55 且工具条目超线时辅助触发");
+});
+
+test("Orca 新会话类型支持跟随原会话或强制聊天 Chat", async t => {
+  const f = fixture(t);
+  const orcaPath = path.join(f.root, "bin", "orca.exe");
+  fs.writeFileSync(orcaPath, "synthetic");
+  const orcaSessionId = "33333333-3333-4333-8333-333333333333";
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => f.now + 5000, home: f.home, codexHome: f.codexHome,
+    env: { LOCALAPPDATA: f.localAppData, PATH: "" },
+    orcaSessionLookup: id => id === SESSION_ID ? { orcaSessionId, modality: "terminal" } : "",
+    executor: async () => ({ accepted: true })
+  });
+  t.after(() => manager.dispose());
+  const baseOpts = normalizeOptions({
+    ...f.options, autoHandoffMode: "preview", autoHandoffBackend: "orca", autoHandoffOrcaPath: orcaPath
+  });
+  manager.configure({ ...baseOpts, autoHandoffOrcaSurface: "auto" }, f.state);
+  await manager.drain();
+  let candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.orcaModality, "terminal");
+  assert.equal(candidate.orcaTargetSurface, "terminal", "auto 模式跟随原会话终端");
+  assert.match(candidate.reason, /新建终端代理（CLI）/);
+
+  manager.configure({ ...baseOpts, autoHandoffOrcaSurface: "chat" }, f.state);
+  await manager.drain();
+  candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.orcaModality, "terminal", "原会话模式记录保持终端");
+  assert.equal(candidate.orcaTargetSurface, "chat", "强制配置后新会话目标改为聊天");
+  assert.match(candidate.reason, /新建聊天（Chat）/);
+
+  const command = buildOrcaHandoffCommand({
+    id: candidate.id, project: f.project, clientSessionId: SESSION_ID, sessionId: SESSION_ID,
+    orcaSessionId, orcaModality: candidate.orcaModality, orcaTargetSurface: candidate.orcaTargetSurface,
+    sessionTitle: candidate.sessionTitle, totalCalls: candidate.totalCalls,
+    profile: { model: "pirten/gpt-6.3-astra", cwd: f.project, sandbox: "workspace-write", approval: "never", effort: "high" }
+  }, { backend: "orca", orcaPath, rootDir: f.root, nodePath: process.execPath });
+  assert.equal(command.modality, "terminal");
+  assert.equal(command.orcaTargetSurface, "chat");
+});

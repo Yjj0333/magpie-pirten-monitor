@@ -40,6 +40,7 @@ export const DEFAULT_OPTIONS = Object.freeze({
   autoHandoffProjects: [],
   autoHandoffCodexPath: "",
   autoHandoffOrcaPath: "",
+  autoHandoffOrcaSurface: "auto",
   autoHandoffApproveId: "",
   autoHandoffResetId: "",
   autoHandoffSessionLabels: {},
@@ -109,6 +110,8 @@ export function normalizeOptions(raw = {}) {
     autoHandoffProjects: autoHandoffProjects.map(item => String(item).trim()).filter(Boolean).slice(0, 16),
     autoHandoffCodexPath: typeof raw.autoHandoffCodexPath === "string" ? raw.autoHandoffCodexPath.trim() : "",
     autoHandoffOrcaPath: typeof raw.autoHandoffOrcaPath === "string" ? raw.autoHandoffOrcaPath.trim() : "",
+    autoHandoffOrcaSurface: ["auto", "chat", "terminal"].includes(String(raw.autoHandoffOrcaSurface || "auto").trim().toLowerCase())
+      ? String(raw.autoHandoffOrcaSurface || "auto").trim().toLowerCase() : "auto",
     autoHandoffApproveId: typeof raw.autoHandoffApproveId === "string" ? raw.autoHandoffApproveId.trim() : "",
     autoHandoffResetId: typeof raw.autoHandoffResetId === "string" ? raw.autoHandoffResetId.trim() : "",
     autoHandoffSessionLabels: normalizeSessionLabels(raw.autoHandoffSessionLabels),

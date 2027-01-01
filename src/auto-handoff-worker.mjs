@@ -80,7 +80,15 @@ function prepareLocalFallback(request, reason) {
       totalCalls: request.totalCalls,
       reason: fallbackReason
     });
-    return { contextFile: written.contextFile, prompt: buildFallbackResumePrompt(written.contextFile, fallbackReason) };
+    return {
+      contextFile: written.contextFile,
+      prompt: buildFallbackResumePrompt(written.contextFile, fallbackReason, {
+        project: request.project,
+        oldThreadId: request.oldThreadId,
+        latestUserMessage: written.latestUserMessage,
+        firstUserMessage: written.firstUserMessage
+      })
+    };
   } catch (error) {
     const rolloutFile = findRolloutFile(request.codexHome, request.oldThreadId);
     const prompt = [
@@ -465,6 +473,7 @@ export function normalizeOrcaHandoffRequest(raw = {}) {
   if (!nudgePrompt || nudgePrompt.length > 4000 || /[\0]/.test(nudgePrompt)) throw new Error("invalid-nudge-prompt");
   return {
     backend: "orca", modality, project, orcaPath, statusFile, oldThreadId, orcaSessionId, prompt, nudgePrompt,
+    orcaTargetSurface: raw.orcaTargetSurface === "chat" || raw.orcaTargetSurface === "terminal" ? raw.orcaTargetSurface : "",
     nudgeFirst: raw.nudgeFirst === true,
     codexHome: typeof raw.codexHome === "string" ? raw.codexHome.trim() : "",
     sessionTitle: typeof raw.sessionTitle === "string" ? raw.sessionTitle.slice(0, 160) : "",
@@ -758,9 +767,11 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
       }
     }
 
-    // 第三阶段：在 Orca 同项目新建同类代理并提交续接任务。
+    // 第三阶段：在 Orca 同项目按配置的目标模式新建代理并提交续接任务。
     stage = "resume";
-    const launchSurface = request.modality === "terminal" ? "terminal" : "chat";
+    const launchSurface = ["chat", "terminal"].includes(request.orcaTargetSurface)
+      ? request.orcaTargetSurface
+      : (request.modality === "terminal" ? "terminal" : "chat");
     const launch = await runCli(request.orcaPath, [
       "agent", "launch", "--agent", "codex",
       "--worktree", `path:${request.project}`,

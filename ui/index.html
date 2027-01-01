@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Pirten 开发者计划监控台</title>
-    <link rel="stylesheet" href="./styles.css?v=20270101q" />
+    <link rel="stylesheet" href="./styles.css?v=20270101r" />
   </head>
   <body>
     <main class="page-shell">
@@ -84,7 +84,15 @@
             <span class="field-label">Orca CLI 路径（可留空，自动识别 PATH、安装目录及注册表）</span>
             <input type="text" id="optAutoHandoffOrcaPath" class="field-input" placeholder="自动识别 resources\bin\orca.exe" />
           </label>
-          <p class="session-meta handoff-settings-note">修改后自动保存。默认策略：会话一旦达到红线（含正在运行、已达上游 100 次上限 HTTP 400）立即打断原会话，不等本轮完成，直接从本机最新 Codex 会话记录提取脱敏交接上下文，在 Orca（按原聊天/终端模式）或 Codex 桌面新建会话立即续接；不再需要原会话亲自重写 HANDOFF.md。</p>
+          <label class="field-group">
+            <span class="field-label">Orca 交接后新建会话类型（仅启动方式为 Orca 时生效）</span>
+            <select id="optAutoHandoffOrcaSurface" class="field-input">
+              <option value="auto">跟随原会话（原终端建终端，原聊天建聊天）</option>
+              <option value="chat">聊天 Chat 模式（Orca 左侧聊天代理，非终端）</option>
+              <option value="terminal">终端 CLI 模式（Codex 命令行终端）</option>
+            </select>
+          </label>
+          <p class="session-meta handoff-settings-note">修改后自动保存。默认策略：会话请求尝试达预警线（默认 67 次）或真实上下文达预警线时，即使本轮仍在运行也立即打断原会话，不等对话完成；直接从本机最新 Codex 会话记录提取脱敏摘要（自动剔除历史交接指令、优先执行你最后输入的真实指令）新建会话续接。仅工具调用条目多而请求次数未达线时不会误触发打断。</p>
         </div>
         <div class="checkbox-row">
           <label>
@@ -246,7 +254,7 @@
 
     <script src="_magpie/bridge.js"></script>
     <script src="./live-state.js"></script>
-    <script src="./shared-ui.js?v=20270101q"></script>
-    <script src="./app.js?v=20270101q"></script>
+    <script src="./shared-ui.js?v=20270101r"></script>
+    <script src="./app.js?v=20270101r"></script>
   </body>
 </html>

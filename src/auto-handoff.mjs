@@ -475,6 +475,8 @@ export function buildOrcaHandoffCommand(candidate, dependencies = {}) {
   const orcaSessionId = String(candidate.orcaSessionId || "").trim();
   if (!UUID_RE.test(orcaSessionId)) throw new Error("未找到该 Codex 会话对应的 Orca 会话");
   const modality = candidate.orcaModality === "terminal" ? "terminal" : "chat";
+  const orcaTargetSurface = ["chat", "terminal"].includes(candidate.orcaTargetSurface)
+    ? candidate.orcaTargetSurface : modality;
   return {
     backend: "orca",
     orcaPath,
@@ -485,6 +487,7 @@ export function buildOrcaHandoffCommand(candidate, dependencies = {}) {
     oldThreadId,
     orcaSessionId,
     modality,
+    orcaTargetSurface,
     nudgePrompt: HANDOFF_WRITE_MESSAGE,
     prompt: HANDOFF_RESUME_MESSAGE,
     codexHome: dependencies.codexHome || "",
@@ -525,6 +528,7 @@ async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null
     oldThreadId: command.oldThreadId,
     orcaSessionId: command.orcaSessionId,
     modality: command.modality || "chat",
+    orcaTargetSurface: command.orcaTargetSurface || command.modality || "chat",
     nudgePrompt: command.nudgePrompt,
     prompt: command.prompt,
     nudgeFirst: command.nudgeFirst === true,
@@ -723,6 +727,26 @@ export function createAutoHandoffManager(config = {}) {
     return { active, archived };
   }
 
+  function isHandoffRedline(match, opts) {
+    if (!match) return false;
+    const s = match.session || match;
+    const totalCalls = Number(s.totalCalls || 0);
+    const warnCalls = Math.max(1, Number(opts.warnCalls || 67));
+    const inputTokens = Number(s.inputTokens || 0);
+    const warnTokens = Number(opts.warnTokens || 180000);
+    const tokenSource = String(s.tokenSource || "");
+    const strictTurns = Number(s.strictTurns || 0);
+    const warnTurns = Number(opts.warnTurns || 56);
+    // 1) 真实请求尝试次数达到预警线（最贴近上游 100 次硬上限，且不受单次多工具调用干扰）。
+    if (totalCalls >= warnCalls) return true;
+    // 2) 上下文达到预警线时必须有真实 usage 基准，纯体积保守估算（estimated）不触发自动打断。
+    if (inputTokens >= warnTokens && tokenSource !== "estimated") return true;
+    // 3) 工具/助手条目数只在调用尝试已较高（>=50 次）时作辅助确认；仅工具条目多绝不打断会话。
+    const minCallsForTurns = Math.min(50, Math.max(20, warnCalls - 17));
+    if (strictTurns >= warnTurns && totalCalls >= minCallsForTurns) return true;
+    return false;
+  }
+
   function attachSession(candidate, match) {
     const session = match.session;
     candidate.sessionId = session.id;
@@ -749,6 +773,7 @@ export function createAutoHandoffManager(config = {}) {
     candidate.backend = "";
     candidate.orcaSessionId = "";
     candidate.orcaModality = "";
+    candidate.orcaTargetSurface = "";
   }
 
   function validateCandidate(entry, candidate, match, fileInfo) {
@@ -778,12 +803,12 @@ export function createAutoHandoffManager(config = {}) {
       }
       return;
     }
-    if (!match.status.isWarnHandoff && !match.status.isDangerLimit) {
+    if (!isHandoffRedline(match, options)) {
       candidate.status = "waiting";
       candidate.waitingKind = match.running ? "running" : "threshold";
       candidate.reason = match.running
-        ? "已识别原会话，本轮仍在运行且未达交接红线；等变红后直接打断交接"
-        : "已识别原会话，但尚未达到交接预警线（56 条目 / 67 次调用 / 180K 上下文任一）";
+        ? `已识别原会话，本轮运行中（请求尝试 ${candidate.totalCalls}/${options.warnCalls} 次），未达交接红线；变红后立即打断`
+        : `尚未达到交接预警线（当前请求尝试 ${candidate.totalCalls}/${options.warnCalls} 次；仅工具条目多不会触发打断）`;
       return;
     }
 
@@ -822,11 +847,13 @@ export function createAutoHandoffManager(config = {}) {
         } else {
           candidate.orcaSessionId = mapped;
           candidate.orcaModality = modality === "terminal" ? "terminal" : "chat";
+          const prefSurface = String(options.autoHandoffOrcaSurface || "auto");
+          candidate.orcaTargetSurface = ["chat", "terminal"].includes(prefSurface) ? prefSurface : candidate.orcaModality;
+          const targetLabel = candidate.orcaTargetSurface === "terminal" ? "终端代理（CLI）" : "聊天（Chat）";
+          const actionPhrase = candidate.orcaModality === "terminal" ? "一旦变红立即打断原终端代理" : "一旦变红立即接管并打断原会话";
           candidate.status = "ready";
           candidate.canApprove = options.autoHandoffMode === "semi";
-          candidate.reason = candidate.orcaModality === "terminal"
-            ? "校验通过：一旦变红立即打断原终端代理（不等本轮完成），直接用本地最新会话记录生成交接上下文并在 Orca 新建终端代理续接"
-            : "校验通过：一旦变红立即接管（不等本轮完成），直接用本地最新会话记录生成交接上下文并在 Orca 新建聊天续接";
+          candidate.reason = `校验通过：${actionPhrase}（不等本轮完成），用本地最新会话记录续接，在 Orca 新建${targetLabel}（优先响应你最后的真实指令）`;
         }
       }
     } else if (backend !== "desktop") {
@@ -957,7 +984,7 @@ export function createAutoHandoffManager(config = {}) {
     try {
       const { active } = findProjectMatches(entry.project);
       const match = active.find(item => item.session.id === candidate.sessionId);
-      const stillWarned = match && (match.status.isWarnHandoff || match.status.isDangerLimit);
+      const stillWarned = match && isHandoffRedline(match, options);
       if (!stillWarned || !match) {
         candidate.status = "waiting";
         candidate.canApprove = false;
@@ -1019,12 +1046,12 @@ export function createAutoHandoffManager(config = {}) {
         const directLocal = command.nudgeFirst !== true || launchResult?.handoffMode === "fallback";
         if (directLocal) {
           candidate.reason = command.backend === "orca"
-            ? `已直接打断原会话并用本地最新记录生成脱敏上下文，在 Orca 新建${command.modality === "terminal" ? "终端代理" : "聊天"}发送续接任务，待核对`
+            ? `已直接打断原会话并用本地最新记录生成脱敏上下文，在 Orca 新建${(command.orcaTargetSurface || command.modality) === "terminal" ? "终端代理（CLI）" : "聊天（Chat）"}发送续接任务，待核对`
             : "已直接打断原会话并用本地最新记录生成脱敏上下文，新建桌面会话发送续接任务，待核对";
         } else if (command.backend === "orca") {
-          candidate.reason = command.modality === "terminal"
-            ? "已通过 Orca 先向原终端代理（CLI 模式）发送催写并校验新的 HANDOFF.md，再在 Orca 新建终端代理会话发送续接任务，待核对"
-            : "已通过 Orca 先向原聊天会话发送催写并校验新的 HANDOFF.md，再在 Orca 新建聊天会话发送续接任务，待核对";
+          candidate.reason = (command.orcaTargetSurface || command.modality) === "terminal"
+            ? "已通过 Orca 先向原会话发送催写并校验新的 HANDOFF.md，再在 Orca 新建终端代理（CLI）会话发送续接任务，待核对"
+            : "已通过 Orca 先向原会话发送催写并校验新的 HANDOFF.md，再在 Orca 新建聊天（Chat）会话发送续接任务，待核对";
         } else {
           candidate.reason = "已先向原会话发送催写并校验新的 HANDOFF.md，再创建新会话发送续接任务，待核对";
         }
@@ -1035,7 +1062,7 @@ export function createAutoHandoffManager(config = {}) {
         : usedDirectLocal
           ? "已直接打断原会话并用本地上下文新建会话续接，待核对；不会自动重复发送"
           : command.backend === "orca"
-            ? `已通过 Orca 先催写 HANDOFF.md 再新建${command.modality === "terminal" ? "终端代理" : "聊天"}续接，待核对；不会自动重复发送`
+            ? `已通过 Orca 先催写 HANDOFF.md 再新建${(command.orcaTargetSurface || command.modality) === "terminal" ? "终端代理（CLI）" : "聊天（Chat）"}续接，待核对；不会自动重复发送`
             : "已先催写 HANDOFF.md 再创建新会话续接，待核对；不会自动重复发送");
       notify();
       return true;
@@ -1073,7 +1100,9 @@ export function createAutoHandoffManager(config = {}) {
       backend: normalizeAutoHandoffBackend(options.autoHandoffBackend),
       projects: [...selected.keys()],
       codexPath: options.autoHandoffCodexPath || "",
-      orcaPath: options.autoHandoffOrcaPath || ""
+      orcaPath: options.autoHandoffOrcaPath || "",
+      orcaSurface: options.autoHandoffOrcaSurface || "auto",
+      warnCalls: Number(options.warnCalls) || 67
     });
     for (const [project, entry] of watchers) {
       if (selected.has(project)) continue;
@@ -1209,6 +1238,8 @@ export function createAutoHandoffManager(config = {}) {
           provider: candidate.provider || "",
           model: candidate.model || "",
           backend: candidate.backend || "",
+          orcaModality: candidate.orcaModality || "",
+          orcaTargetSurface: candidate.orcaTargetSurface || "",
           profile: candidate.profile ? {
             model: candidate.profile.model || "",
             sandbox: candidate.profile.sandbox || "",

@@ -394,6 +394,10 @@
     if (handoffOrcaInput && document.activeElement !== handoffOrcaInput) {
       handoffOrcaInput.value = opts.autoHandoffOrcaPath || "";
     }
+    const handoffOrcaSurfaceInput = el("optAutoHandoffOrcaSurface");
+    if (handoffOrcaSurfaceInput && document.activeElement !== handoffOrcaSurfaceInput) {
+      handoffOrcaSurfaceInput.value = ["auto", "chat", "terminal"].includes(opts.autoHandoffOrcaSurface) ? opts.autoHandoffOrcaSurface : "auto";
+    }
     el("optPirtenRedaction").checked = opts.pirtenRedactionEnabled !== false;
     renderRedactProviderList(opts.redactProviders);
     setRedactProviderInputsDisabled(opts.pirtenRedactionEnabled === false);
@@ -1149,7 +1153,8 @@
       autoHandoffBackend: ["orca", "terminal"].includes(backendValue) ? backendValue : "desktop",
       autoHandoffProjects: projects,
       autoHandoffCodexPath: (el("optAutoHandoffCodexPath").value || "").trim(),
-      autoHandoffOrcaPath: (el("optAutoHandoffOrcaPath").value || "").trim()
+      autoHandoffOrcaPath: (el("optAutoHandoffOrcaPath").value || "").trim(),
+      autoHandoffOrcaSurface: ["auto", "chat", "terminal"].includes(el("optAutoHandoffOrcaSurface").value) ? el("optAutoHandoffOrcaSurface").value : "auto"
     };
   }
 
@@ -1641,7 +1646,7 @@
       el("optAutoHandoffProjects").focus();
       if (typeof drawer.scrollIntoView === "function") drawer.scrollIntoView({ behavior: "smooth", block: "start" });
     });
-    for (const inputId of ["optAutoHandoffBackend", "optAutoHandoffProjects", "optAutoHandoffCodexPath", "optAutoHandoffOrcaPath"]) {
+    for (const inputId of ["optAutoHandoffBackend", "optAutoHandoffProjects", "optAutoHandoffCodexPath", "optAutoHandoffOrcaPath", "optAutoHandoffOrcaSurface"]) {
       el(inputId).addEventListener("change", async function () {
         const ok = await persistOptionsAndRender(autoHandoffSettingsPatch());
         handoffLocalNotice = ok ? "自动交接项目与启动配置已保存并重新检查。" : "启动配置保存失败。";
@@ -1672,6 +1677,7 @@
         autoHandoffProjects: [],
         autoHandoffCodexPath: "",
         autoHandoffOrcaPath: "",
+        autoHandoffOrcaSurface: "auto",
         autoHandoffApproveId: "",
         pirtenRedactionEnabled: true,
         redactProviders: ["pirten"]

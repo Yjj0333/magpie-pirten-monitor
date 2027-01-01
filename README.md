@@ -60,6 +60,7 @@ magpie plugin add github:Yjj0333/magpie-pirten-monitor
 | `autoHandoffProjects` | `[]` | 允许监听并自动交接的项目绝对路径白名单数组；设置抽屉中每行一个，留空表示不监听任何项目 |
 | `autoHandoffCodexPath` | 空 | 可选原生 `codex.exe` 绝对路径；留空依次检查显式配置、环境/PATH、`.codex` 副本和 Codex Desktop 常见路径 |
 | `autoHandoffOrcaPath` | 空 | 可选 Orca CLI（`resources\bin\orca.exe`）绝对路径；留空依次检查显式配置、`ORCA_CLI_PATH`、PATH（兼容 `Path` 大小写）、常见安装目录、正在运行的 Orca 进程路径与 Windows 卸载注册表 |
+| `autoHandoffOrcaSurface` | `auto` | Orca 交接后**新会话**的类型：`auto` 跟随原会话（原终端建终端、原聊天建聊天）、`chat` 强制新建 Orca 聊天（Chat）代理、`terminal` 强制新建终端 CLI 代理 |
 | `autoHandoffApproveId` | 空 | 半自动一次性候选确认 ID，由面板二次确认后写入并被后端消费；不建议手工填写 |
 | `autoHandoffResetId` | 空 | 半自动下一次性的“清除失败记录”请求 ID；只删除失败锁，不自动执行。全自动模式下为「手动单次重试该会话」请求 ID（面板二次确认后仅对这一个会话重跑一次） |
 | `autoHandoffSessionLabels` | `{}` | 同项目并行会话的本地备注名映射（候选 ID → 最多 40 字备注），用于在面板区分会话，仅保存在本机配置中 |
@@ -73,16 +74,16 @@ magpie plugin add github:Yjj0333/magpie-pirten-monitor
 自动交接默认策略是**「变红即打断」**：候选一旦达到预警/危险红线，立即尽力打断原会话当前回合（不等待对话完成、不要求原会话再写 HANDOFF.md），直接从本机 Codex rollout 日志提取最新脱敏上下文生成 `HANDOFF-FALLBACK-<id>.md`，并立即新建同类型会话续接。（在 `options` 中手动配置 `autoHandoffNudgeFirst: true` 才会切回旧的「先催写 HANDOFF.md 再新建」流程；催写失败除敏感凭据外也会自动降级本地上下文兜底。）
 
 1. 在主面板展开「自动交接」，点击「项目与启动设置」。每行填写一个需要监听的项目**绝对路径**；白名单为空时不会监听任何项目。启动方式默认是 **Codex 桌面同协议接口**；使用 Orca 的聊天代理或终端 CLI 代理时选择 **Orca 代理（聊天 Chat / 终端 CLI）**（自动识别 Orca CLI，也可填写 `resources\bin\orca.exe`）。Codex 路径通常留空即可，自动发现覆盖 PATH、`.codex/.sandbox-bin`、`.codex/plugins/.plugin-appserver` 和 Codex Desktop 常见安装目录。
-2. 候选必须匹配同项目、属于监控范围的未归档 Codex 会话，并达到本地 56 条目 / 67 次调用 / 180K tokens 任一预警线（未达线的运行中会话会显示「运行中」并继续观察，**一旦达线即使在运行中也会立即触发**）。同一项目可同时列出多个候选：本轮观察到的运行中/曾运行会话、最近活跃会话以及已有交接锁的会话都会单独跟踪；更早且未在运行的旧历史会话不会混入。每个候选显示脱敏标题、短标识、最近活跃时间、调用/回合/tokens 计数，并可在面板直接填写备注名（如「登录修复」）加以区分。**同一项目同一时间只执行一个交接**：一次交接完成后有 60 秒冷却期再评估下一个。
+2. 候选必须匹配同项目、属于监控范围的未归档 Codex 会话，并达到**自动交接红线**：请求尝试次数 `totalCalls >= warnCalls`（默认 67 次），或真实 usage 上下文达到 `warnTokens`（180K，纯体积估算 `estimated` 不触发），或请求尝试已达 50 次以上且助手与工具条目超过 `warnTurns`（56）。**仅工具调用条目多而请求尝试很少（例如热重载后只记到几次请求）绝不触发打断**。未达线的运行中会话会显示「运行中」继续观察，一旦达到红线即使在运行中也会立即打断。同一项目可同时列出多个候选：本轮观察到的运行中/曾运行会话、最近活跃会话以及已有交接锁的会话都会单独跟踪；更早且未在运行的旧历史会话不会混入。每个候选显示脱敏标题、短标识、最近活跃时间、调用/回合/tokens 计数，并可在面板直接填写备注名（如「登录修复」）加以区分。**同一项目同一时间只执行一个交接**：一次交接完成后有 60 秒冷却期再评估下一个。
 3. 选择模式：
    - **仅预演（默认）**：只显示会话、接口、权限与计划，绝不打断原会话或创建会话。
    - **半自动**：候选可交接时显示「开始交接」，点击后还需在 6 秒内再次点击确认；随后立即打断原会话、生成本地上下文并新建会话续接。每个旧会话最多自动/单次确认执行一次，不自动重试。
    - **全自动**：需要二次点击确认开启。开启后，满足条件的会话（包括正在运行中刚变红的会话）会自动执行交接；每个旧会话最多自动尝试一次。
 4. **打断与本地上下文**：
    - **打断**：Orca 终端模式通过 `orca terminal send --terminal <handle> --interrupt` 尽力停止原终端当前回合（最多尝试 2 次，只发中断不输入文字）；Codex 桌面模式通过 `turn/interrupt` 中断当前回合；打断失败或原会话已退出不会阻塞交接。
-   - **本地兜底上下文**：插件只读扫描本机 `~/.codex/sessions`（含 `archived_sessions`）中原会话的 `rollout-*.jsonl` 末尾记录，提取最初任务目标、最近真实用户指令（剥离 environment_context / AGENTS 包装与历史催写指令）、最近助手进展说明、近期补丁涉及文件与工具命令摘要，经脱敏后写入项目下 `HANDOFF-FALLBACK-<id前8位>.md`（不覆盖已有 `HANDOFF.md`，绝不在摘要中保留真实密钥）。即使原会话因 HTTP 400 一个字都写不出来，也能拿到它中断前的最新进展（例如哪些测试已通过、哪几项待核实）。
+   - **本地兜底上下文**：插件只读扫描本机 `~/.codex/sessions`（含 `archived_sessions`）中原会话的 `rollout-*.jsonl` 末尾记录，**自动剔除历史插件交接指令与系统包装（防止交接套娃导致多代会话首句 100% 重复）**，只提取真实人类最初任务、用户最新一条真实指令、最近助手进展说明、近期补丁涉及文件与工具命令摘要，经脱敏后写入项目下 `HANDOFF-FALLBACK-<id前8位>.md`（不覆盖已有 `HANDOFF.md`）。新会话续接 prompt 会直接把「用户最新一条真实指令」放在最高优先级（避免用户刚输入的新要求被打断后丢失），首句按项目名、最新要求与原会话短号定制，避免被判为「重复派发相同题目」。
 5. **凭据保护**：无论是兜底上下文还是手动开启 `autoHandoffNudgeFirst: true` 后的 HANDOFF 校验，都经过脱敏管道处理；一旦检出疑似真实密钥或敏感凭据，立即阻止新建并保留失败记录（绝不带着密钥新建会话）。
-6. **新建会话续接**：Orca 方式调用 `orca agent launch --agent codex --worktree path:<项目> --surface chat|terminal --prompt ... --focus` 在同一项目新建**同模式**代理（终端 CLI 原会话建终端 CLI，聊天原会话建聊天）并发送续接指令（先读 `HANDOFF-FALLBACK-*.md`，参考旧 `HANDOFF.md`，再用 `git status`/`git diff` 核对后直接接着干）；桌面方式通过 `thread/start` + `turn/start` 新建桌面会话并发送同样的续接指令。工作进程发起成功后即返回，不阻塞等待新会话首轮跑完，避免长任务超时误判。
+6. **新建会话续接**：Orca 方式调用 `orca agent launch --agent codex --worktree path:<项目> --surface <chat|terminal> --prompt ... --focus` 在同一项目新建会话（`--surface` 由 `autoHandoffOrcaSurface` 决定：默认 `auto` 时原终端 CLI 建终端、原聊天建聊天；也可强制指定 `chat` 聊天或 `terminal` 终端）并发送续接指令；桌面方式通过 `thread/start` + `turn/start` 新建桌面会话并发送同样的续接指令。工作进程发起成功后即返回，不阻塞等待新会话首轮跑完，避免长任务超时误判。
 7. **失败与防重复**：每个旧会话在 `data/auto-handoff-locks.json` 中只自动尝试一次；失败状态**绝不自动重试**（避免反复新建会话）。失败候选在所有模式下都会显示「允许重试」按钮：仅预演/半自动下只清除该会话失败记录；全自动下点击需二次确认，确认后**只对这一个会话手动重试一次**，其他失败锁不受影响。新会话已创建后结果不明确时，按「可能已创建」处理并阻止重复创建。需要人工审批（`approval != never`）的会话会被阻止，旧 Windows Terminal 启动方式也会被阻止。
 
 桌面版内部的 `codex_app.create_thread` 已在本机操作记录中确认，但它使用每次会话独立的命名管道和令牌。插件不提取或复用该私有令牌，而是使用官方公开的 app-server 协议。
