@@ -254,11 +254,10 @@ function evaluateSessionStatus(session, options = {}, now = Date.now()) {
     session.totalCalls > 0 && !isRunning && idleMs >= opts.idleRescueMinutes * 60_000;
   const hasRisk = session.alerts.some(a => a.level === "warn" || a.level === "danger");
   const hasCriticalRisk = session.alerts.some(a => a.level === "danger");
-  const isDangerLimit = session.totalCalls >= opts.dangerCalls || (countsKnown && session.strictTurns >= opts.dangerTurns) || session.inputTokens >= opts.dangerTokens;
-  const isWarnHandoff = session.totalCalls >= opts.warnCalls || (countsKnown && session.strictTurns >= opts.warnTurns) || session.inputTokens >= opts.warnTokens;
+  const isDangerLimit = session.totalCalls >= opts.dangerCalls || session.inputTokens >= opts.dangerTokens;
+  const isWarnHandoff = session.totalCalls >= opts.warnCalls || session.inputTokens >= opts.warnTokens;
   const handoffReasons = [];
   if (session.totalCalls >= opts.warnCalls) handoffReasons.push(`请求尝试 ${session.totalCalls}/${opts.maxCalls}`);
-  if (countsKnown && session.strictTurns >= opts.warnTurns) handoffReasons.push(`助手与工具条目 ${session.strictTurns}`);
   if (session.inputTokens >= opts.warnTokens) handoffReasons.push(`上下文 ${Math.round(session.inputTokens / 1000)}K tokens`);
   let level = "normal";
   let badgeText = "尚未满足本地计数条件";

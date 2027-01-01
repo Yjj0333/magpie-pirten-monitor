@@ -50,7 +50,7 @@ magpie plugin add github:Yjj0333/magpie-pirten-monitor
 | `warnCalls` / `dangerCalls` / `maxCalls` | `75` / `88` / `95` | 请求尝试建议交接预警、紧急提醒和硬上限预算；旧 100 次预算自动降至 95 |
 | `warnTokens` / `autoHandoffTriggerCalls` / `autoHandoffTriggerTokens` | `220000` / `true` / `true` | 上下文交接线默认 220K（达到即必交），请求次数与上下文两条触发线可在设置中独立勾选开关 |
 | `warnTurns` / `dangerTurns` | `56` / `80` | 助手与工具条目建议交接预警线和 80 轮硬上限；旧 78 / 85 默认值自动迁移 |
-| `warnTokens` / `dangerTokens` / `maxTokens` | `180000` / `200000` / `250000` | 输入上下文峰值预警与参考上限 |
+| `warnTokens` / `dangerTokens` / `maxTokens` | `220000` / `240000` / `250000` | 输入上下文交接预警线（220K 到线必交）、紧急参考线（自动保持比预警线至少高 20K）与参考上限 |
 | `minUserTurns` / `minQualifyRounds` | `2` / `15` | 本地用户消息与完成回合参考门槛 |
 | `idleRescueMinutes` | `15` | 尚未满足本地条件的会话闲置提醒时间 |
 | `desktopNotifications` | `true` | 系统桌面提醒（Windows 原生 Toast，失败回退托盘气泡） |

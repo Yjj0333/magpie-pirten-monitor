@@ -693,7 +693,13 @@
         opts.warnCalls,
         opts.dangerCalls,
         opts.maxCalls,
-        st.level
+        session.totalCalls >= opts.dangerCalls
+          ? "danger"
+          : session.totalCalls >= opts.warnCalls
+            ? "warn"
+            : st.meetsLocalThreshold
+              ? "qualified"
+              : "normal"
       )
     );
     card.appendChild(envelopeBox);
@@ -775,7 +781,7 @@
       opts.warnTurns +
       "（工具调用 " +
       session.toolCallCount +
-      " 次）";
+      " 次）（仅参考，不触发交接）";
     if (session.countSource === "unverified") roundSub.textContent = "缺少按当前提供商区分的完整消息记录";
     roundCell.appendChild(roundHead);
     roundCell.appendChild(roundMain);
@@ -787,7 +793,7 @@
     roundCell.appendChild(UI.buildMiniMeterSvg(session.countSource === "unverified" ? 0 : session.strictTurns, opts.warnTurns, roundLevel));
     metricsRow.appendChild(roundCell);
 
-    // 格子 C：输入上下文体积（180K 预警 / 250K 硬上限）
+    // 格子 C：输入上下文体积（默认 220K 交接线 / 240K 紧急参考 / 250K 硬上限）
     const tokCell = document.createElement("div");
     tokCell.className = "metric-item";
     const tokLevel =

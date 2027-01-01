@@ -9,7 +9,8 @@ import {
   applyUserOptionMutations,
   buildDashboardViewModel,
   normalizeOptions,
-  sanitizeWindowTitle
+  sanitizeWindowTitle,
+  isHandoffContinuationPrompt
 } from "../src/analyzer.mjs";
 import {
   HANDOFF_WRITE_PROMPT,
@@ -51,7 +52,7 @@ test("新公告阈值：56 轮 / 75 次预警，80 轮 / 95 次硬上限，旧�
   assert.equal(custom.maxCalls, 90);
 });
 
-test("第 56 个条目或第 75 次调用即建议交接，第 80 个条目进入硬上限危险态", () => {
+test("仅第 75 次调用或 220K 上下文触发交接预警，工具条目多仅参考不亮交接黄灯/红灯", () => {
   const state = createInitialState(1000);
   recordGatewayRequest(state, { model: "pirten/gpt-6.3-astra", input: "验证新交接阈值" }, { session: "new-limits" }, {}, 1000);
   const session = state.sessions["new-limits"];
@@ -59,24 +60,57 @@ test("第 56 个条目或第 75 次调用即建议交接，第 80 个条目进�
   session.inputTokens = 0;
 
   session.strictTurns = 56;
-  session.totalCalls = 66;
+  session.totalCalls = 56;
+  session.inputTokens = 137600;
   let status = evaluateSessionStatus(session, {}, 2000);
-  assert.equal(status.isWarnHandoff, true);
-  assert.match(status.handoffReasons.join("；"), /助手与工具条目 56/);
+  assert.equal(status.isWarnHandoff, false, "请求 56 次、上下文 137K 时仅工具条目多不能亮交接预警黄灯");
+  assert.equal(status.isDangerLimit, false);
+  assert.deepEqual(status.handoffReasons, []);
 
-  session.strictTurns = 55;
+  session.strictTurns = 90;
+  session.totalCalls = 20;
+  session.inputTokens = 50000;
+  status = evaluateSessionStatus(session, {}, 2000);
+  assert.equal(status.isDangerLimit, false, "工具条目多也不触发硬上限红标");
+
+  session.strictTurns = 10;
   session.totalCalls = 74;
   status = evaluateSessionStatus(session, {}, 2000);
-  assert.equal(status.isWarnHandoff, false, "74 次请求且工具条目未达线时不判交接预警");
+  assert.equal(status.isWarnHandoff, false);
   session.totalCalls = 75;
   status = evaluateSessionStatus(session, {}, 2000);
   assert.equal(status.isWarnHandoff, true);
   assert.match(status.handoffReasons.join("；"), /请求尝试 75\/95/);
 
-  session.strictTurns = 80;
-  session.totalCalls = 66;
+  session.totalCalls = 20;
+  session.inputTokens = 220000;
+  status = evaluateSessionStatus(session, {}, 2000);
+  assert.equal(status.isWarnHandoff, true, "上下文 220K 必须亮交接预警");
+  assert.match(status.handoffReasons.join("；"), /上下文 220K/);
+
+  session.inputTokens = 240000;
   status = evaluateSessionStatus(session, {}, 2000);
   assert.equal(status.isDangerLimit, true);
+});
+
+test("带环境信封或历史遗留的本地兜底续接会话豁免重复题目黄条，并在快照输出时清理旧误报", () => {
+  assert.equal(isHandoffContinuationPrompt("<environment_context><cwd>F:/proj</cwd></environment_context>\n\n请立即接手原会话未完成的任务。原会话已中断且无法继续执行催写。"), true);
+  const state = createInitialState(1000);
+  recordGatewayRequest(state, { model: "pirten/gpt-6.3-astra", input: "普通起始任务" }, { session: "legacy-handoff" }, {}, 1000);
+  const s = state.sessions["legacy-handoff"];
+  s.title = "请立即接手原会话未完成的任务。原会话已中断且无法继续执行催写…";
+  s.isHandoffContinuation = false;
+  s.alerts = [{ code: "DUPLICATE_PROMPT", level: "warn", title: "疑似重复派发相同题目", message: "误报", timestamp: 1000 }];
+  s.countSource = "client_history";
+  s.totalCalls = 56;
+  s.strictTurns = 58;
+  s.inputTokens = 196100;
+  const vm = buildDashboardViewModel(state, {}, 2000);
+  const card = vm.activeSessions.find(x => x.id === "legacy-handoff");
+  assert.equal(card.isHandoffContinuation, true);
+  assert.equal(card.alerts.length, 0, "快照中不应再出现续接窗口的重复题目黄条");
+  assert.equal(card.status.hasRisk, false, "清理误报后不应再显示存在风险提醒");
+  assert.equal(card.status.isWarnHandoff, false, "196K 上下文且 56 次请求未达 220K/75 次红线，不应亮交接黄灯");
 });
 
 test("剥离 Codex 自动注入的 environment_context 与 AGENTS.md 块，不虚增真人用户轮数", () => {

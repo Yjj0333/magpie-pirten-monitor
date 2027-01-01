@@ -148,7 +148,7 @@ export function normalizeOptions(raw = {}) {
   opts.warnTurns = Math.min(opts.warnTurns, SESSION_LIMITS.maxTurns);
   opts.dangerTurns = Math.min(SESSION_LIMITS.maxTurns, Math.max(opts.dangerTurns, opts.warnTurns));
   opts.warnTokens = Math.min(opts.warnTokens, opts.maxTokens);
-  opts.dangerTokens = Math.min(opts.maxTokens, Math.max(opts.dangerTokens, opts.warnTokens));
+  opts.dangerTokens = Math.min(opts.maxTokens, Math.max(opts.dangerTokens, opts.warnTokens + 20000));
   return opts;
 }
 
@@ -900,7 +900,8 @@ export function sanitizeWindowTitle(rawPrompt = "", maxChars = 30) {
  */
 export function isHandoffContinuationPrompt(prompt = "") {
   if (typeof prompt !== "string" || !prompt.trim()) return false;
-  const trimmed = prompt.trim().replace(/^[*_`#\s]+/, "");
+  const cleaned = typeof stripCodexSyntheticEnvelopes === "function" ? stripCodexSyntheticEnvelopes(prompt) : prompt;
+  const trimmed = String(cleaned || prompt).trim().replace(/^[*_`#\s]+/, "");
   return (
     /^(?:请)?(?:先)?(?:完整)?(?:阅读|读一下|读取|查看|参考)[^\n。]{0,24}?HANDOFF\.md/i.test(trimmed) ||
     /^read\s+(?:the\s+)?`?HANDOFF\.md`?\b/i.test(trimmed) ||
@@ -1091,11 +1092,10 @@ export function evaluateSessionStatus(session, options = {}, now = Date.now()) {
     session.totalCalls > 0 && !isRunning && idleMs >= opts.idleRescueMinutes * 60_000;
   const hasRisk = session.alerts.some(a => a.level === "warn" || a.level === "danger");
   const hasCriticalRisk = session.alerts.some(a => a.level === "danger");
-  const isDangerLimit = session.totalCalls >= opts.dangerCalls || (countsKnown && session.strictTurns >= opts.dangerTurns) || session.inputTokens >= opts.dangerTokens;
-  const isWarnHandoff = session.totalCalls >= opts.warnCalls || (countsKnown && session.strictTurns >= opts.warnTurns) || session.inputTokens >= opts.warnTokens;
+  const isDangerLimit = session.totalCalls >= opts.dangerCalls || session.inputTokens >= opts.dangerTokens;
+  const isWarnHandoff = session.totalCalls >= opts.warnCalls || session.inputTokens >= opts.warnTokens;
   const handoffReasons = [];
   if (session.totalCalls >= opts.warnCalls) handoffReasons.push(`请求尝试 ${session.totalCalls}/${opts.maxCalls}`);
-  if (countsKnown && session.strictTurns >= opts.warnTurns) handoffReasons.push(`助手与工具条目 ${session.strictTurns}`);
   if (session.inputTokens >= opts.warnTokens) handoffReasons.push(`上下文 ${Math.round(session.inputTokens / 1000)}K tokens`);
   let level = "normal";
   let badgeText = "尚未满足本地计数条件";
@@ -1731,6 +1731,14 @@ export function buildDashboardViewModel(state, rawOptions = {}, now = Date.now()
 
   const allSessions = Object.values(state.sessions || {})
     .map((session) => {
+      // 续接窗口（含兜底续接模板、剥信封后的首句或标题）统一豁免重复题目告警，并清掉历史遗留误报
+      const effectiveHandoff = Boolean(session.isHandoffContinuation || isHandoffContinuationPrompt(session.title));
+      if (effectiveHandoff) {
+        session.isHandoffContinuation = true;
+        if (Array.isArray(session.alerts) && session.alerts.some(a => a && a.code === "DUPLICATE_PROMPT")) {
+          session.alerts = session.alerts.filter(a => !(a && a.code === "DUPLICATE_PROMPT"));
+        }
+      }
       const status = evaluateSessionStatus(session, opts, now);
       return {
         id: session.id,
@@ -1752,7 +1760,7 @@ export function buildDashboardViewModel(state, rawOptions = {}, now = Date.now()
         provider: session.provider,
         routeSource: session.routeSource || "legacy",
         primaryModel: session.primaryModel,
-        isHandoffContinuation: session.isHandoffContinuation,
+        isHandoffContinuation: effectiveHandoff,
         mainCalls: session.mainCalls,
         subagentCalls: session.subagentCalls,
         totalCalls: session.totalCalls,
