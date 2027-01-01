@@ -57,7 +57,7 @@ magpie plugin add github:Yjj0333/magpie-pirten-monitor
 | `notificationSound` | `true` | 提醒时同时播放系统提示音两声；提示音先于弹窗播放，弹窗被系统「专注助手 / 勿扰」拦截时也能听到 |
 | `autoMergeSubagents` | `true` | 根据明确父会话 ID 自动归并 |
 | `autoHandoffMode` | `preview` | `preview` 仅预演、`semi` 半自动、`auto` 全自动；非法值回退到仅预演。主面板只有这一组三档控件，切换自动保存，全自动需二次点击确认 |
-| `autoHandoffBackend` / `autoHandoffBackends` | `desktop` / 由前者派生 | 启动方式（设置面板支持**多选**同时生效）：`orca` 通过 Orca CLI 驱动 Orca 内的会话（聊天 Chat 或终端 CLI），`desktop` 使用官方 Codex app-server 协议（`approval=never` 的非 Orca 桌面会话），`terminal`（Windows Terminal 兜底）不支持自动催写。多选时按会话来源自动分配：在 Orca 中映射到的优先走 `orca`，其余桌面端 `approval=never` 会话走 `desktop`；单选时保持指定后端严格过滤 |
+| `autoHandoffBackend` / `autoHandoffBackends` | `desktop` / 由前者派生 | 启动方式（设置面板支持**多选**同时生效）：`orca` 通过 Orca CLI 驱动 Orca 内的会话（聊天 Chat 或终端 CLI），`desktop` 使用官方 Codex app-server 协议（`approval=never` 会话），`terminal`（Windows Terminal 兜底）不支持自动催写。多选时按会话来源自动分配：**Codex 桌面端会话（`originator=codex_work_desktop` / `source=vscode`）在勾选桌面接口时优先走 `desktop`**（不被 Orca 映射库里的残留映射误判成 Orca），其余 CLI/会话按 Orca 映射优先走 `orca`；单选时保持指定后端严格过滤。面板候选卡片会明确标注「来源：桌面端 / Orca 终端 / 终端 CLI」与实际「交接：桌面接口 / Orca CLI」，顶部依赖胶囊按多选数组分别展示两条链路说明 |
 | `autoHandoffProjects` | `[]` | 允许监听并自动交接的项目绝对路径白名单数组；设置抽屉中每行一个，留空表示不监听任何项目 |
 | `autoHandoffCodexPath` | 空 | 可选原生 `codex.exe` 绝对路径；留空依次检查显式配置、环境/PATH、`.codex` 副本和 Codex Desktop 常见路径 |
 | `autoHandoffOrcaPath` | 空 | 可选 Orca CLI（`resources\bin\orca.exe`）绝对路径；留空依次检查显式配置、`ORCA_CLI_PATH`、PATH（兼容 `Path` 大小写）、常见安装目录、正在运行的 Orca 进程路径与 Windows 卸载注册表 |
@@ -139,7 +139,7 @@ npm test
 - 后台记忆按已知任务特征识别。隐藏卡片或归并本地统计不改变已经发送到上游的 session ID。
 - 没有匹配客户端记录的旧计数显示为待校正，后续完整请求可以重新校准；无法恢复未保存的原始对话。
 - 待响应数量表示尚未收到完成回调的请求，不代表客户端当前仍在执行。
-- 自动交接为两段式，仅支持官方 app-server 桌面同协议接口与 `approval=never`；已对官方 app-server 做过初始化与会话列表的只读连通验证，真实 `thread/resume` 发送催写与 `thread/start` 续接仅通过本地假 app-server 回归，尚未在真实会话触发。如果桌面端正打开同一原会话导致 `thread/resume` 拒绝连接，界面会显示失败原因且不会重复重试或跳过催写直接建新会话。桌面深链是否按当前版本打开目标窗口仍需在首次启用后人工核对。
+- 桌面接口两段式已在隔离临时项目中用真实 Codex `app-server` 完成端到端验证（原会话真实催写更新 `HANDOFF.md` → 以 `originator=codex_work_desktop` 新建桌面会话 → 新会话首轮完整跑完）。协议要点：`thread/resume` 不传 `model`/`modelProvider` 以沿用原会话自身的模型与 provider（避免 `Cannot change model provider`）；若原会话正被桌面 App 持有写锁（`already has an active writer`），外部 app-server 不硬抢锁——现有 `HANDOFF.md` 五节完整时直接复用续接（`handoffMode=reused-handoff`），不完整时才本地兜底，并把真实 `nudgeError` 记入 `status.json`；新会话统一等待首轮跑完（长任务超 8 分钟标记 `turnStatus=timeout` 但不判失败重试）后关闭临时 app-server 释放 writer，再通过 `explorer.exe codex://threads/<id>` 唤起桌面 App 打开新会话。
 - 脱敏基于明确的凭据键名、头部、存储结构和常见 Token 格式，不是通用个人信息识别器，也无法解析浏览器 SQLite 等任意二进制密码库。没有可识别键名或格式的自定义密文不保证命中；不要把插件当作公开分享敏感数据前的唯一审计手段。
 
 ## License

@@ -1428,6 +1428,10 @@ body {
 .auto-handoff-candidate-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
 .auto-handoff-candidate-name { color: var(--ink-primary); font-size: 12.5px; overflow-wrap: anywhere; }
 .auto-handoff-candidate-id { color: var(--ink-secondary); font-size: 11px; white-space: nowrap; }
+.auto-handoff-tag { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 10.5px; font-weight: 600; white-space: nowrap; background: var(--bg-subtle); color: var(--ink-secondary); }
+.auto-handoff-tag.source.desktop { background: var(--green-bg); color: var(--green-ink); }
+.auto-handoff-tag.channel.desktop { background: var(--green-bg); color: var(--green-ink); }
+.auto-handoff-tag.channel.orca { background: var(--amber-bg); color: var(--amber-ink); }
 .auto-handoff-candidate-reason { margin-top: 3px; color: var(--ink-secondary); font-size: 11.5px; line-height: 1.5; }
 .handoff-candidate-alias { margin-top: 6px; width: 100%; max-width: 320px; padding: 4px 7px; border: 1px solid var(--border-line); border-radius: 4px; background: var(--bg-canvas); color: var(--ink-primary); font-size: 11.5px; }
 .handoff-candidate-alias:focus { outline: none; border-color: var(--ink-secondary); }

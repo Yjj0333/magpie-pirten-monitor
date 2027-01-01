@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { runDesktopHandoff, runOrcaHandoff, normalizeOrcaHandoffRequest, normalizeDesktopHandoffRequest } from "../src/auto-handoff-worker.mjs";
+import { runDesktopHandoff, runOrcaHandoff, normalizeOrcaHandoffRequest, normalizeDesktopHandoffRequest, openCodexDesktopThread } from "../src/auto-handoff-worker.mjs";
 import { HANDOFF_WRITE_MESSAGE, HANDOFF_RESUME_MESSAGE } from "../src/auto-handoff.mjs";
 
 const OLD_THREAD_ID = "11111111-1111-4111-8111-111111111111";
@@ -36,7 +36,11 @@ process.stdin.on("data", chunk => {
     if (message.method === "initialize") {
       send({ jsonrpc: "2.0", id: message.id, result: { userAgent: "fake" } });
     } else if (message.method === "thread/resume") {
-      send({ jsonrpc: "2.0", id: message.id, result: { threadId: "${OLD_THREAD_ID}", thread: { id: "${OLD_THREAD_ID}", turns: [{ id: "turn-busy", status: "inProgress" }] } } });
+      if (scenario === "active-writer") {
+        send({ jsonrpc: "2.0", id: message.id, error: { code: -32600, message: "thread already has an active writer" } });
+      } else {
+        send({ jsonrpc: "2.0", id: message.id, result: { threadId: "${OLD_THREAD_ID}", thread: { id: "${OLD_THREAD_ID}", turns: [{ id: "turn-busy", status: "inProgress" }] } } });
+      }
     } else if (message.method === "turn/interrupt") {
       fs.appendFileSync(logFile + ".interrupts", JSON.stringify(message.params) + "\n");
       send({ jsonrpc: "2.0", id: message.id, result: {} });
@@ -129,8 +133,9 @@ test("两段式桌面交接：先向原会话催写 HANDOFF，校验新文件后
   const resume = requests[1].params;
   assert.equal(resume.threadId, OLD_THREAD_ID);
   assert.equal(resume.cwd, f.project);
-  assert.equal(resume.model, "pirten/gpt-6.3-astra");
-  assert.equal(resume.modelProvider, "magpie");
+  // 恢复原会话不传 model/modelProvider，避免改变原 thread 的 provider（如 magpie）被拒绝
+  assert.equal(resume.model, undefined);
+  assert.equal(resume.modelProvider, undefined);
   assert.equal(resume.sandbox, "danger-full-access");
   assert.equal(resume.approvalPolicy, "never");
   const nudgeTurn = requests[2].params;
@@ -142,7 +147,8 @@ test("两段式桌面交接：先向原会话催写 HANDOFF，校验新文件后
   assert.equal(thread.cwd, f.project);
   assert.equal(thread.projectId, "project-1");
   assert.equal(thread.model, "pirten/gpt-6.3-astra");
-  assert.equal(thread.modelProvider, "magpie");
+  assert.equal(thread.modelProvider, undefined);
+  assert.equal(thread.originator, "codex_work_desktop", "新建会话必须以桌面端 originator 写入，才能在桌面 App 列表可见");
   assert.equal(thread.sandbox, "danger-full-access");
   assert.equal(thread.approvalPolicy, "never");
   const resumeTurn = requests[5].params;
@@ -212,6 +218,46 @@ test("桌面默认直接打断模式：运行中会话 turn/interrupt 后立即�
   assert.deepEqual(secondRequests.map(item => item.method), ["initialize", "project/list", "thread/start", "turn/start"]);
   assert.match(secondRequests[3].params.input[0].text, /HANDOFF-FALLBACK-/);
   assert.match(secondRequests[3].params.input[0].text, /直接/);
+});
+
+test("桌面 App 占用原会话写锁（active writer）且 HANDOFF.md 已完整时，复用现有 HANDOFF 续接并记录原因", async t => {
+  const f = fixture(t, "active-writer");
+  const beforeText = fs.readFileSync(path.join(f.project, "HANDOFF.md"), "utf8");
+  const result = await runDesktopHandoff(f.request, { spawnImpl: f.spawnImpl, openThread: () => true });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.handoffMode, "reused-handoff");
+  assert.match(result.nudgeError || "", /active writer/);
+  assert.equal(fs.readFileSync(path.join(f.project, "HANDOFF.md"), "utf8"), beforeText, "不覆盖原会话已写好的 HANDOFF.md");
+  assert.equal(fs.readdirSync(f.project).filter(name => name.startsWith("HANDOFF-FALLBACK-")).length, 0, "已有合格 HANDOFF 时不生成本地兜底文件");
+  const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
+  assert.equal(status.handoffMode, "reused-handoff");
+  assert.equal(status.status, "completed", "新会话首轮完成后才落终态");
+});
+
+test("桌面 App 占用原会话写锁但现有 HANDOFF.md 不完整时，走本地兜底且首轮不被提前掐死", async t => {
+  const f = fixture(t, "active-writer", "# 当前总目标与验收标准\n只有一节旧草稿。\n");
+  const result = await runDesktopHandoff(f.request, { spawnImpl: f.spawnImpl, openThread: () => true });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.handoffMode, "fallback");
+  assert.equal(result.status, "completed", "fallback 也必须等新会话首轮 turn/completed 再结束，绝不提前杀 app-server");
+  assert.equal(result.turnStatus, "completed");
+  const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
+  assert.equal(status.status, "completed");
+  assert.equal(status.turnStatus, "completed");
+});
+
+test("openCodexDesktopThread 使用 explorer.exe 激活 UWP codex:// 协议", () => {
+  if (process.platform !== "win32") return;
+  const calls = [];
+  const ok = openCodexDesktopThread(NEW_THREAD_ID, (file, args, options) => {
+    calls.push({ file, args, options });
+    return { once: () => {}, unref: () => {} };
+  });
+  assert.equal(ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].file, "explorer.exe");
+  assert.deepEqual(calls[0].args, [`codex://threads/${NEW_THREAD_ID}`]);
+  assert.equal(openCodexDesktopThread("not-a-uuid", () => { throw new Error("不应启动"); }), false);
 });
 
 test("新线程创建后首条续接任务失败会标记不确定，绝不伪装成可安全重试", async t => {

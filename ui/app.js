@@ -1353,31 +1353,31 @@
     const deps = handoff.dependencies || {};
     const depsBox = el("autoHandoffDeps");
     depsBox.textContent = "";
-    const configuredBackend = ["terminal", "orca"].includes(handoff.backend) ? handoff.backend : "desktop";
-    const needsTerminal = configuredBackend === "terminal" || projects.some(function (p) {
-      return listCandidates(p).some(function (c) { return c && c.backend === "terminal"; });
+    const configuredBackends = Array.isArray(handoff.backends) && handoff.backends.length > 0
+      ? handoff.backends
+      : [handoff.backend || "desktop"];
+    const hasBackend = name => configuredBackends.includes(name) || projects.some(function (p) {
+      return listCandidates(p).some(function (c) { return c && c.backend === name; });
     });
-    const needsOrca = configuredBackend === "orca" || projects.some(function (p) {
-      return listCandidates(p).some(function (c) { return c && c.backend === "orca"; });
-    });
-    const primaryDep = configuredBackend === "orca" || needsOrca
-      ? { ok: deps.orcaFound, text: deps.orcaFound ? "Orca CLI 已就绪（支持 Chat / CLI 终端代理）" : "未找到 Orca CLI", path: deps.orcaPath }
-      : configuredBackend === "terminal"
-        ? { ok: deps.codexFound, text: deps.codexFound ? "Codex CLI 已找到" : "未找到 Codex CLI", path: deps.codexPath }
-        : { ok: deps.desktopProtocolFound, text: deps.desktopProtocolFound ? "Codex 桌面同协议接口已就绪" : "未找到 Codex 桌面接口", path: deps.codexPath };
-    const depItems = [
-      primaryDep,
-      needsTerminal
-        ? { ok: deps.terminalFound, text: deps.terminalFound ? "Windows Terminal 回退已就绪" : "需要 Windows Terminal，但未找到", path: deps.terminalPath }
-        : configuredBackend === "orca" || needsOrca
-          ? { ok: true, text: "通过 Orca CLI 发送催写并在同项目新建聊天续接" }
-          : { ok: true, text: "无需 Windows Terminal；仅桌面同协议接口可执行两段式交接" },
-      ...(needsTerminal && deps.orcaFound
-        ? [{ ok: false, text: "检测到 Orca：可在设置中改用 Orca 代理（聊天 Chat / 终端 CLI）" }]
-        : []),
+    const needsTerminal = hasBackend("terminal");
+    const needsOrca = hasBackend("orca");
+    const needsDesktop = hasBackend("desktop");
+    const depItems = [];
+    if (needsOrca) {
+      depItems.push({ ok: deps.orcaFound, text: deps.orcaFound ? "Orca CLI 已就绪（负责 Orca 会话）" : "未找到 Orca CLI", path: deps.orcaPath });
+      depItems.push({ ok: true, text: "Orca 会话：通过 Orca CLI 催写并在 Orca 新建续接" });
+    }
+    if (needsDesktop || (!needsOrca && !needsTerminal)) {
+      depItems.push({ ok: deps.desktopProtocolFound, text: deps.desktopProtocolFound ? "桌面接口已就绪（负责桌面端会话）" : "未找到 Codex 桌面接口", path: deps.codexPath });
+      depItems.push({ ok: true, text: "桌面端会话：走桌面接口催写并新建桌面会话（App 占用原会话时复用现有 HANDOFF）" });
+    }
+    if (needsTerminal) {
+      depItems.push({ ok: deps.terminalFound, text: deps.terminalFound ? "Windows Terminal 回退已就绪" : "需要 Windows Terminal，但未找到", path: deps.terminalPath });
+    }
+    depItems.push(
       { ok: true, text: "仅限 Pirten 预警会话" },
       { ok: !handoff.locksCorrupt, text: handoff.locksCorrupt ? "防重复锁文件异常，已阻止执行" : "同会话防重复锁已启用" }
-    ];
+    );
     depItems.forEach(function (item) {
       const chip = document.createElement("span");
       chip.className = "handoff-dep " + (item.ok ? "ok" : "missing");
@@ -1444,6 +1444,25 @@
           idTag.className = "auto-handoff-candidate-id";
           idTag.textContent = "原会话 #" + candidate.sessionShortId;
           titleLine.appendChild(idTag);
+        }
+        const originator = String((candidate.profile && candidate.profile.originator) || "");
+        const sourceKind = String((candidate.profile && candidate.profile.source) || "");
+        const isDesktopSource = originator === "codex_work_desktop" || originator === "Codex Desktop" || (sourceKind === "vscode" && originator !== "codex-tui");
+        const sourceTag = document.createElement("span");
+        sourceTag.className = "auto-handoff-tag source" + (isDesktopSource ? " desktop" : "");
+        sourceTag.textContent = isDesktopSource
+          ? "来源：桌面端"
+          : (originator === "codex-tui" || sourceKind === "cli")
+            ? (candidate.orcaModality || candidate.backend === "orca" ? "来源：Orca 终端" : "来源：终端 CLI")
+            : (candidate.backend === "orca" ? "来源：Orca" : candidate.backend === "desktop" ? "来源：桌面端" : "来源：Codex");
+        titleLine.appendChild(sourceTag);
+        if (candidate.status !== "waiting" && candidate.backend) {
+          const channelTag = document.createElement("span");
+          channelTag.className = "auto-handoff-tag channel " + candidate.backend;
+          channelTag.textContent = candidate.backend === "desktop"
+            ? "交接：桌面接口"
+            : candidate.backend === "orca" ? "交接：Orca CLI" : "交接：终端标签页";
+          titleLine.appendChild(channelTag);
         }
         main.appendChild(titleLine);
 

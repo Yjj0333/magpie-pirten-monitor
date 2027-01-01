@@ -973,7 +973,11 @@ test("启动方式多选：Orca 内会话与桌面端会话同时达到红线时
     rootDir: f.root, now: () => f.now + 5000, home: f.home, codexHome: f.codexHome,
     env: { LOCALAPPDATA: f.localAppData, PATH: "" },
     codexPath: codexExe,
-    orcaSessionLookup: id => id === orcaThreadId ? { orcaSessionId: "33333333-3333-4333-8333-333333333333", modality: "chat" } : { orcaSessionId: "", modality: "" },
+    orcaSessionLookup: id => id === orcaThreadId
+      ? { orcaSessionId: "33333333-3333-4333-8333-333333333333", modality: "chat" }
+      : id === desktopThreadId
+        ? { orcaSessionId: "55555555-5555-4555-8555-555555555555", modality: "terminal" }
+        : { orcaSessionId: "", modality: "" },
     executor: async (command) => { calls.push(command); return { accepted: true, handoffMode: "nudged", threadId: "44444444-4444-4444-8444-444444444444" }; }
   });
   t.after(() => manager.dispose());
@@ -982,14 +986,53 @@ test("启动方式多选：Orca 内会话与桌面端会话同时达到红线时
   }), f.state);
   await manager.drain();
 
-  const candidates = manager.getView().projects[0].candidates;
+  const view = manager.getView();
+  assert.deepEqual(view.backends, ["orca", "desktop"], "快照输出多选数组供前端按多选展示依赖说明");
+  const candidates = view.projects[0].candidates;
   assert.equal(candidates.length, 2, "两个同项目会话各自独立成为候选");
   const orcaCand = candidates.find(c => c.backend === "orca");
   const deskCand = candidates.find(c => c.backend === "desktop");
   assert.ok(orcaCand && deskCand, JSON.stringify(candidates));
   assert.equal(orcaCand.status, "ready");
   assert.equal(orcaCand.orcaTargetSurface, "chat", "在 Orca 里的会话分配 Orca 后端且跟随聊天类型");
-  assert.equal(deskCand.status, "ready", "不在 Orca 且勾选了桌面接口的桌面会话分配 desktop 后端");
+  assert.equal(deskCand.status, "ready", "桌面端会话即使 Orca 库有残留映射，勾选了桌面接口时也优先归 desktop 后端");
+  assert.equal(deskCand.orcaSessionId || "", "", "桌面接口候选不携带 Orca sessionId");
+  assert.equal(deskCand.profile.originator, "codex_work_desktop", "快照 profile 携带 originator 供前端展示来源");
+});
+
+test("锁分支用锁内真实 backend 覆盖单值配置初值，已交接卡片显示桌面接口与新会话短号", async t => {
+  const f = fixture(t);
+  const codexExe = path.join(f.root, "bin", "codex.exe");
+  fs.mkdirSync(path.dirname(codexExe), { recursive: true });
+  fs.writeFileSync(codexExe, "synthetic");
+  const locksFile = path.join(f.root, "data", "auto-handoff-locks.json");
+  fs.mkdirSync(path.dirname(locksFile), { recursive: true });
+  fs.writeFileSync(locksFile, JSON.stringify({
+    version: 1,
+    sessions: {
+      [f.session.id]: {
+        candidateId: "c1", status: "launched", at: f.now - 10_000, backend: "desktop",
+        oldThreadId: f.session.id, newThreadId: "01a2d112-d2ae-77a0-a0eb-21af8e188fd6"
+      }
+    }
+  }), "utf8");
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => f.now + 5000, home: f.home, codexHome: f.codexHome,
+    env: { LOCALAPPDATA: f.localAppData, PATH: "" },
+    codexPath: codexExe,
+    orcaSessionLookup: () => ({ orcaSessionId: "", modality: "" }),
+    executor: async () => { throw new Error("已有锁时不应重复执行"); }
+  });
+  t.after(() => manager.dispose());
+  manager.configure(normalizeOptions({
+    ...f.options, autoHandoffMode: "auto", autoHandoffBackend: "orca", autoHandoffBackends: ["orca", "desktop"]
+  }), f.state);
+  await manager.drain();
+  const cand = manager.getView().projects[0].candidates[0];
+  assert.equal(cand.backend, "desktop", "锁为 desktop 时不因单值 autoHandoffBackend=orca 显示成 orca");
+  assert.equal(cand.status, "launched");
+  assert.match(cand.reason, /桌面接口/);
+  assert.match(cand.reason, /01a2d112/);
 });
 
 function findRolloutForFixture(f) {

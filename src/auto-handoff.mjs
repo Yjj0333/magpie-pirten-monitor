@@ -927,13 +927,30 @@ export function createAutoHandoffManager(config = {}) {
   // 不在 Orca 的桌面端会话归 Codex 桌面接口（需 approval=never）；其余已勾选终端兜底归 Windows Terminal。
   function resolveBackendForMultiSelect(match, candidate, deps, selectedBackends) {
     const threadId = candidate.clientSessionId || candidate.sessionId || "";
+    const origin = String(match.profile?.originator || "");
+    const sourceKind = String(match.profile?.source || "");
+    // 桌面端 App 会话（originator 为 codex_work_desktop 等，或 source=vscode 且非 CLI）：
+    // 勾选了桌面接口且权限满足时优先归桌面接口，不被 Orca 映射库里的历史/残留记录抢走。
+    const isDesktopOrigin = origin === "codex_work_desktop" || origin === "Codex Desktop" ||
+      (sourceKind === "vscode" && origin !== "codex-tui");
+    if (isDesktopOrigin && selectedBackends.includes("desktop")) {
+      if (deps.codexPath && match.profile?.approval === "never") {
+        return { backend: "desktop", orcaSessionId: "", orcaModality: "" };
+      }
+      return {
+        backend: "desktop", orcaSessionId: "", orcaModality: "",
+        unassignedReason: deps.codexPath
+          ? `这是桌面端会话，但当前审批策略为 ${match.profile?.approval || "未知"}（桌面接口需要 never），请调整权限后重试`
+          : "这是桌面端会话，但未找到 Codex 可执行文件（codex.exe）"
+      };
+    }
     if (selectedBackends.includes("orca")) {
       try {
         const lookup = deps.orcaSessionLookup(threadId);
         const mapped = typeof lookup === "string" ? lookup : lookup?.orcaSessionId || "";
         if (mapped) {
           const modality = (typeof lookup === "object" && lookup && lookup.modality) ||
-            (String(match.profile?.originator || "") === "orca_desktop" ? "chat" : "terminal");
+            (origin === "orca_desktop" ? "chat" : "terminal");
           return { backend: "orca", orcaSessionId: mapped, orcaModality: modality === "terminal" ? "terminal" : "chat" };
         }
       } catch { /* 查询失败继续尝试其它已勾选后端 */ }
@@ -945,7 +962,6 @@ export function createAutoHandoffManager(config = {}) {
       return { backend: "terminal", orcaSessionId: "", orcaModality: "" };
     }
     // 已勾选后端均无法安全承接该会话：保留一个最有针对性的候选，交由下方给出明确原因而不是硬塞执行。
-    const origin = String(match.profile?.originator || "");
     if (selectedBackends.includes("desktop") && (origin === "codex_work_desktop" || origin === "Codex Desktop")) {
       return { backend: "desktop", orcaSessionId: "", orcaModality: "", unassignedReason: deps.codexPath ? `当前会话审批策略为 ${match.profile?.approval || "未知"}，桌面后台接口需要 never 且不支持人工确认` : "未找到 Codex 可执行文件（codex.exe）" };
     }
@@ -998,6 +1014,11 @@ export function createAutoHandoffManager(config = {}) {
     attachSession(candidate, match);
     const previousLock = locks.sessions[candidate.sessionId];
     if (previousLock) {
+      // 锁里记录了真实执行/尝试的后端，必须用它覆盖单值配置初值，避免实际走了 desktop 却显示 orca。
+      if (["desktop", "orca", "terminal"].includes(previousLock.backend)) {
+        candidate.backend = previousLock.backend;
+      }
+      if (previousLock.orcaSessionId) candidate.orcaSessionId = previousLock.orcaSessionId;
       if (previousLock.status === "starting") {
         const recovery = recoverForeignStartingLock(entry, candidate, previousLock);
         if (recovery === "handled") return;
@@ -1010,7 +1031,11 @@ export function createAutoHandoffManager(config = {}) {
         }
       } else if (previousLock.status === "launched") {
         candidate.status = "launched";
-        candidate.reason = "该原会话已发起交接，不会重复启动";
+        candidate.canApprove = false;
+        const newShort = previousLock.newThreadId ? String(previousLock.newThreadId).slice(0, 8) : "";
+        candidate.reason = (previousLock.backend === "desktop"
+          ? "已通过桌面接口完成交接发起，新桌面会话已创建（不会重复启动）"
+          : "该原会话已发起交接，不会重复启动") + (newShort ? `（新会话 #${newShort}）` : "");
       } else {
         candidate.status = "failed";
         candidate.reason = "该原会话上次交接未完成，不会自动重试" + (previousLock.error ? `：${previousLock.error}` : "");
@@ -1456,6 +1481,7 @@ export function createAutoHandoffManager(config = {}) {
     return {
       mode: normalizeAutoHandoffMode(options.autoHandoffMode),
       backend,
+      backends: normalizeAutoHandoffBackends(options),
       runId,
       dependencies: {
         codexFound: Boolean(deps.codexPath),
@@ -1500,7 +1526,9 @@ export function createAutoHandoffManager(config = {}) {
             model: candidate.profile.model || "",
             sandbox: candidate.profile.sandbox || "",
             approval: candidate.profile.approval || "",
-            effort: candidate.profile.effort || ""
+            effort: candidate.profile.effort || "",
+            originator: candidate.profile.originator || "",
+            source: candidate.profile.source || ""
           } : null,
           status: candidate.status,
           waitingKind: candidate.waitingKind || "",
