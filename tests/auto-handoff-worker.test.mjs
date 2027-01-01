@@ -115,35 +115,63 @@ function fixture(t, scenario = "write-handoff", initialHandoff = "# 当前总目
   return { root, project, request, requestLog, statusFile, spawnImpl };
 }
 
-test("两段式桌面交接：先向原会话催写 HANDOFF，校验新文件后再创建新会话续接", async t => {
+// 模拟通过桌面原生输入框把催写真实发送到原会话后的模型行为（纯内存/临时目录 mock，绝不触碰真实桌面）
+function makeNudgeDeps(f, scenario, overrides = {}) {
+  const handoffPath = path.join(f.project, "HANDOFF.md");
+  const nudgeViaDesktopUi = overrides.nudgeViaDesktopUi || (async (tid, prompt) => {
+    assert.equal(tid, OLD_THREAD_ID, "催写必须发往原会话 threadId");
+    assert.equal(prompt, HANDOFF_WRITE_MESSAGE, "催写原文必须为 70/70/220K 版本 HANDOFF_WRITE_MESSAGE");
+    if (["fail-nudge", "draft-occupied", "send-unconfirmed"].includes(scenario)) {
+      return { ok: false, code: scenario, reason: "模拟催写未确认发送进原会话" };
+    }
+    if (["write-handoff", "fail-resume", "active-writer"].includes(scenario)) {
+      fs.writeFileSync(handoffPath, FRESH_HANDOFF);
+    } else if (scenario === "missing-sections") {
+      fs.writeFileSync(handoffPath, "# 当前总目标与验收标准\n只有一节。\n");
+    } else if (scenario === "secret") {
+      fs.writeFileSync(handoffPath, FRESH_HANDOFF + "\npassword=real-secret-value\n");
+    }
+    // no-change / interrupted / idle-no-write：催写消息已进原会话，但模型未改 HANDOFF.md
+    return { ok: true, method: "mock-desktop-uia-input" };
+  });
+  return {
+    spawnImpl: f.spawnImpl,
+    openThread: () => true,
+    pollIntervalMs: 20,
+    probeDesktopIdle: async () => ({ state: "idle" }),
+    countSessionRequests: () => 0,
+    nudgeViaDesktopUi,
+    ...overrides
+  };
+}
+
+test("桌面两段式真催写：先通过桌面原生输入框向原会话发送 70/70/220K 催写，写好 HANDOFF.md 停下后才新建会话续接", async t => {
   const f = fixture(t);
   let opened = "";
-  const result = await runDesktopHandoff(f.request, {
-    spawnImpl: f.spawnImpl,
+  const events = [];
+  const baseSpawn = f.spawnImpl;
+  const deps = makeNudgeDeps(f, "write-handoff", {
+    spawnImpl: (...args) => { events.push("spawn-app-server"); return baseSpawn(...args); },
     openThread: id => { opened = id; return true; },
+    stopDesktopThread: async (tid) => { events.push("pre-stop:" + tid); return { stopped: true, lastState: "idle" }; },
     now: () => 123456
   });
+  const result = await runDesktopHandoff(f.request, deps);
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(result.oldThreadId, OLD_THREAD_ID);
   assert.equal(result.threadId, NEW_THREAD_ID);
+  assert.equal(result.handoffMode, "nudged");
   assert.equal(opened, NEW_THREAD_ID);
+
+  const stopIdx = events.findIndex(e => e.startsWith("pre-stop:"));
+  const spawnIdx = events.indexOf("spawn-app-server");
+  assert.ok(stopIdx !== -1 && spawnIdx > stopIdx, "必须先确认原会话停止、完成桌面催写后，才启动临时 app-server 创建新会话");
+
   const requests = JSON.parse(fs.readFileSync(f.requestLog, "utf8"));
   assert.deepEqual(requests.map(item => item.method),
-    ["initialize", "thread/resume", "turn/start", "project/list", "thread/start", "turn/start"]);
-  const resume = requests[1].params;
-  assert.equal(resume.threadId, OLD_THREAD_ID);
-  assert.equal(resume.cwd, f.project);
-  // 恢复原会话不传 model/modelProvider，避免改变原 thread 的 provider（如 magpie）被拒绝
-  assert.equal(resume.model, undefined);
-  assert.equal(resume.modelProvider, undefined);
-  assert.equal(resume.sandbox, "danger-full-access");
-  assert.equal(resume.approvalPolicy, "never");
-  const nudgeTurn = requests[2].params;
-  assert.equal(nudgeTurn.threadId, OLD_THREAD_ID);
-  assert.equal(nudgeTurn.effort, "ultra");
-  assert.equal(nudgeTurn.input[0].text, HANDOFF_WRITE_MESSAGE);
-  assert.match(nudgeTurn.input[0].text, /写完 `HANDOFF\.md` 后请立即停下/);
-  const thread = requests[4].params;
+    ["initialize", "project/list", "thread/start", "turn/start"],
+    "外部临时 app-server 只创建并驱动新会话，绝不 thread/resume 或 turn/start 原会话");
+  const thread = requests[2].params;
   assert.equal(thread.cwd, f.project);
   assert.equal(thread.projectId, "project-1");
   assert.equal(thread.model, "pirten/gpt-6.3-astra");
@@ -151,101 +179,123 @@ test("两段式桌面交接：先向原会话催写 HANDOFF，校验新文件后
   assert.equal(thread.originator, "codex_work_desktop", "新建会话必须以桌面端 originator 写入，才能在桌面 App 列表可见");
   assert.equal(thread.sandbox, "danger-full-access");
   assert.equal(thread.approvalPolicy, "never");
-  const resumeTurn = requests[5].params;
+  const resumeTurn = requests[3].params;
   assert.equal(resumeTurn.threadId, NEW_THREAD_ID);
   assert.equal(resumeTurn.effort, "ultra");
   assert.equal(resumeTurn.input[0].text, HANDOFF_RESUME_MESSAGE);
-  assert.equal(JSON.stringify(requests).includes("max_output_tokens"), false);
+  assert.match(fs.readFileSync(path.join(f.project, "HANDOFF.md"), "utf8"), /完成两段式交接。/, "新会话接手前原会话已写好新 HANDOFF.md");
   const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
   assert.equal(status.status, "completed");
   assert.equal(status.threadCreated, true);
   assert.equal(status.oldThreadId, OLD_THREAD_ID);
   assert.equal(status.threadId, NEW_THREAD_ID);
+  assert.equal(status.handoffMode, "nudged");
+  assert.equal(status.nudgeSent, true);
+  assert.equal(status.nudgeMethod, "desktop-uia-input");
 });
 
-test("催写后 HANDOFF.md 未变化时自动改用本地上下文新建会话续接", async t => {
+test("催写已发进原会话但 HANDOFF.md 未变化时，确认原会话停止后自动用本地上下文兜底续接并如实标记", async t => {
   const f = fixture(t, "no-change");
   let openCalls = 0;
-  const result = await runDesktopHandoff(f.request, { spawnImpl: f.spawnImpl, openThread: () => { openCalls += 1; return true; } });
+  const deps = makeNudgeDeps(f, "no-change", { openThread: () => { openCalls += 1; return true; } });
+  const result = await runDesktopHandoff(f.request, deps);
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(result.handoffMode, "fallback");
   assert.equal(result.threadId, NEW_THREAD_ID);
   assert.equal(openCalls, 1);
-  const methods = JSON.parse(fs.readFileSync(f.requestLog, "utf8")).map(item => item.method);
-  assert.deepEqual(methods, ["initialize", "thread/resume", "turn/start", "project/list", "thread/start", "turn/start"]);
+  const requests = JSON.parse(fs.readFileSync(f.requestLog, "utf8"));
+  assert.deepEqual(requests.map(item => item.method), ["initialize", "project/list", "thread/start", "turn/start"]);
   const fallbackFiles = fs.readdirSync(f.project).filter(name => name.startsWith("HANDOFF-FALLBACK-"));
   assert.equal(fallbackFiles.length, 1);
   const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
   assert.equal(status.handoffMode, "fallback");
+  assert.equal(status.nudgeSent, true, "兜底场景必须如实记录催写已发进原会话");
+  assert.ok(status.nudgeError, "状态里如实记录未写全原因");
 });
 
 test("催写后缺小节自动兜底续接，但含敏感凭据时严格阻止新建会话", async t => {
   const missing = fixture(t, "missing-sections");
-  const missingResult = await runDesktopHandoff(missing.request, { spawnImpl: missing.spawnImpl, openThread: () => true });
+  const missingResult = await runDesktopHandoff(missing.request, makeNudgeDeps(missing, "missing-sections"));
   assert.equal(missingResult.ok, true, "缺小节不阻塞本地兜底续接");
   assert.equal(missingResult.handoffMode, "fallback");
 
   const secret = fixture(t, "secret");
-  const secretResult = await runDesktopHandoff(secret.request, { spawnImpl: secret.spawnImpl, openThread: () => true });
+  const secretResult = await runDesktopHandoff(secret.request, makeNudgeDeps(secret, "secret"));
   assert.equal(secretResult.ok, false);
   assert.equal(secretResult.threadId, "");
   assert.match(secretResult.error, /敏感凭据/);
-  const methods = JSON.parse(fs.readFileSync(secret.requestLog, "utf8")).map(item => item.method);
-  assert.equal(methods.includes("thread/start"), false, "含敏感凭据绝不能新建会话");
+  assert.equal(fs.existsSync(secret.requestLog), false, "含敏感凭据绝不启动 app-server 或新建会话");
 });
 
-test("原会话催写失败或未正常完成时自动本地兜底新建会话", async t => {
-  for (const scenario of ["fail-nudge", "interrupted"]) {
+test("核心安全红线：催写未能真实发送进桌面原会话（草稿占用/未确认提交）时，绝不创建新会话", async t => {
+  for (const scenario of ["draft-occupied", "send-unconfirmed", "fail-nudge"]) {
     const f = fixture(t, scenario);
-    const result = await runDesktopHandoff(f.request, { spawnImpl: f.spawnImpl, openThread: () => true });
-    assert.equal(result.ok, true, scenario);
-    assert.equal(result.handoffMode, "fallback", scenario);
-    assert.equal(result.threadId, NEW_THREAD_ID, scenario);
+    const beforeText = fs.readFileSync(path.join(f.project, "HANDOFF.md"), "utf8");
+    const result = await runDesktopHandoff(f.request, makeNudgeDeps(f, scenario));
+    assert.equal(result.ok, false, scenario);
+    assert.equal(result.threadId, "", scenario);
+    assert.equal(result.uncertain, false, scenario);
+    assert.match(result.error, /催写未能真实发送进桌面原会话/);
+    assert.match(result.error, /未创建新会话/);
+    assert.equal(fs.readFileSync(path.join(f.project, "HANDOFF.md"), "utf8"), beforeText, "不得篡改原 HANDOFF.md");
+    assert.equal(fs.existsSync(f.requestLog), false, scenario + "：催写都没发进原会话，外部 app-server 根本不应启动");
+    const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
+    assert.equal(status.status, "failed", scenario);
+    assert.equal(status.threadCreated, false, scenario);
+    assert.equal(status.nudgeSent, false, scenario);
   }
 });
 
-test("桌面默认直接打断模式：运行中会话 turn/interrupt 后立即新建会话发送本地上下文续接", async t => {
+test("催写已真实发送进原会话但模型中断未完成时，确认原会话停止后自动本地兜底", async t => {
+  const f = fixture(t, "interrupted");
+  const result = await runDesktopHandoff(f.request, makeNudgeDeps(f, "interrupted"));
+  assert.equal(result.ok, true);
+  assert.equal(result.handoffMode, "fallback");
+  assert.equal(result.threadId, NEW_THREAD_ID);
+  const requests = JSON.parse(fs.readFileSync(f.requestLog, "utf8"));
+  assert.deepEqual(requests.map(item => item.method), ["initialize", "project/list", "thread/start", "turn/start"]);
+  assert.match(requests[3].params.input[0].text, /HANDOFF-FALLBACK-/);
+});
+
+test("桌面显式指定 nudgeFirst:false 时：先确认原会话停止，不调用催写输入框，直接用本地上下文新建", async t => {
   const f = fixture(t);
   const request = { ...f.request, nudgeFirst: false };
-  const result = await runDesktopHandoff(request, { spawnImpl: f.spawnImpl, openThread: () => true });
+  const stoppedIds = [];
+  const deps = makeNudgeDeps(f, "write-handoff", {
+    stopDesktopThread: async (tid) => { stoppedIds.push(tid); return { stopped: true, lastState: "idle" }; },
+    nudgeViaDesktopUi: async () => { throw new Error("nudgeFirst:false 绝不应调用催写"); }
+  });
+  const result = await runDesktopHandoff(request, deps);
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(result.handoffMode, "fallback");
   assert.equal(result.threadId, NEW_THREAD_ID);
-  const interrupts = fs.readFileSync(f.requestLog + ".interrupts", "utf8").trim().split("\n").map(line => JSON.parse(line));
-  assert.equal(interrupts.length, 1, "对正在运行的原会话回合发出一次 turn/interrupt");
-  assert.equal(interrupts[0].threadId, OLD_THREAD_ID);
+  assert.ok(stoppedIds.includes(OLD_THREAD_ID), "必须先确认原会话停止");
   const secondRequests = JSON.parse(fs.readFileSync(f.requestLog, "utf8"));
   assert.deepEqual(secondRequests.map(item => item.method), ["initialize", "project/list", "thread/start", "turn/start"]);
   assert.match(secondRequests[3].params.input[0].text, /HANDOFF-FALLBACK-/);
-  assert.match(secondRequests[3].params.input[0].text, /直接/);
 });
 
-test("桌面 App 占用原会话写锁（active writer）时不复用陈旧 HANDOFF，先停止原会话再用最新本地记录兜底续接", async t => {
+test("桌面 App 占用原会话 active writer 时不再走外部 thread/resume，直接通过桌面原生输入框催写成功并交接", async t => {
   const f = fixture(t, "active-writer");
-  const beforeText = fs.readFileSync(path.join(f.project, "HANDOFF.md"), "utf8");
-  const stoppedIds = [];
-  const result = await runDesktopHandoff(f.request, {
-    spawnImpl: f.spawnImpl,
-    openThread: () => true,
-    stopDesktopThread: async (tid) => { stoppedIds.push(tid); return { stopped: true, lastState: "idle" }; }
-  });
+  const result = await runDesktopHandoff(f.request, makeNudgeDeps(f, "active-writer"));
   assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.handoffMode, "fallback");
-  assert.match(result.nudgeError || "", /active writer/);
-  assert.ok(stoppedIds.includes(OLD_THREAD_ID), "交接前必须先通过桌面原生停止按钮打断原会话");
-  assert.equal(fs.readFileSync(path.join(f.project, "HANDOFF.md"), "utf8"), beforeText, "不覆盖原会话 HANDOFF.md");
-  assert.ok(fs.readdirSync(f.project).filter(name => name.startsWith("HANDOFF-FALLBACK-")).length >= 1, "复用旧 HANDOFF 会导致新会话重复旧进度，必须生成含最新对话的兜底上下文");
+  assert.equal(result.handoffMode, "nudged", "外部不碰 writer 锁，桌面输入框催写真实写好 HANDOFF 后按 nudged 完成");
+  assert.match(fs.readFileSync(path.join(f.project, "HANDOFF.md"), "utf8"), /完成两段式交接/);
+  const requests = JSON.parse(fs.readFileSync(f.requestLog, "utf8"));
+  assert.equal(requests.some(r => r.method === "thread/resume"), false, "绝不向原会话发 thread/resume 触发 active writer");
+  assert.equal(requests.some(r => r.method === "turn/start" && r.params.threadId === OLD_THREAD_ID), false, "绝不通过外部 app-server 向原会话 turn/start");
   const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
-  assert.equal(status.handoffMode, "fallback");
-  assert.equal(status.status, "completed", "新会话首轮完成后才落终态");
+  assert.equal(status.handoffMode, "nudged");
+  assert.equal(status.status, "completed");
+  assert.equal(status.turnStatus, "completed");
 });
 
-test("桌面 App 占用原会话写锁但现有 HANDOFF.md 不完整时，走本地兜底且首轮不被提前掐死", async t => {
-  const f = fixture(t, "active-writer", "# 当前总目标与验收标准\n只有一节旧草稿。\n");
-  const result = await runDesktopHandoff(f.request, { spawnImpl: f.spawnImpl, openThread: () => true });
+test("旧 HANDOFF.md 只有一节不完整草稿时，桌面原生输入框催写会重写完整 5 节并等新会话首轮跑完", async t => {
+  const f = fixture(t, "write-handoff", "# 当前总目标与验收标准\n只有一节旧草稿。\n");
+  const result = await runDesktopHandoff(f.request, makeNudgeDeps(f, "write-handoff"));
   assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.handoffMode, "fallback");
-  assert.equal(result.status, "completed", "fallback 也必须等新会话首轮 turn/completed 再结束，绝不提前杀 app-server");
+  assert.equal(result.handoffMode, "nudged");
+  assert.equal(result.status, "completed", "必须等新会话首轮 turn/completed 再结束，绝不提前杀 app-server");
   assert.equal(result.turnStatus, "completed");
   const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
   assert.equal(status.status, "completed");
@@ -269,7 +319,7 @@ test("openCodexDesktopThread 使用 explorer.exe 激活 UWP codex:// 协议", ()
 test("新线程创建后首条续接任务失败会标记不确定，绝不伪装成可安全重试", async t => {
   const f = fixture(t, "fail-resume");
   let openCalls = 0;
-  const result = await runDesktopHandoff(f.request, { spawnImpl: f.spawnImpl, openThread: () => { openCalls += 1; return true; } });
+  const result = await runDesktopHandoff(f.request, makeNudgeDeps(f, "fail-resume", { openThread: () => { openCalls += 1; return true; } }));
   assert.equal(result.ok, false);
   assert.equal(result.uncertain, true);
   assert.equal(result.threadId, NEW_THREAD_ID);

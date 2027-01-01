@@ -25,8 +25,9 @@ function defaultOpenThread(threadId, spawnImpl = spawn) {
   }
 }
 
-function buildUiaScript(mode) {
-  const allowInvoke = mode === "stop" ? "$true" : "$false";
+function buildUiaScript(mode, prompt = "") {
+  const allowInvoke = mode === "stop" || mode === "send" ? "$true" : "$false";
+  const promptB64 = Buffer.from(String(prompt || ""), "utf8").toString("base64");
   return `
 $ErrorActionPreference = 'SilentlyContinue'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
@@ -35,13 +36,56 @@ $OutputEncoding = $utf8
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
+$mode = '${mode}'
 $allowInvoke = ${allowInvoke}
+$promptB64 = '${promptB64}'
+
+function Write-Result($obj) {
+  $json = $obj | ConvertTo-Json -Compress
+  [Console]::Out.Write($json)
+}
+
+function Get-InputText($el) {
+  if (-not $el) { return "" }
+  try {
+    $vp = $el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+    if ($vp) { return [string]$vp.Current.Value }
+  } catch {}
+  try {
+    $tp = $el.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
+    if ($tp) { return [string]$tp.DocumentRange.GetText(-1) }
+  } catch {}
+  return ""
+}
+
+function Find-Composer($windowEl) {
+  $editCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)
+  $edits = $windowEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $editCond)
+  $input = $null
+  $bestY = -1
+  foreach ($e in $edits) {
+    if ($e.Current.IsOffscreen) { continue }
+    $cls = [string]$e.Current.ClassName
+    $ename = [string]$e.Current.Name
+    if ($ename -match '搜索|Search') { continue }
+    $y = 0
+    try { $y = $e.Current.BoundingRectangle.Y } catch {}
+    $isPm = $cls -like '*ProseMirror*'
+    $curPm = $false
+    if ($input) { $curPm = ([string]$input.Current.ClassName -like '*ProseMirror*') }
+    if (-not $input) { $input = $e; $bestY = $y; continue }
+    if ($isPm -and -not $curPm) { $input = $e; $bestY = $y; continue }
+    if ($isPm -eq $curPm -and $y -gt $bestY) { $input = $e; $bestY = $y }
+  }
+  return $input
+}
+
 $procIds = @((Get-Process ChatGPT -ErrorAction SilentlyContinue).Id)
 if ($procIds.Count -eq 0) {
   $procIds = @((Get-Process Codex -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*WindowsApps*' }).Id)
 }
 if ($procIds.Count -eq 0) {
-  [Console]::Out.Write('{"state":"no-window"}')
+  Write-Result @{ state = 'no-window' }
   exit 0
 }
 
@@ -49,7 +93,7 @@ $root = [System.Windows.Automation.AutomationElement]::RootElement
 $top = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
 $win = $null
 foreach ($w in $top) {
-  if ($procIds -contains $w.Current.ProcessId -and $w.Current.Name) {
+  if ($procIds -contains $w.Current.ProcessId -and $w.Current.Name -and -not $w.Current.IsOffscreen) {
     if ($w.Current.ClassName -like 'Chrome_WidgetWin*' -or $w.Current.Name -like 'ChatGPT*' -or $w.Current.Name -like '*Codex*') {
       $win = $w
       break
@@ -57,16 +101,120 @@ foreach ($w in $top) {
   }
 }
 if (-not $win) {
-  [Console]::Out.Write('{"state":"no-visible-window"}')
+  foreach ($w in $top) {
+    if ($procIds -contains $w.Current.ProcessId -and $w.Current.Name) {
+      if ($w.Current.ClassName -like 'Chrome_WidgetWin*') { $win = $w; break }
+    }
+  }
+}
+if (-not $win) {
+  Write-Result @{ state = 'no-visible-window' }
   exit 0
 }
 
 $btnCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
 $buttons = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+
+# send 模式：只找最靠下的输入框右下角「发送」按钮（绝不点侧边栏其它同名按钮）
+if ($mode -eq 'send') {
+  $sendBtn = $null
+  $bestBtnY = -1
+  foreach ($b in $buttons) {
+    if ($b.Current.IsOffscreen) { continue }
+    $trim = ([string]$b.Current.Name).Trim()
+    if ($trim -eq '发送' -or $trim -eq '发送消息' -or $trim -eq 'Send') {
+      $y = 0
+      try { $y = $b.Current.BoundingRectangle.Y } catch {}
+      if ($y -ge $bestBtnY) { $bestBtnY = $y; $sendBtn = $b }
+    }
+  }
+  if (-not $sendBtn) {
+    # 兜底：确认输入框里确实是本次催写文本（非用户其它草稿）时，聚焦输入框按 Enter 发送
+    $composerForEnter = Find-Composer $win
+    $curEnterText = (Get-InputText $composerForEnter).Trim()
+    if ($composerForEnter -and $curEnterText.StartsWith('当前会话已达到建议交接条件')) {
+      try {
+        try { $composerForEnter.SetFocus() } catch {}
+        Start-Sleep -Milliseconds 200
+        Add-Type -AssemblyName System.Windows.Forms
+        [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+        Write-Result @{ state = 'sent-clicked'; buttonName = 'Enter' }
+        exit 0
+      } catch {}
+    }
+    Write-Result @{ state = 'no-send-button' }
+    exit 0
+  }
+  $bname = ([string]$sendBtn.Current.Name).Trim()
+  try {
+    $pattern = $sendBtn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+    if ($pattern) {
+      $pattern.Invoke()
+      Write-Result @{ state = 'sent-clicked'; buttonName = $bname }
+      exit 0
+    }
+  } catch {}
+  Write-Result @{ state = 'send-cannot-invoke'; buttonName = $bname }
+  exit 0
+}
+
+# 其它模式（probe / stop / fill）先取输入框与按钮状态
+$composer = Find-Composer $win
+$inputText = if ($composer) { Get-InputText $composer } else { "" }
+$hasInput = ($null -ne $composer)
+$inputEnabled = if ($composer) { [bool]$composer.Current.IsEnabled } else { $false }
+
+# fill 模式：只写入催写文本并校验读回，绝不点击发送；若输入框已有用户非催写草稿则拒绝覆盖
+if ($mode -eq 'fill') {
+  if (-not $composer) {
+    Write-Result @{ state = 'no-input' }
+    exit 0
+  }
+  if (-not $inputEnabled) {
+    Write-Result @{ state = 'input-disabled' }
+    exit 0
+  }
+  $curTrim = $inputText.Trim()
+  if ($curTrim.Length -gt 0 -and -not $curTrim.StartsWith('当前会话已达到建议交接条件')) {
+    $preview = $curTrim.Substring(0, [Math]::Min(30, $curTrim.Length))
+    Write-Result @{ state = 'draft-occupied'; preview = $preview }
+    exit 0
+  }
+  $prompt = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($promptB64))
+  $after = ""
+  try {
+    $vp = $composer.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+    if ($vp) {
+      $vp.SetValue($prompt)
+      Start-Sleep -Milliseconds 350
+      $after = Get-InputText $composer
+    }
+  } catch {}
+  if ($after.Trim().Length -lt 20) {
+    try {
+      Set-Clipboard -Value $prompt
+      try { $composer.SetFocus() } catch {}
+      Start-Sleep -Milliseconds 200
+      try { $vp = $composer.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern); if ($vp) { $vp.SetValue("") } } catch {}
+      Add-Type -AssemblyName System.Windows.Forms
+      [System.Windows.Forms.SendKeys]::SendWait("^v")
+      Start-Sleep -Milliseconds 500
+      $after = Get-InputText $composer
+    } catch {}
+  }
+  $afterTrim = $after.Trim()
+  if ($afterTrim.StartsWith('当前会话已达到建议交接条件')) {
+    Write-Result @{ state = 'filled'; length = $after.Length }
+  } else {
+    Write-Result @{ state = 'fill-failed'; length = $after.Length }
+  }
+  exit 0
+}
+
 $stopBtn = $null
 $hasSend = $false
-
 foreach ($b in $buttons) {
+  if ($b.Current.IsOffscreen) { continue }
   $name = [string]$b.Current.Name
   if ([string]::IsNullOrWhiteSpace($name)) { continue }
   $trim = $name.Trim()
@@ -80,28 +228,27 @@ foreach ($b in $buttons) {
 
 if ($stopBtn) {
   $bname = ([string]$stopBtn.Current.Name).Trim()
-  $bjson = ConvertTo-Json $bname -Compress
-  if ($allowInvoke) {
+  if ($allowInvoke -and $mode -eq 'stop') {
     try {
       $pattern = $stopBtn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
       if ($pattern) {
         $pattern.Invoke()
-        [Console]::Out.Write('{"state":"invoked","buttonName":' + $bjson + '}')
+        Write-Result @{ state = 'invoked'; buttonName = $bname; hasInput = $hasInput; inputText = $inputText }
         exit 0
       }
     } catch {}
-    [Console]::Out.Write('{"state":"running","canInvoke":false,"buttonName":' + $bjson + '}')
+    Write-Result @{ state = 'running'; canInvoke = $false; buttonName = $bname; hasInput = $hasInput; inputText = $inputText }
     exit 0
   }
-  [Console]::Out.Write('{"state":"running","canInvoke":true,"buttonName":' + $bjson + '}')
+  Write-Result @{ state = 'running'; canInvoke = $true; buttonName = $bname; hasInput = $hasInput; inputText = $inputText }
   exit 0
 }
 
-if ($hasSend) {
-  [Console]::Out.Write('{"state":"idle"}')
+if ($hasSend -or $hasInput) {
+  Write-Result @{ state = 'idle'; hasInput = $hasInput; inputText = $inputText }
   exit 0
 }
-[Console]::Out.Write('{"state":"unknown"}')
+Write-Result @{ state = 'unknown'; hasInput = $hasInput; inputText = $inputText }
 `;
 }
 
@@ -111,14 +258,15 @@ export function buildPowerShellEncodedCommand(script) {
 
 export function runPowerShellUia(mode = "probe", options = {}) {
   const spawnImpl = options.spawnImpl || spawn;
-  const timeoutMs = options.timeoutMs || 10_000;
+  const timeoutMs = options.timeoutMs || 15_000;
+  const scriptMode = ["probe", "stop", "fill", "send"].includes(mode) ? mode : "probe";
   return new Promise(resolve => {
     let child;
     try {
-      const script = buildUiaScript(mode === "stop" ? "stop" : "probe");
+      const script = buildUiaScript(scriptMode, options.prompt || "");
       const encoded = buildPowerShellEncodedCommand(script);
       child = spawnImpl("powershell.exe", [
-        "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded
+        "-NoProfile", "-STA", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded
       ], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: false });
     } catch (error) {
       resolve({ state: "error", error: String(error?.message || error) });
@@ -233,4 +381,94 @@ export async function stopDesktopThreadTurn(threadId, options = {}) {
     lastState,
     reason: "桌面会话状态未确认回到空闲（仍显示运行中或未识别到发送按钮）"
   };
+}
+
+/**
+ * 通过桌面 App 原生输入框向指定原会话真实发送催写提示词（用户在原会话聊天里 100% 可见）。
+ * 安全约束：
+ *  1. 先切到目标会话并确保当前回合已停止（空闲则直接通过）；
+ *  2. 若输入框已有用户手打的非催写草稿，绝不覆盖、绝不发送（返回 draft-occupied）；
+ *  3. 填入后校验文本确实进入输入框，才 Invoke 最底部的「发送」按钮；
+ *  4. 发送后只读确认输入框清空或会话进入运行状态（出现停止按钮），未确认绝不视为发送成功。
+ */
+export async function sendDesktopNudgePrompt(threadId, prompt, options = {}) {
+  const id = String(threadId || "").trim();
+  const text = String(prompt || "");
+  if (!UUID_RE.test(id)) return { ok: false, code: "invalid-id", reason: "threadId 不是有效 UUID" };
+  if (text.trim().length < 10 || text.length > 20_000) return { ok: false, code: "invalid-prompt", reason: "催写文本为空或超长" };
+  const platform = options.platform || process.platform;
+  if (platform !== "win32" && !options.runUia) return { ok: false, code: "unsupported", reason: "仅 Windows 桌面端支持原生输入框催写" };
+
+  const openThread = options.openThread || ((tid) => defaultOpenThread(tid, options.spawnImpl || spawn));
+  const sleep = options.sleepImpl || ((ms) => new Promise(r => setTimeout(r, ms)));
+  const runUia = options.runUia || ((mode, extra = {}) => runPowerShellUia(mode, { ...options, ...extra }));
+  const switchDelayMs = Number(options.switchDelayMs ?? 1_800);
+  const confirmTimeoutMs = Number(options.confirmTimeoutMs ?? 15_000);
+  const confirmPollMs = Number(options.confirmPollMs ?? 1_000);
+
+  try { openThread(id); } catch { /* 继续 */ }
+  await sleep(switchDelayMs);
+
+  if (!options.skipPreStop) {
+    let pre = null;
+    try {
+      pre = await stopDesktopThreadTurn(id, {
+        ...options,
+        openThread: (t) => { try { openThread(t); } catch {} return true; },
+        runUia
+      });
+    } catch (e) {
+      pre = { stopped: false, reason: String(e?.message || e) };
+    }
+    if (!pre?.stopped) {
+      return { ok: false, code: "stop-failed", reason: pre?.reason || "原会话当前回合未确认停止，未发送催写" };
+    }
+  }
+
+  const before = await runUia("probe");
+  if (before?.state === "no-window" || before?.state === "no-visible-window") {
+    return { ok: false, code: before.state, reason: "未找到桌面 App 窗口" };
+  }
+  if (before && before.hasInput === false) {
+    return { ok: false, code: "no-input", reason: "未找到桌面输入框" };
+  }
+  const existing = String(before?.inputText ?? "").trim();
+  if (existing && !existing.startsWith("当前会话已达到建议交接条件")) {
+    return { ok: false, code: "draft-occupied", reason: "原会话输入框已有未发送的用户草稿，为避免覆盖草稿未发送催写" };
+  }
+
+  const filled = await runUia("fill", { prompt: text });
+  if (filled?.state !== "filled") {
+    const code = filled?.state || "fill-failed";
+    return {
+      ok: false,
+      code,
+      reason: code === "draft-occupied"
+        ? "原会话输入框存在用户草稿，未覆盖发送"
+        : `催写文本未能写入桌面输入框（${code}）`
+    };
+  }
+
+  await sleep(300);
+  const sent = await runUia("send");
+  if (sent?.state !== "sent-clicked") {
+    return {
+      ok: false,
+      code: sent?.state || "send-failed",
+      reason: `催写已填入输入框但未确认点击发送（${sent?.state || "未知"}），请到原会话查看并手动处理，未新建会话`
+    };
+  }
+
+  const deadline = Date.now() + confirmTimeoutMs;
+  while (Date.now() <= deadline) {
+    const p = await runUia("probe");
+    if (p?.state === "running") {
+      return { ok: true, confirmedRunning: true, method: "desktop-uia-input" };
+    }
+    if (p && typeof p.inputText === "string" && p.inputText.trim() === "") {
+      return { ok: true, confirmedRunning: false, method: "desktop-uia-input" };
+    }
+    await sleep(confirmPollMs);
+  }
+  return { ok: false, code: "send-unconfirmed", reason: "点击发送后未确认消息已提交（输入框未清空也未进入运行状态），未新建会话" };
 }

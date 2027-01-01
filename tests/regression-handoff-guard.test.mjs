@@ -169,30 +169,37 @@ test("桌面安全门禁：原会话未确认停止（active writer 且 UIA 未�
   });
   assert.equal(result.ok, false);
   assert.equal(result.threadId, "");
-  const reqs = JSON.parse(fs.readFileSync(f.logFile, "utf8"));
+  const reqs = fs.existsSync(f.logFile) ? JSON.parse(fs.readFileSync(f.logFile, "utf8")) : [];
   assert.equal(reqs.some(r => r.method === "thread/start"), false, "原会话没停就 thread/start 会导致新旧会话并发写同一项目");
 });
 
-test("桌面催写请求增量超预算：立即中断催写并改用本地最新记录兜底续接", async t => {
+test("桌面催写请求增量超预算：立即通过桌面原生停止打断催写并改用本地最新记录兜底续接", async t => {
   const f = makeMockAppServer(t, { hangNudge: true });
+  let stopCallsAfterNudge = 0;
+  let nudgeSent = false;
   const result = await runDesktopHandoff({
     project: f.project, codexPath: process.execPath, statusFile: f.statusFile,
     oldThreadId: OLD_ID, model: "gpt-6.3-astra", sandbox: "workspace-write", approval: "never",
     prompt: "续接", nudgeFirst: true
   }, {
     spawnImpl: (c, a, o) => nodeSpawn(process.execPath, [f.scriptPath], { ...o }),
-    stopDesktopThread: async () => ({ stopped: true, lastState: "idle" }),
+    stopDesktopThread: async () => { if (nudgeSent) stopCallsAfterNudge += 1; return { stopped: true, lastState: "idle" }; },
+    nudgeViaDesktopUi: async () => { nudgeSent = true; return { ok: true, method: "mock-ui" }; },
+    probeDesktopIdle: async () => ({ state: "running" }),
     countSessionRequests: () => 9,
     maxNudgeRequests: 4,
+    pollIntervalMs: 20,
     nudgeMaxTurnMs: 30_000,
     openThread: () => true
   });
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(result.handoffMode, "fallback", "催写超预算后应中断催写并用最新本地上下文兜底");
   assert.match(result.nudgeError || "", /超过安全上限/);
+  assert.ok(stopCallsAfterNudge >= 1, "超预算后必须先通过桌面原生停止按钮停住原会话催写");
   const reqs = JSON.parse(fs.readFileSync(f.logFile, "utf8"));
-  assert.ok(reqs.some(r => r.method === "turn/interrupt"), "超预算时必须向原会话催写 turn 发出 turn/interrupt");
-  assert.ok(reqs.some(r => r.method === "thread/start" && reqs.indexOf(r) > reqs.findIndex(x => x.method === "turn/interrupt")), "必须先中断催写再建新会话");
+  assert.equal(reqs.some(r => r.method === "thread/resume"), false, "外部 app-server 绝不 resume 原会话");
+  assert.equal(reqs.some(r => r.method === "turn/start" && r.params.threadId === OLD_ID), false, "外部 app-server 绝不向原会话发 turn/start");
+  assert.ok(reqs.some(r => r.method === "thread/start"), "确认原会话停住后正常新建会话兜底");
 });
 
 // ---------- 4. 多实例防重复催写与 nudgeAttempts 封顶 ----------

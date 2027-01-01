@@ -1129,9 +1129,11 @@ export function createAutoHandoffManager(config = {}) {
         if (previousLock.backend === "desktop") {
           const base = previousLock.originalStopped === false
             ? "原会话停止状态未确认，新会话已创建（请核对原会话未在跑）"
-            : (previousLock.handoffMode === "nudged" || previousLock.handoffMode === "reused-handoff"
-              ? "已完成桌面催写交接并创建新会话（不会重复启动）"
-              : "已通过桌面接口打断原会话并确认停止，已用最新上下文创建新会话（不会重复启动）");
+            : (previousLock.handoffMode === "nudged"
+              ? "已在原会话发送 70/70/220K 催写并确认 HANDOFF.md 写好且停下后，通过桌面接口新建会话续接"
+              : (previousLock.handoffMode === "reused-handoff"
+                ? "已确认原会话停止并复用 HANDOFF.md，通过桌面接口新建会话续接"
+                : "原会话已确认停止，已用最新本地上下文通过桌面接口新建会话续接"));
           const turnNote = previousLock.turnStatus && previousLock.turnStatus !== "completed"
             ? `；首轮响应未完整结束（${previousLock.turnStatus}），如未自动推进可在新会话发「继续」` : "";
           candidate.reason = base + (newShort ? `（新会话 #${newShort}）` : "") + turnNote;
@@ -1402,12 +1404,12 @@ export function createAutoHandoffManager(config = {}) {
       candidate.profile = match.profile;
       const command = buildAutoHandoffCommand(candidate, dependencies());
       const priorNudgeAttempts = Number(candidate.nudgeAttempts || previousLock?.nudgeAttempts || 0);
-      // 桌面端默认直接打断原会话并用本地最新上下文续接：桌面 App 独占 active writer 时外部催写必失败且用户看不到对话；
-      // Orca 终端可直接把催写送进原终端会话，保留催写（同样受次数硬上限约束）。
-      command.nudgeFirst = command.backend === "desktop" ? false : (options.autoHandoffNudgeFirst !== false);
+      // 默认两段式真催写：桌面端通过原生输入框把 70/70/220K 催写原文发进原会话，Orca 通过 Orca CLI 发进原终端/聊天；
+      // 等模型写好 5 节 HANDOFF.md 并停下后再创建新会话。催写未真实发送成功绝不新建聊天。
+      command.nudgeFirst = overrides.directLocalFallback ? false : (options.autoHandoffNudgeFirst !== false);
       command.openDesktop = options.autoHandoffOpenDesktop === true;
-      // 催写次数硬上限：累计催写 >= 2 次仍未成功交接的会话，直接打断并用本地最新记录续接，绝不无限催写烧到 100 次上限
-      if (overrides.directLocalFallback || priorNudgeAttempts >= 2 || command.backend === "desktop") command.nudgeFirst = false;
+      // 催写次数硬上限：累计催写 >= 2 次仍未成功交接的会话，确认原会话停止后用本地最新记录续接，绝不无限催写烧到 100 次上限
+      if (priorNudgeAttempts >= 2) command.nudgeFirst = false;
       if (overrides.resumeFromExistingHandoff || candidate.resumeFromExistingHandoff) {
         command.resumeFromExistingHandoff = true;
       }
@@ -1442,8 +1444,10 @@ export function createAutoHandoffManager(config = {}) {
       setAction("starting", command.resumeFromExistingHandoff
         ? "正在断点恢复：复用已写好的 HANDOFF.md 直接新建续接会话（不重复催写）"
         : (command.nudgeFirst === false
-          ? "正在打断原会话当前任务并确认停止，随后用最新本地对话记录生成上下文并新建续接会话（不做外部假催写）"
-          : "正在向原会话发送催写并等待生成 HANDOFF.md（若原会话已无法写入将自动用本地记录兜底续接）"));
+          ? "正在确认原会话停止，随后用最新本地对话记录生成上下文并新建续接会话"
+          : (command.backend === "desktop"
+            ? "正在通过桌面输入框向原会话真实发送 70/70/220K 催写，等待模型写好 HANDOFF.md 并停下后再新建会话"
+            : "正在向原会话发送催写并等待生成 HANDOFF.md（若原会话已无法写入将自动用本地记录兜底续接）")));
       notify();
       const onProgress = (stage) => {
         const message = HANDOFF_PROGRESS[stage];
@@ -1474,25 +1478,28 @@ export function createAutoHandoffManager(config = {}) {
           : "交接过程结果不完全明确，已按可能已创建处理并阻止重试；请到 Codex 桌面端核对";
       } else {
         const directLocal = command.nudgeFirst !== true || launchResult?.handoffMode === "fallback";
+        const newSuffix = launchResult?.threadId ? `（新会话 #${String(launchResult.threadId).slice(-8)}）` : "";
+        const turnNote = launchResult?.turnStatus && launchResult.turnStatus !== "completed"
+          ? `（首轮状态 ${launchResult.turnStatus}，未完整结束可在新会话发「继续」）` : "";
         if (directLocal) {
-          candidate.reason = command.backend === "orca"
-            ? `已直接打断原会话并用本地最新记录生成脱敏上下文，在 Orca 新建${(command.orcaTargetSurface || command.modality) === "terminal" ? "终端代理（CLI）" : "聊天（Chat）"}发送续接任务，待核对`
-            : (launchResult?.turnStatus && launchResult.turnStatus !== "completed"
-              ? `已打断并确认原会话停止，已新建桌面会话续接（新会话首轮状态 ${launchResult.turnStatus}，未完整结束时可在新会话发「继续」）`
-              : "已打断并确认原会话停止，已用最新本地对话记录生成上下文并新建桌面会话续接");
+          candidate.reason = (command.backend === "orca"
+            ? `已确认原会话停止并用本地最新记录生成上下文，在 Orca 新建${(command.orcaTargetSurface || command.modality) === "terminal" ? "终端代理（CLI）" : "聊天（Chat）"}发送续接任务`
+            : (command.nudgeFirst !== false
+              ? "已在原会话真实发送催写但未完整写出 HANDOFF.md，确认原会话停止后用最新本地对话记录兜底新建桌面会话续接"
+              : "已确认原会话停止并用最新本地对话记录新建桌面会话续接")) + newSuffix + turnNote;
         } else if (command.backend === "orca") {
-          candidate.reason = (command.orcaTargetSurface || command.modality) === "terminal"
-            ? "已通过 Orca 先向原会话发送催写并校验新的 HANDOFF.md，再在 Orca 新建终端代理（CLI）会话发送续接任务，待核对"
-            : "已通过 Orca 先向原会话发送催写并校验新的 HANDOFF.md，再在 Orca 新建聊天（Chat）会话发送续接任务，待核对";
+          candidate.reason = ((command.orcaTargetSurface || command.modality) === "terminal"
+            ? "已通过 Orca 先向原会话发送催写并校验新的 HANDOFF.md，再在 Orca 新建终端代理（CLI）会话发送续接任务"
+            : "已通过 Orca 先向原会话发送催写并校验新的 HANDOFF.md，再在 Orca 新建聊天（Chat）会话发送续接任务") + newSuffix;
         } else {
-          candidate.reason = "已先向原会话发送催写并校验新的 HANDOFF.md，再创建新会话发送续接任务，待核对";
+          candidate.reason = "已在原会话发送催写（70 轮/70 次/220K），确认写好 HANDOFF.md 并停下后新建桌面会话续接" + newSuffix + turnNote;
         }
       }
       const usedDirectLocal = command.nudgeFirst !== true || launchResult?.handoffMode === "fallback";
       setAction("launched", launchResult?.uncertain
         ? "交接结果不完全明确，已阻止重复发送，请人工核对"
         : usedDirectLocal
-          ? "已直接打断原会话并用本地上下文新建会话续接，待核对；不会自动重复发送"
+          ? "已确认原会话停止并用本地上下文新建会话续接，待核对；不会自动重复发送"
           : command.backend === "orca"
             ? `已通过 Orca 先催写 HANDOFF.md 再新建${(command.orcaTargetSurface || command.modality) === "terminal" ? "终端代理（CLI）" : "聊天（Chat）"}续接，待核对；不会自动重复发送`
             : "已先催写 HANDOFF.md 再创建新会话续接，待核对；不会自动重复发送");

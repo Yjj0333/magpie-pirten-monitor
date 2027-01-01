@@ -1343,8 +1343,8 @@
     });
     const help = {
       preview: "只检查和展示计划，绝不发送催写指令或创建新会话。",
-      semi: "识别预警会话后，点击并二次确认：桌面端直接打断并确认停止原会话后用最新本地记录续接；Orca 会话先催写 HANDOFF.md 再续接；同一旧会话最多一次。",
-      auto: "达到交接红线（真实请求次数或 220K 上下文）即自动执行：桌面端先用原生停止按钮打断并确认原会话停止，再用最新本地记录新建会话续接（不做外部假催写）；同一旧会话最多一次。"
+      semi: "识别预警会话后，点击并二次确认：先向原会话发送 70/70/220K 催写提示词，等它写好 HANDOFF.md 并停下后再创建新会话交接；同一旧会话最多一次。",
+      auto: "达到交接红线（请求次数或 220K 上下文）即自动执行：向原会话真实发送 70/70/220K 催写提示词，确认模型写好 HANDOFF.md 并停下后才创建新会话续接；催写未真实发出绝不新建聊天。"
     };
     el("autoHandoffModeHelp").textContent = pendingHandoffConfirmation === "mode:auto"
       ? "再次点击“确认全自动”才会保存。桌面端会先打断并确认停止原会话再新建续接会话（不停住就不新建）；Orca 会话会先催写并校验 HANDOFF.md 再新建。"
@@ -1369,7 +1369,7 @@
     }
     if (needsDesktop || (!needsOrca && !needsTerminal)) {
       depItems.push({ ok: deps.desktopProtocolFound, text: deps.desktopProtocolFound ? "桌面接口已就绪（负责桌面端会话）" : "未找到 Codex 桌面接口", path: deps.codexPath });
-      depItems.push({ ok: true, text: "桌面端会话：先用原生停止按钮打断并确认原会话停止，再用最新本地记录新建桌面会话（默认不强行切换当前窗口）" });
+      depItems.push({ ok: true, text: "桌面端会话：在原会话输入框真实发送催写 → 写好 HANDOFF.md 并停下后新建桌面会话（默认不强切窗口）" });
     }
     if (needsTerminal) {
       depItems.push({ ok: deps.terminalFound, text: deps.terminalFound ? "Windows Terminal 回退已就绪" : "需要 Windows Terminal，但未找到", path: deps.terminalPath });

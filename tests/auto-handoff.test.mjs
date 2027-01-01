@@ -850,10 +850,10 @@ test("两段式交接进度会实时反映在候选状态中，桌面端完成�
   await manager.drain();
   const done = manager.getView().projects[0].candidate;
   assert.equal(done.status, "launched");
-  assert.match(done.reason, /已打断并确认原会话停止.*新建桌面会话续接/);
+  assert.match(done.reason, /已在原会话发送催写.*新建桌面会话续接/);
   assert.equal(calls[0].nudgePrompt, HANDOFF_WRITE_MESSAGE);
   assert.equal(calls[0].prompt, HANDOFF_RESUME_MESSAGE);
-  assert.equal(calls[0].nudgeFirst, false, "桌面端默认直接打断并用本地最新记录续接，不做外部假催写");
+  assert.equal(calls[0].nudgeFirst, true, "桌面端默认先向原会话真实发送 70/70/220K 催写并写好 HANDOFF.md 后再新建会话");
   assert.equal(calls[0].openDesktop, false, "默认不擅自打开新聊天窗口切换当前视图");
 });
 

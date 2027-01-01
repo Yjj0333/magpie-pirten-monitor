@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { stopDesktopThreadTurn, probeDesktopThreadIdle } from "../src/desktop-stop.mjs";
+import { stopDesktopThreadTurn, probeDesktopThreadIdle , sendDesktopNudgePrompt } from "../src/desktop-stop.mjs";
 import { buildContinuationThreadName, normalizeDesktopHandoffRequest } from "../src/auto-handoff-worker.mjs";
 
 const TID = "11111111-1111-4111-8111-111111111111";
@@ -85,4 +85,92 @@ test("纯只读 probeDesktopThreadIdle 固定走 probe 模式", async () => {
     }
   }).catch(() => null);
   assert.ok(res === null || typeof res === "object");
+});
+
+
+const NUDGE_TID = "01a2d235-6e38-7b40-a581-bc141d2db5cd";
+const NUDGE_PROMPT_TEXT = "当前会话已达到建议交接条件（70 轮 / 70 次调用预警线或 220K tokens 上下文阈值，满足任一即可）。\n1. 测试\n写完 HANDOFF.md 后请立即停下。";
+
+function makeNudgeUiaMock(steps) {
+  const calls = [];
+  let idx = 0;
+  return {
+    calls,
+    runUia: async (mode) => {
+      calls.push(mode);
+      // 按队列返回脚本化结果
+      const next = steps[Math.min(idx, steps.length - 1)];
+      if (idx < steps.length - 1) idx += 1;
+      return typeof next === "function" ? next(mode) : next;
+    },
+    sleepImpl: async () => {},
+    openThread: () => true
+  };
+}
+
+test("sendDesktopNudgePrompt：输入框已有用户草稿时拒绝覆盖、拒绝点击发送", async () => {
+  const mock = makeNudgeUiaMock([
+    { state: "idle", hasInput: true, inputText: "我正在手写一半的函数逻辑" }
+  ]);
+  const r = await sendDesktopNudgePrompt(NUDGE_TID, NUDGE_PROMPT_TEXT, {
+    ...mock, skipPreStop: true, platform: "win32"
+  });
+  assert.equal(r.ok, false);
+  assert.equal(r.code, "draft-occupied");
+  assert.deepEqual(mock.calls, ["probe"], "发现草稿后绝不能调用 fill 或 send");
+});
+
+test("sendDesktopNudgePrompt：正常填入并确认提交后返回 ok:true", async () => {
+  const calls = [];
+  let probeCount = 0;
+  const runUia = async (mode) => {
+    calls.push(mode);
+    if (mode === "probe") {
+      probeCount += 1;
+      if (probeCount === 1) return { state: "idle", hasInput: true, inputText: "" };
+      return { state: "running", hasInput: true, inputText: "" };
+    }
+    if (mode === "fill") return { state: "filled", length: NUDGE_PROMPT_TEXT.length };
+    if (mode === "send") return { state: "sent-clicked", buttonName: "发送" };
+    return { state: "unknown" };
+  };
+  const r = await sendDesktopNudgePrompt(NUDGE_TID, NUDGE_PROMPT_TEXT, {
+    runUia, sleepImpl: async () => {}, openThread: () => true, skipPreStop: true, platform: "win32"
+  });
+  assert.equal(r.ok, true);
+  assert.equal(r.confirmedRunning, true);
+  assert.deepEqual(calls, ["probe", "fill", "send", "probe"]);
+});
+
+test("sendDesktopNudgePrompt：点发送后长时间未确认提交返回 send-unconfirmed，不谎报成功", async () => {
+  let probeCount = 0;
+  const runUia = async (mode) => {
+    if (mode === "probe") {
+      probeCount += 1;
+      return { state: "idle", hasInput: true, inputText: probeCount === 1 ? "" : "当前会话已达到建议交接条件（仍留在输入框里）" };
+    }
+    if (mode === "fill") return { state: "filled", length: 60 };
+    if (mode === "send") return { state: "sent-clicked", buttonName: "发送" };
+    return { state: "unknown" };
+  };
+  const r = await sendDesktopNudgePrompt(NUDGE_TID, NUDGE_PROMPT_TEXT, {
+    runUia, openThread: () => true, skipPreStop: true, platform: "win32",
+    confirmTimeoutMs: 40, confirmPollMs: 10
+  });
+  assert.equal(r.ok, false);
+  assert.equal(r.code, "send-unconfirmed");
+});
+
+test("sendDesktopNudgePrompt：找不到发送按钮时如实失败返回", async () => {
+  const runUia = async (mode) => {
+    if (mode === "probe") return { state: "idle", hasInput: true, inputText: "" };
+    if (mode === "fill") return { state: "filled", length: 60 };
+    if (mode === "send") return { state: "no-send-button" };
+    return { state: "unknown" };
+  };
+  const r = await sendDesktopNudgePrompt(NUDGE_TID, NUDGE_PROMPT_TEXT, {
+    runUia, sleepImpl: async () => {}, openThread: () => true, skipPreStop: true, platform: "win32"
+  });
+  assert.equal(r.ok, false);
+  assert.equal(r.code, "no-send-button");
 });

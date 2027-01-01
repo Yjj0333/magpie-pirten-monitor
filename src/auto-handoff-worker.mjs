@@ -5,7 +5,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { inspectHandoffFile, validateHandoffText } from "./handoff-file.mjs";
 import { writeFallbackContext, buildFallbackResumePrompt, findRolloutFile } from "./handoff-fallback.mjs";
-import { stopDesktopThreadTurn } from "./desktop-stop.mjs";
+import { stopDesktopThreadTurn, sendDesktopNudgePrompt, probeDesktopThreadIdle } from "./desktop-stop.mjs";
 
 const CLIENT_NAME = "magpie-pirten-monitor";
 const DESKTOP_ORIGINATOR = "codex_work_desktop";
@@ -22,11 +22,11 @@ const HANDOFF_WRITE_PROMPT = "当前会话已达到建议交接条件（70 轮 /
   "写完 `HANDOFF.md` 后请立即停下并告知我开新会话续接，不要再继续执行后续步骤。";
 const HANDOFF_RESUME_PROMPT = "请先阅读项目根目录的 HANDOFF.md，核对当前代码与进度后，直接从「下一步」继续完成剩余任务。仅执行原任务授权范围内的工作，遇到需要用户确认的操作请停下说明。";
 const MAX_HANDOFF_TURN_MS = 8 * 60_000;
-// 催写只用于让原会话把当前进展写进 HANDOFF.md：最长只等 90 秒。
-// 原会话已达红线，若催写超过 90 秒仍未完成，说明模型在反复核对进度继续烧请求，必须立即打断原会话并走本地最新上下文续接。
-const MAX_NUDGE_TURN_MS = 90_000;
-// 催写期间允许新增的最大模型请求次数：防止模型收到催写后继续干杂活，把已到红线（如 70 次）的会话一路烧到 100 次硬上限。
-const MAX_NUDGE_REQUESTS = 4;
+// 催写只用于让原会话把当前进展写进 HANDOFF.md 并停下：最长等 180 秒。
+// 若超过 180 秒仍未写出合格 HANDOFF，先通过桌面原生停止按钮停住原会话，再如实记录原因并走本地最新记录兜底。
+const MAX_NUDGE_TURN_MS = 180_000;
+// 催写期间允许新增的最大模型请求次数：防止模型收到催写后继续干杂活，把已到预警线（70 次）的会话一路烧到 100 次硬上限。
+const MAX_NUDGE_REQUESTS = 8;
 
 // 只读统计某个会话自 sinceMs 以来在 Magpie 网关留下的请求条数（用于催写请求增量封顶，绝不修改任何文件）。
 export function countSessionUsageRequests(threadId, sinceMs, usageFile = "") {
@@ -373,16 +373,31 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
   const maxTurnMs = dependencies.maxTurnMs || MAX_HANDOFF_TURN_MS;
   const nudgeMaxTurnMs = dependencies.nudgeMaxTurnMs || MAX_NUDGE_TURN_MS;
   const maxNudgeRequests = dependencies.maxNudgeRequests || MAX_NUDGE_REQUESTS;
+  const pollIntervalMs = Math.max(10, Number(dependencies.pollIntervalMs ?? 2_000));
   const countRequests = dependencies.countSessionRequests || ((tid, since) => countSessionUsageRequests(tid, since));
-  // 线上通过桌面 App 原生「停止」按钮真正打断当前回合（桌面 App 私有 stdio app-server 持有 active writer，外部无法 resume 打断）。
-  // 单测注入 mock spawnImpl 时自动跳过真实窗口操作，绝不触碰用户桌面 App。
+  // 线上通过桌面 App 原生「停止」按钮真正打断当前回合；单测注入 mock spawnImpl 时绝不触碰真实桌面。
   const stopViaUia = dependencies.stopDesktopThread || ((tid) => {
     if (dependencies.spawnImpl) return Promise.resolve({ stopped: true, lastState: "test-skip-uia", attempts: 0 });
     return stopDesktopThreadTurn(tid, { openThread: (t) => openCodexDesktopThread(t, spawnImpl) });
   });
+  // 线上通过桌面 App 原生输入框把 70/70/220K 催写原文真实发送到原会话（用户在原会话聊天里可见）；
+  // 单测必须显式注入 nudgeViaDesktopUi mock，绝不触碰真实桌面 App。
+  const sendNudgeViaUi = dependencies.nudgeViaDesktopUi || ((tid, prompt) => {
+    if (dependencies.spawnImpl) {
+      return Promise.resolve({ ok: false, code: "missing-test-nudge-mock", reason: "单测需显式注入 nudgeViaDesktopUi" });
+    }
+    return sendDesktopNudgePrompt(tid, prompt, { openThread: (t) => openCodexDesktopThread(t, spawnImpl), skipPreStop: true });
+  });
+  const probeIdle = async () => {
+    if (dependencies.probeDesktopIdle) return dependencies.probeDesktopIdle();
+    if (dependencies.spawnImpl) return { state: "running" };
+    return probeDesktopThreadIdle();
+  };
+
   let newThreadId = "";
   let nudgeTurnId = "";
   let resumeTurnId = "";
+  let nudgeSent = false;
   let child;
   let usedFallback = false;
   let reusedExistingHandoff = false;
@@ -393,7 +408,7 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
   const currentHandoffMode = () => usedFallback ? "fallback" : reusedExistingHandoff ? "reused-handoff" : "nudged";
   const writeStatus = (status, extra = {}) => {
     atomicWriteJson(request.statusFile, {
-      status, stage, oldThreadId: request.oldThreadId,
+      status, stage, oldThreadId: request.oldThreadId, nudgeSent, nudgeMethod: nudgeSent ? "desktop-uia-input" : "",
       threadCreated: Boolean(newThreadId), threadId: newThreadId || "", nudgeTurnId, resumeTurnId,
       at: now(), ...extra
     });
@@ -402,183 +417,142 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
   try {
     writeStatus("starting");
     const baseline = inspectHandoffFile(handoffFile);
-    child = spawnImpl(request.codexPath, ["app-server", "--stdio"], {
-      stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false, detached: false
-    });
-    let client = createAppServerClient(child);
 
-    // 第零阶段：先用桌面 App 原生停止按钮把原会话正在运行的 turn 停掉（等同用户手动点停止，原会话不会继续往下跑触发 compact）。
+    // 第零阶段：确保原会话当前没有正在运行的回合（UIA 原生停止按钮；本来就空闲则不点击任何按钮直接确认）。
+    // 若未能确认停止，绝不继续催写、绝不新建聊天，直接失败退出。
     stage = "interrupt";
     let uiaRes = null;
     try { uiaRes = await stopViaUia(request.oldThreadId); } catch (e) { uiaRes = { stopped: false, reason: cleanError(e) }; }
     if (!uiaRes?.stopped) {
-      // UIA 未确认空闲时，尝试在当前 app-server 上检查/中断；若被桌面 App active writer 占用且 UIA 复查仍未空闲，则阻止新建以防双写。
-      try {
-        await client.request("initialize", {
-          clientInfo: { name: DESKTOP_ORIGINATOR, title: "Codex Desktop", version: CLIENT_VERSION },
-          capabilities: { experimentalApi: true }
-        }, 15_000);
-        client.notify("initialized", {});
-        const resumed = await client.request("thread/resume", {
-          threadId: request.oldThreadId, cwd: request.project,
-          approvalPolicy: request.approval, sandbox: request.sandbox
-        }, 10_000);
-        const turns = Array.isArray(resumed?.thread?.turns) ? resumed.thread.turns : [];
-        const activeTurn = [...turns].reverse().find(item => item && item.status === "inProgress");
-        if (activeTurn?.id) {
-          await client.request("turn/interrupt", { threadId: request.oldThreadId, turnId: activeTurn.id }, 8_000).catch(() => null);
-          await waitWithTimeout(client.waitForTurn(request.oldThreadId, activeTurn.id), 8_000, "原会话中断确认超时").catch(() => null);
-        }
-        const afterRes = await client.request("thread/resume", {
-          threadId: request.oldThreadId, cwd: request.project,
-          approvalPolicy: request.approval, sandbox: request.sandbox
-        }, 8_000).catch(() => null);
-        const stillActive = (afterRes?.thread?.turns || []).some(item => item && item.status === "inProgress");
-        if (stillActive) throw new Error("原会话仍有未结束回合");
-      } catch (stopCheckError) {
-        try { uiaRes = await stopViaUia(request.oldThreadId); } catch { /* 忽略 */ }
-        if (!uiaRes?.stopped) {
-          throw new Error(`原会话未能确认已停止（${uiaRes?.lastState || cleanError(stopCheckError)}），为避免新旧会话同时修改同一项目，本次未新建续接会话`);
-        }
-      }
+      throw new Error(`原会话未能通过桌面原生停止按钮确认停止（${uiaRes?.lastState || uiaRes?.reason || "未知状态"}），已拒绝新建聊天`);
     }
-    writeStatus("starting", { originalStopped: true, stopMethod: uiaRes?.lastState || "confirmed" });
+    writeStatus("starting", { originalStopped: true, lastState: uiaRes.lastState || "idle" });
 
+    // 第一阶段：优先向原会话真实发送 70/70/220K 催写提示词，等模型在原会话写好 5 节 HANDOFF.md 并停下。
     if (request.resumeFromExistingHandoff) {
-      // 断点恢复：原会话已写好 HANDOFF.md 且已确认停止，直接复用新建会话，不再重复催写。
-      writeStatus("starting", { resumeFromExistingHandoff: true });
-      await client.request("initialize", {
-        clientInfo: { name: DESKTOP_ORIGINATOR, title: "Codex Desktop", version: CLIENT_VERSION },
-        capabilities: { experimentalApi: true }
-      });
-      client.notify("initialized", {});
-      stage = "validate";
-      const existing = inspectHandoffFile(handoffFile);
-      const check = existing.readable ? validateHandoffText(existing.text) : { ok: false };
-      if (check.ok) {
+      stage = "resume-check";
+      const after = inspectHandoffFile(handoffFile);
+      const check = after.readable ? validateHandoffText(after.text) : { ok: false };
+      if (check.ok && (!request.handoffHash || after.hash === request.handoffHash)) {
         reusedExistingHandoff = true;
-        resumePrompt = request.prompt;
         contextFile = handoffFile;
-        writeStatus("handoff-validated", { handoffMode: "reused-handoff", handoffHash: existing.hash });
-      } else if (check.reason === "sensitive-credentials") {
-        throw new Error("已有 HANDOFF.md 疑似含敏感凭据");
+        resumePrompt = request.prompt;
+        writeStatus("handoff-validated", { handoffHash: after.hash, handoffMode: "reused-handoff", originalStopped: true });
       } else {
         usedFallback = true;
-        const fallback = prepareLocalFallback(request, "断点恢复时 HANDOFF.md 不完整，改用本地最新记录续接");
+        const fallback = prepareLocalFallback(request, "断点恢复时未找到本次完整 HANDOFF.md，改用本地最新记录续接");
         contextFile = fallback.contextFile;
         resumePrompt = fallback.prompt;
-        writeStatus("handoff-validated", { handoffMode: "fallback", contextFile });
+        writeStatus("handoff-validated", { handoffMode: "fallback", contextFile, originalStopped: true });
       }
-    } else if (request.nudgeFirst === false) {
-      // 显式关闭催写时：原会话已确认打断停止，用本地最新记录兜底续接。
-      stage = "interrupt";
-      try {
-        await client.request("initialize", {
-          clientInfo: { name: DESKTOP_ORIGINATOR, title: "Codex Desktop", version: CLIENT_VERSION },
-          capabilities: { experimentalApi: true }
-        });
-        client.notify("initialized", {});
-        const resumed = await client.request("thread/resume", {
-          threadId: request.oldThreadId,
-          cwd: request.project,
-          approvalPolicy: request.approval,
-          sandbox: request.sandbox
-        }, 20_000);
-        const turns = Array.isArray(resumed?.thread?.turns) ? resumed.thread.turns : [];
-        const activeTurn = [...turns].reverse().find(item => item && item.status === "inProgress");
-        if (activeTurn?.id) {
-          await client.request("turn/interrupt", { threadId: request.oldThreadId, turnId: activeTurn.id }, 10_000);
+    } else if (request.nudgeFirst !== false) {
+      stage = "nudge";
+      writeStatus("starting", { stage: "nudge-sending", originalStopped: true });
+      let nudgeRes = null;
+      try { nudgeRes = await sendNudgeViaUi(request.oldThreadId, request.nudgePrompt); }
+      catch (e) { nudgeRes = { ok: false, code: "exception", reason: cleanError(e) }; }
+
+      if (!nudgeRes?.ok) {
+        // 催写消息根本没有真实发进原会话（如用户输入框有草稿、发送未确认）——绝不新建聊天！
+        throw new Error(`催写未能真实发送进桌面原会话（${nudgeRes?.code || "send-failed"}），未创建新会话${nudgeRes?.reason ? "：" + nudgeRes.reason : ""}`);
+      }
+      nudgeSent = true;
+      const nudgeStartMs = Date.now();
+      nudgeTurnId = `ui-${nudgeStartMs}`;
+      writeStatus("starting", { stage: "nudge-waiting", handoffMode: "nudge-sent", originalStopped: true });
+
+      const deadline = Date.now() + nudgeMaxTurnMs;
+      let handoffOk = false;
+      let lastReason = "催写等待超时（180 秒内未写出完整 HANDOFF.md）";
+      let idleWithoutFileStreak = 0;
+      let handoffReadySince = 0;
+      while (Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, pollIntervalMs));
+        const after = inspectHandoffFile(handoffFile);
+        const changed = after.readable && (!baseline.readable || after.hash !== baseline.hash || after.mtimeMs > baseline.mtimeMs + 1);
+        const p = await probeIdle();
+        const idleState = p?.state || "unknown";
+        const isIdle = idleState === "idle" || idleState === "no-window";
+        if (changed) {
+          const check = validateHandoffText(after.text);
+          if (!check.ok && check.reason === "sensitive-credentials") {
+            throw new Error("新生成的 HANDOFF.md 疑似含敏感凭据，已拒绝新建会话");
+          }
+          if (check.ok) {
+            if (isIdle) {
+              handoffOk = true;
+              break;
+            }
+            // 文件已写好但模型还在输出收尾语：最多再给 20 秒自然停下，仍未停则点原生停止确认
+            if (!handoffReadySince) handoffReadySince = Date.now();
+            if (Date.now() - handoffReadySince >= 20_000) {
+              const s = await stopViaUia(request.oldThreadId);
+              if (!s?.stopped) throw new Error("HANDOFF.md 已写好但原会话未能确认停止，拒绝新建聊天");
+              handoffOk = true;
+              break;
+            }
+            continue;
+          }
+          lastReason = `新生成的 HANDOFF.md 缺少 ${check.missing?.length || 0} 个必需小节`;
+        } else {
+          lastReason = "原会话已停止但未写出更新的 HANDOFF.md（可能触发上游报错或直接回复了文字）";
         }
-      } catch { /* 原会话可能已被桌面 App 独占或已停止 */ }
-      try { child.stdin.end(); } catch { /* 忽略 */ }
-      try { child.kill(); } catch { /* 忽略 */ }
-      child = spawnImpl(request.codexPath, ["app-server", "--stdio"], {
-        stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false, detached: false
-      });
-      client = createAppServerClient(child);
-      await client.request("initialize", {
-        clientInfo: { name: DESKTOP_ORIGINATOR, title: "Codex Desktop", version: CLIENT_VERSION },
-        capabilities: { experimentalApi: true }
-      });
-      client.notify("initialized", {});
+        // 模型已经停下（说明催写回合已结束），但 HANDOFF 未写好或缺小节：连续 2 次确认空闲后收敛，不干等超时
+        if (isIdle && Date.now() - nudgeStartMs >= Math.min(5_000, pollIntervalMs * 3)) {
+          idleWithoutFileStreak += 1;
+          if (idleWithoutFileStreak >= 2) break;
+        } else {
+          idleWithoutFileStreak = 0;
+        }
+        const delta = countRequests(request.oldThreadId, nudgeStartMs);
+        if (delta > maxNudgeRequests) {
+          lastReason = `催写新增请求次数超过安全上限（${delta} > ${maxNudgeRequests}）`;
+          break;
+        }
+      }
+
+      if (handoffOk) {
+        // 交接新会话前再次确认原会话确实停住（铁律：不能新旧会话同时改同一项目）
+        const finalStop = await stopViaUia(request.oldThreadId);
+        if (!finalStop?.stopped) throw new Error("催写完成后原会话未确认停止，拒绝新建聊天");
+        const after = inspectHandoffFile(handoffFile);
+        contextFile = handoffFile;
+        resumePrompt = request.prompt;
+        writeStatus("starting", { stage: "handoff-validated", handoffMode: "nudged", handoffHash: after.hash, originalStopped: true });
+      } else {
+        // 注意：走到这里催写消息【已经确认真实发进原会话】（nudgeSent === true），只是模型没写全 HANDOFF。
+        // 必须先确认原会话已停，再用本地最新记录兜底续接，并如实标记 fallback（绝不冒充 nudged 成功）。
+        const stopAfter = await stopViaUia(request.oldThreadId);
+        if (!stopAfter?.stopped) throw new Error(`催写未完成且原会话未能确认停止（${lastReason}），拒绝新建聊天`);
+        nudgeFailureNote = lastReason;
+        usedFallback = true;
+        const fallback = prepareLocalFallback(request, `已向原会话发送交接催写但未完整产出 HANDOFF.md（${lastReason}），已停住原会话并用最新对话记录续接`);
+        contextFile = fallback.contextFile;
+        resumePrompt = fallback.prompt;
+        writeStatus("starting", { stage: "handoff-fallback", handoffMode: "fallback", contextFile, nudgeError: lastReason, originalStopped: true });
+      }
+    } else {
+      // 显式关闭催写（仅限手动/配置指定）：第零阶段已确认原会话停止，直接使用最新本地记录续接
       usedFallback = true;
-      const fallback = prepareLocalFallback(request, "会话达到交接红线，已直接打断原会话并使用本地最新记录续接");
+      const fallback = prepareLocalFallback(request, "已确认原会话停止，按配置直接以本地最新记录续接");
       contextFile = fallback.contextFile;
       resumePrompt = fallback.prompt;
-      writeStatus("handoff-validated", { handoffMode: "fallback", contextFile });
-    } else {
-      await client.request("initialize", {
-        clientInfo: { name: DESKTOP_ORIGINATOR, title: "Codex Desktop", version: CLIENT_VERSION },
-        capabilities: { experimentalApi: true }
-      });
-      client.notify("initialized", {});
-
-      // 原会话已被原生停止按钮打断回到空闲：尝试一次短催写（90 秒 + 最多 4 次新增请求封顶）补写 HANDOFF.md；
-      // 桌面 App 持有 writer（active writer）或催写超时/未更新时，一律用最新本地会话记录兜底，绝不复用陈旧旧 HANDOFF 造成进度重复。
-      stage = "nudge";
-      writeStatus("starting");
-      let nudgeFinished = false;
-      try {
-        await client.request("thread/resume", {
-          threadId: request.oldThreadId,
-          cwd: request.project,
-          approvalPolicy: request.approval,
-          sandbox: request.sandbox
-        });
-        const nudgeParams = {
-          threadId: request.oldThreadId,
-          input: [{ type: "text", text: request.nudgePrompt, text_elements: [] }]
-        };
-        if (request.effort) nudgeParams.effort = request.effort;
-        const nudgeStarted = await client.request("turn/start", nudgeParams);
-        nudgeTurnId = typeof nudgeStarted?.turn?.id === "string" ? nudgeStarted.turn.id : "";
-        const nudgeStartedAtMs = now();
-        writeStatus("nudge-started");
-        const nudgeCompleted = await waitNudgeWithBudget(
-          client, request.oldThreadId, nudgeTurnId, nudgeMaxTurnMs,
-          () => countRequests(request.oldThreadId, nudgeStartedAtMs) > maxNudgeRequests,
-          () => writeStatus("nudge-budget-exceeded")
-        );
-        if (turnStatusOf(nudgeCompleted) !== "completed") {
-          throw new Error(`原会话催写未正常完成（${turnStatusOf(nudgeCompleted)}）`);
-        }
-        nudgeFinished = true;
-        writeStatus("nudge-completed");
-
-        const after = inspectHandoffFile(handoffFile);
-        if (!after.readable) throw new Error("催写完成后未找到有效的 HANDOFF.md");
-        const changed = !baseline.readable || after.hash !== baseline.hash || after.mtimeMs > baseline.mtimeMs + 1;
-        if (!changed) throw new Error("催写完成后 HANDOFF.md 没有更新");
-        const fileCheck = validateHandoffText(after.text);
-        if (!fileCheck.ok && fileCheck.reason === "sensitive-credentials") {
-          throw new Error("新的 HANDOFF.md 疑似含敏感凭据");
-        }
-        if (!fileCheck.ok) throw new Error(`新的 HANDOFF.md 缺少 ${fileCheck.missing.length} 个必需小节`);
-        writeStatus("handoff-validated", { handoffHash: after.hash });
-      } catch (nudgeError) {
-        if (/敏感凭据/.test(String(nudgeError?.message || ""))) throw nudgeError;
-        const nudgeMessage = cleanError(nudgeError);
-        nudgeFailureNote = nudgeMessage;
-        // 催写未完成（仍在运行/超时/超预算）时才向进行中的催写 turn 发 turn/interrupt；已正常结束的 turn 不重复发中断。
-        if (nudgeTurnId && !nudgeFinished) {
-          try { await client.request("turn/interrupt", { threadId: request.oldThreadId, turnId: nudgeTurnId }, 5_000); } catch { /* 忽略 */ }
-        }
-        let stopAfterNudge = { stopped: false };
-        try { stopAfterNudge = await stopViaUia(request.oldThreadId); } catch { /* 尽力而为 */ }
-        if (!stopAfterNudge?.stopped) {
-          throw new Error("原会话未能确认停止，拒绝在未停原会话的情况下新建聊天");
-        }
-        writeStatus("starting", { originalStopped: true, lastState: stopAfterNudge.lastState || "idle" });
-        usedFallback = true;
-        const fallback = prepareLocalFallback(request, `原会话已打断；催写未完成（${nudgeMessage}），改用最新会话记录续接`);
-        contextFile = fallback.contextFile;
-        resumePrompt = fallback.prompt;
-        writeStatus("handoff-validated", { handoffMode: "fallback", contextFile, nudgeError: nudgeMessage });
-      }
+      writeStatus("starting", { stage: "local-fallback", handoffMode: "fallback", contextFile, originalStopped: true });
     }
 
-    // 第三阶段：创建新会话（originator 设为桌面端，确保出现在 Codex 桌面 App 列表中）并发送续接指令。
+    // 第二阶段：此时原会话已停、交接上下文已就绪，才启动临时 app-server 创建新会话。
+    // 临时 app-server 只操作新会话（绝不 thread/resume 原会话，从根上避免 active writer 冲突）。
     stage = "resume";
+    child = spawnImpl(request.codexPath, ["app-server", "--stdio"], {
+      stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false, detached: false
+    });
+    const client = createAppServerClient(child);
+    await client.request("initialize", {
+      clientInfo: { name: DESKTOP_ORIGINATOR, title: "Codex Desktop", version: CLIENT_VERSION },
+      capabilities: { experimentalApi: true }
+    });
+    client.notify("initialized", {});
+
     const projectId = await matchingProjectId(client, request.project, request.oldThreadId, dependencies);
     const threadParams = {
       cwd: request.project,
@@ -591,7 +565,7 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
     const started = await client.request("thread/start", threadParams);
     newThreadId = typeof started?.thread?.id === "string" ? started.thread.id : "";
     if (!newThreadId) throw new Error("新会话创建后未返回会话 ID");
-    writeStatus("thread-created", { handoffMode: currentHandoffMode(), ...(nudgeFailureNote ? { nudgeError: nudgeFailureNote } : {}) });
+    writeStatus("thread-created", { handoffMode: currentHandoffMode(), originalStopped: true, ...(nudgeFailureNote ? { nudgeError: nudgeFailureNote } : {}) });
 
     const resumeParams = {
       threadId: newThreadId,
@@ -600,9 +574,9 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
     if (request.effort) resumeParams.effort = request.effort;
     const resumeStarted = await client.request("turn/start", resumeParams);
     resumeTurnId = typeof resumeStarted?.turn?.id === "string" ? resumeStarted.turn.id : "";
-    writeStatus("started", { handoffMode: currentHandoffMode(), turnStatus: "inProgress", contextFile });
-    // 所有模式（含本地兜底）都必须等新会话首轮真正执行完再关闭临时 app-server：
-    // 提前杀掉临时 app-server 会让它承载的首轮 turn 被掐死（空会话）。
+    writeStatus("started", { handoffMode: currentHandoffMode(), turnStatus: "inProgress", contextFile, originalStopped: true });
+
+    // 必须等新会话首轮真正执行完再关闭临时 app-server，避免掐死首轮留空会话
     let turnStatus = "completed";
     try {
       const completed = await waitWithTimeout(
@@ -614,7 +588,6 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
       turnStatus = "timeout";
     }
     const finalStatus = turnStatus === "completed" ? "completed" : "turn-ended";
-    // 新会话设置可区分的会话名，避免一排「阅读 HANDOFF.md 继续执行」同名无法分辨
     if (!dependencies.spawnImpl && newThreadId) {
       try {
         const customTitle = request.sessionTitle && !/^(阅读|请先阅读)/.test(request.sessionTitle.trim())
@@ -623,7 +596,6 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
         await client.request("thread/name/set", { threadId: newThreadId, name }, 5000).catch(() => null);
       } catch { /* 命名失败不影响交接 */ }
     }
-    // 先优雅关闭临时 app-server 释放新会话 writer 并刷盘状态，再按需唤起桌面 App 打开新会话
     try { child.stdin.end(); } catch { /* 已关闭 */ }
     await new Promise(r => setTimeout(r, 200));
     try { child.kill(); } catch { /* 已退出 */ }
@@ -643,7 +615,7 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
     };
   } catch (error) {
     writeStatus(newThreadId ? "uncertain" : "failed", { error: cleanError(error) });
-    return { ok: false, oldThreadId: request.oldThreadId, threadId: newThreadId, turnId: resumeTurnId, uncertain: Boolean(newThreadId), error: cleanError(error) };
+    return { ok: false, oldThreadId: request.oldThreadId, threadId: newThreadId, turnId: resumeTurnId, uncertain: Boolean(newThreadId), error: cleanError(error), nudgeSent, handoffMode: currentHandoffMode() };
   } finally {
     try { child?.stdin?.end(); } catch { /* 已关闭 */ }
     try { child?.kill(); } catch { /* 已退出 */ }
