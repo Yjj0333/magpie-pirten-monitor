@@ -1363,14 +1363,19 @@
           approve.disabled = handoffActionSaving;
           side.appendChild(approve);
         }
-        if (candidate.status === "failed" && candidate.sessionShortId && mode !== "auto") {
+        if (candidate.status === "failed" && candidate.sessionShortId) {
           const reset = document.createElement("button");
           reset.type = "button";
           reset.className = "btn btn-small";
           reset.setAttribute("data-reset-handoff", candidate.id);
-          reset.textContent = "允许重试";
+          const confirmingReset = mode === "auto" && pendingHandoffConfirmation === "reset:" + candidate.id;
+          reset.textContent = confirmingReset ? "确认立即重试" : "允许重试";
           reset.disabled = handoffActionSaving;
-          reset.title = "清除该会话的失败记录；不会自动执行，需再次点击“开始交接”并确认";
+          reset.title = mode === "auto"
+            ? "立即清除该会话失败记录并仅对它重试一次（会打断原会话并新建会话续接）"
+            : mode === "semi"
+              ? "清除该会话的失败记录；随后点击“开始交接”并确认"
+              : "清除该会话的失败记录（仅预演不会执行）";
           side.appendChild(reset);
         }
         candidateRow.appendChild(side);
@@ -1452,14 +1457,23 @@
 
   async function resetAutoHandoff(candidateId) {
     if (handoffActionSaving || !currentViewModel) return;
-    if (currentViewModel.options.autoHandoffMode === "auto") return;
+    const mode = currentViewModel.options.autoHandoffMode;
+    if (mode === "auto" && !requireSecondHandoffClick("reset:" + candidateId)) {
+      handoffLocalNotice = "请再次点击“确认立即重试”：将立即打断该原会话并只对它交接一次，6 秒内未确认则取消。";
+      renderAutoHandoff(currentViewModel);
+      return;
+    }
     handoffActionSaving = true;
     handoffLocalNotice = "";
     renderAutoHandoff(currentViewModel);
     const ok = await persistOptionsAndRender({ autoHandoffResetId: candidateId + ":" + Date.now() });
     handoffActionSaving = false;
     handoffLocalNotice = ok
-      ? "已清除该会话的失败记录；请点击“开始交接”并二次确认重试，不会自动执行。"
+      ? mode === "auto"
+        ? "已提交该会话的单次重试，正在后台执行；请稍后查看会话状态。"
+        : mode === "semi"
+          ? "已清除该会话的失败记录；请点击“开始交接”并二次确认重试。"
+          : "已清除该会话的失败记录（当前仅预演不会执行）。"
       : "清除失败记录失败，请稍后再试。";
     if (ok) {
       userOptions = Object.assign({}, userOptions, { autoHandoffResetId: "" });

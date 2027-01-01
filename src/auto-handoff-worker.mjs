@@ -3,6 +3,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { inspectHandoffFile, validateHandoffText } from "./handoff-file.mjs";
+import { writeFallbackContext, buildFallbackResumePrompt, findRolloutFile } from "./handoff-fallback.mjs";
 
 const CLIENT_NAME = "magpie-pirten-monitor";
 const CLIENT_VERSION = "1.0.0";
@@ -60,8 +61,37 @@ export function normalizeDesktopHandoffRequest(raw = {}) {
     approval: "never",
     modelProvider: typeof raw.modelProvider === "string" && /^[A-Za-z0-9_.-]+$/.test(raw.modelProvider)
       ? raw.modelProvider : "magpie",
-    openDesktop: raw.openDesktop !== false
+    openDesktop: raw.openDesktop !== false,
+    nudgeFirst: raw.nudgeFirst === true,
+    codexHome: typeof raw.codexHome === "string" ? raw.codexHome.trim() : "",
+    sessionTitle: typeof raw.sessionTitle === "string" ? raw.sessionTitle.slice(0, 160) : "",
+    totalCalls: Number(raw.totalCalls) || 0
   };
+}
+
+function prepareLocalFallback(request, reason) {
+  const fallbackReason = String(reason || "会话变红直接打断交接").replace(/\s+/g, " ").slice(0, 200);
+  try {
+    const written = writeFallbackContext({
+      project: request.project,
+      oldThreadId: request.oldThreadId,
+      codexHome: request.codexHome,
+      title: request.sessionTitle,
+      totalCalls: request.totalCalls,
+      reason: fallbackReason
+    });
+    return { contextFile: written.contextFile, prompt: buildFallbackResumePrompt(written.contextFile, fallbackReason) };
+  } catch (error) {
+    const rolloutFile = findRolloutFile(request.codexHome, request.oldThreadId);
+    const prompt = [
+      `请立即接手原会话未完成的任务（原会话已按红色预警直接中断：${fallbackReason}）。`,
+      "请依次执行：",
+      `1. 阅读项目根目录的 HANDOFF.md（如存在，作为背景参考，注意可能不是最新进度）。${rolloutFile ? `并用只读方式查看原会话本地记录末尾（最后约 300 行）以了解最新指令、改动与卡点：${rolloutFile}` : "并运行 git log -5 与 git diff 了解最近进展。"}`,
+      "2. 运行 git status 与 git diff --stat 核对当前工作区实际进度，分清已完成和未完成的改动。",
+      "3. 直接从中断处继续完成剩余任务，不要重复已完成的修改；仅执行原任务授权范围内的工作，需要用户确认时再停下说明。"
+    ].join("\n");
+    return { contextFile: "", prompt, fallbackError: cleanError(error) };
+  }
 }
 
 function createAppServerClient(child) {
@@ -249,6 +279,9 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
   let nudgeTurnId = "";
   let resumeTurnId = "";
   let child;
+  let usedFallback = false;
+  let contextFile = "";
+  let resumePrompt = request.prompt;
   let stage = "init";
   const writeStatus = (status, extra = {}) => {
     atomicWriteJson(request.statusFile, {
@@ -264,55 +297,101 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
     child = spawnImpl(request.codexPath, ["app-server", "--stdio"], {
       stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false, detached: false
     });
-    const client = createAppServerClient(child);
+    let client = createAppServerClient(child);
     try {
-      await client.request("initialize", {
-        clientInfo: { name: CLIENT_NAME, title: "Magpie Pirten Monitor", version: CLIENT_VERSION },
-        capabilities: { experimentalApi: true }
-      });
-      client.notify("initialized", {});
+      if (!request.nudgeFirst) {
+        // 默认模式：变红后直接打断原会话当前回合，不等它完成也不让它再写 HANDOFF，立即用本地记录续接。
+        stage = "interrupt";
+        try {
+          await client.request("initialize", {
+            clientInfo: { name: CLIENT_NAME, title: "Magpie Pirten Monitor", version: CLIENT_VERSION },
+            capabilities: { experimentalApi: true }
+          });
+          client.notify("initialized", {});
+          const resumed = await client.request("thread/resume", {
+            threadId: request.oldThreadId,
+            cwd: request.project,
+            model: request.model,
+            modelProvider: request.modelProvider,
+            approvalPolicy: request.approval,
+            sandbox: request.sandbox
+          }, 20_000);
+          const turns = Array.isArray(resumed?.thread?.turns) ? resumed.thread.turns : [];
+          const activeTurn = [...turns].reverse().find(item => item && item.status === "inProgress");
+          if (activeTurn?.id) {
+            await client.request("turn/interrupt", { threadId: request.oldThreadId, turnId: activeTurn.id }, 10_000);
+          }
+        } catch { /* 打断是尽力而为，失败不阻塞后续新建续接 */ }
+        try { child.stdin.end(); } catch { /* 忽略 */ }
+        try { child.kill(); } catch { /* 忽略 */ }
+        child = spawnImpl(request.codexPath, ["app-server", "--stdio"], {
+          stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false, detached: false
+        });
+        client = createAppServerClient(child);
+        await client.request("initialize", {
+          clientInfo: { name: CLIENT_NAME, title: "Magpie Pirten Monitor", version: CLIENT_VERSION },
+          capabilities: { experimentalApi: true }
+        });
+        client.notify("initialized", {});
+        usedFallback = true;
+        const fallback = prepareLocalFallback(request, "会话达到交接红线，已直接打断原会话并使用本地最新记录续接");
+        contextFile = fallback.contextFile;
+        resumePrompt = fallback.prompt;
+        writeStatus("handoff-validated", { handoffMode: "fallback", contextFile });
+      } else {
+        await client.request("initialize", {
+          clientInfo: { name: CLIENT_NAME, title: "Magpie Pirten Monitor", version: CLIENT_VERSION },
+          capabilities: { experimentalApi: true }
+        });
+        client.notify("initialized", {});
 
-      // 第一阶段：恢复原会话并自动发送“催写 HANDOFF.md”指令。
-      stage = "nudge";
-      writeStatus("starting");
-      await client.request("thread/resume", {
-        threadId: request.oldThreadId,
-        cwd: request.project,
-        model: request.model,
-        modelProvider: request.modelProvider,
-        approvalPolicy: request.approval,
-        sandbox: request.sandbox
-      });
-      const nudgeParams = {
-        threadId: request.oldThreadId,
-        input: [{ type: "text", text: request.nudgePrompt, text_elements: [] }]
-      };
-      if (request.effort) nudgeParams.effort = request.effort;
-      const nudgeStarted = await client.request("turn/start", nudgeParams);
-      nudgeTurnId = typeof nudgeStarted?.turn?.id === "string" ? nudgeStarted.turn.id : "";
-      writeStatus("nudge-started");
-      const nudgeCompleted = await waitWithTimeout(
-        client.waitForTurn(request.oldThreadId, nudgeTurnId), maxTurnMs, "原会话催写超时，未创建新会话"
-      );
-      if (turnStatusOf(nudgeCompleted) !== "completed") {
-        throw new Error(`原会话催写未正常完成（${turnStatusOf(nudgeCompleted)}），未创建新会话`);
-      }
-      writeStatus("nudge-completed");
+        // 可选催写模式：恢复原会话并自动发送“催写 HANDOFF.md”指令。
+        stage = "nudge";
+        writeStatus("starting");
+        try {
+          await client.request("thread/resume", {
+            threadId: request.oldThreadId,
+            cwd: request.project,
+            model: request.model,
+            modelProvider: request.modelProvider,
+            approvalPolicy: request.approval,
+            sandbox: request.sandbox
+          });
+          const nudgeParams = {
+            threadId: request.oldThreadId,
+            input: [{ type: "text", text: request.nudgePrompt, text_elements: [] }]
+          };
+          if (request.effort) nudgeParams.effort = request.effort;
+          const nudgeStarted = await client.request("turn/start", nudgeParams);
+          nudgeTurnId = typeof nudgeStarted?.turn?.id === "string" ? nudgeStarted.turn.id : "";
+          writeStatus("nudge-started");
+          const nudgeCompleted = await waitWithTimeout(
+            client.waitForTurn(request.oldThreadId, nudgeTurnId), maxTurnMs, "原会话催写超时"
+          );
+          if (turnStatusOf(nudgeCompleted) !== "completed") {
+            throw new Error(`原会话催写未正常完成（${turnStatusOf(nudgeCompleted)}）`);
+          }
+          writeStatus("nudge-completed");
 
-      // 第二阶段前置条件：必须看到本轮催写产生的新 HANDOFF.md，并通过五节/敏感凭据校验。
-      stage = "validate";
-      const after = inspectHandoffFile(handoffFile);
-      if (!after.readable) throw new Error("催写完成后未找到有效的 HANDOFF.md，未创建新会话");
-      const changed = !baseline.readable || after.hash !== baseline.hash || after.mtimeMs > baseline.mtimeMs + 1;
-      if (!changed) throw new Error("催写完成后 HANDOFF.md 没有更新，未创建新会话");
-      const fileCheck = validateHandoffText(after.text);
-      if (!fileCheck.ok) {
-        if (fileCheck.reason === "missing-sections") {
-          throw new Error(`新的 HANDOFF.md 缺少 ${fileCheck.missing.length} 个必需小节，未创建新会话`);
+          const after = inspectHandoffFile(handoffFile);
+          if (!after.readable) throw new Error("催写完成后未找到有效的 HANDOFF.md");
+          const changed = !baseline.readable || after.hash !== baseline.hash || after.mtimeMs > baseline.mtimeMs + 1;
+          if (!changed) throw new Error("催写完成后 HANDOFF.md 没有更新");
+          const fileCheck = validateHandoffText(after.text);
+          if (!fileCheck.ok && fileCheck.reason === "sensitive-credentials") {
+            throw new Error("新的 HANDOFF.md 疑似含敏感凭据");
+          }
+          if (!fileCheck.ok) throw new Error(`新的 HANDOFF.md 缺少 ${fileCheck.missing.length} 个必需小节`);
+          writeStatus("handoff-validated", { handoffHash: after.hash });
+        } catch (nudgeError) {
+          if (/敏感凭据/.test(String(nudgeError?.message || ""))) throw nudgeError;
+          usedFallback = true;
+          const fallback = prepareLocalFallback(request, `催写未完成（${cleanError(nudgeError)}），改用本地最新记录续接`);
+          contextFile = fallback.contextFile;
+          resumePrompt = fallback.prompt;
+          writeStatus("handoff-validated", { handoffMode: "fallback", contextFile });
         }
-        throw new Error("新的 HANDOFF.md 疑似含敏感凭据，未创建新会话");
       }
-      writeStatus("handoff-validated", { handoffHash: after.hash });
 
       // 第三阶段：创建新会话并发送续接指令。
       stage = "resume";
@@ -329,22 +408,33 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
       const started = await client.request("thread/start", threadParams);
       newThreadId = typeof started?.thread?.id === "string" ? started.thread.id : "";
       if (!newThreadId) throw new Error("新会话创建后未返回会话 ID");
-      writeStatus("thread-created");
+      writeStatus("thread-created", { handoffMode: usedFallback ? "fallback" : "nudged" });
 
       const resumeParams = {
         threadId: newThreadId,
-        input: [{ type: "text", text: request.prompt, text_elements: [] }]
+        input: [{ type: "text", text: resumePrompt, text_elements: [] }]
       };
       if (request.effort) resumeParams.effort = request.effort;
       const resumeStarted = await client.request("turn/start", resumeParams);
       resumeTurnId = typeof resumeStarted?.turn?.id === "string" ? resumeStarted.turn.id : "";
-      writeStatus("started", { desktopOpenRequested: request.openDesktop ? openThread(newThreadId) : false });
+      writeStatus("started", {
+        desktopOpenRequested: request.openDesktop ? openThread(newThreadId) : false,
+        handoffMode: usedFallback ? "fallback" : "nudged",
+        contextFile
+      });
+      if (usedFallback) {
+        // 兜底直接续接不阻塞等待新会话跑完首轮，避免长任务超时把已成功交接误判为不确定。
+        return {
+          ok: true, oldThreadId: request.oldThreadId, threadId: newThreadId,
+          turnId: resumeTurnId, status: "started", handoffMode: "fallback"
+        };
+      }
       const completed = await waitWithTimeout(
         client.waitForTurn(newThreadId, resumeTurnId), maxTurnMs, "新会话首轮响应超时"
       );
       const turnStatus = turnStatusOf(completed);
-      writeStatus(turnStatus === "completed" ? "completed" : "turn-ended", { turnStatus });
-      return { ok: turnStatus === "completed", oldThreadId: request.oldThreadId, threadId: newThreadId, turnId: resumeTurnId, status: turnStatus };
+      writeStatus(turnStatus === "completed" ? "completed" : "turn-ended", { turnStatus, handoffMode: "nudged" });
+      return { ok: turnStatus === "completed", oldThreadId: request.oldThreadId, threadId: newThreadId, turnId: resumeTurnId, status: turnStatus, handoffMode: "nudged" };
     } finally {
       try { child.stdin.end(); } catch { /* 已关闭 */ }
     }
@@ -373,7 +463,13 @@ export function normalizeOrcaHandoffRequest(raw = {}) {
   if (!fs.statSync(orcaPath, { throwIfNoEntry: false })?.isFile()) throw new Error("orca-cli-missing");
   if (!prompt || prompt.length > 4000 || /[\0]/.test(prompt)) throw new Error("invalid-prompt");
   if (!nudgePrompt || nudgePrompt.length > 4000 || /[\0]/.test(nudgePrompt)) throw new Error("invalid-nudge-prompt");
-  return { backend: "orca", modality, project, orcaPath, statusFile, oldThreadId, orcaSessionId, prompt, nudgePrompt };
+  return {
+    backend: "orca", modality, project, orcaPath, statusFile, oldThreadId, orcaSessionId, prompt, nudgePrompt,
+    nudgeFirst: raw.nudgeFirst === true,
+    codexHome: typeof raw.codexHome === "string" ? raw.codexHome.trim() : "",
+    sessionTitle: typeof raw.sessionTitle === "string" ? raw.sessionTitle.slice(0, 160) : "",
+    totalCalls: Number(raw.totalCalls) || 0
+  };
 }
 
 function parseOrcaJson(text) {
@@ -555,6 +651,9 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
   let newSessionId = "";
   let orcaRequestId = "";
   let stage = "init";
+  let usedFallback = false;
+  let contextFile = "";
+  let resumePrompt = request.prompt;
   const writeStatus = (status, extra = {}) => {
     atomicWriteJson(request.statusFile, {
       status, stage, backend: "orca", oldThreadId: request.oldThreadId,
@@ -564,77 +663,100 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
     });
   };
 
+  const useLocalFallback = reason => {
+    usedFallback = true;
+    const fallback = prepareLocalFallback(request, reason);
+    contextFile = fallback.contextFile;
+    resumePrompt = fallback.prompt;
+    writeStatus("handoff-validated", { handoffMode: "fallback", contextFile });
+  };
+
   try {
     writeStatus("starting");
     const baseline = inspectHandoffFile(handoffFile);
 
-    // 第一阶段：通过 Orca 聊天代理或终端代理发送“催写 HANDOFF.md”，并等待本轮结束。
-    stage = "nudge";
-    const show = await runCli(request.orcaPath, ["agent", "show", request.orcaSessionId, "--json"], { timeoutMs: 30_000 });
-    const showError = orcaEnvelopeError(show);
-    if (showError) throw new Error(`未找到 Orca 原会话：${showError}`);
-    const places = show.json?.result?.places;
-    if (!Array.isArray(places) || places.length === 0) {
-      throw new Error("Orca 原会话当前未在 Orca 中打开，无法自动发送催写");
-    }
-    if (request.modality === "terminal") {
-      const place = places.find(item => item && item.kind === "terminal");
-      if (!place) throw new Error("Orca 原会话当前不是终端代理，无法通过终端发送催写");
-      const terminalHandle = String(place.terminalHandle || "").trim();
-      if (!/^term_[A-Za-z0-9-]+$/i.test(terminalHandle)) {
-        throw new Error("未找到 Orca 终端代理的终端句柄，无法发送催写");
-      }
-      if (/^(?:working|running|busy|starting)$/i.test(String(place.state || ""))) {
-        throw new Error("Orca 终端代理仍在运行，未发送催写");
-      }
-      const terminalSend = await runCli(request.orcaPath, [
-        "terminal", "send", "--terminal", terminalHandle,
-        "--text", request.nudgePrompt, "--enter", "--wait-submit", "30", "--json"
-      ], { timeoutMs: 90_000 });
-      const sendError = orcaEnvelopeError(terminalSend);
-      if (sendError) {
-        const sendErrorCode = String(terminalSend?.json?.error?.code || "");
-        if (sendErrorCode === "agent_prompt_blocked" || /agent_prompt_blocked|waiting for (?:permission|approval|trust)/i.test(sendError)) {
-          throw new Error("Orca 终端代理停在权限或信任确认菜单，请先在 Orca 中手动处理");
+    if (!request.nudgeFirst) {
+      // 默认模式：变红后直接打断原会话，不等它完成，直接用本地最新会话记录续接。
+      stage = "interrupt";
+      try {
+        const show = await runCli(request.orcaPath, ["agent", "show", request.orcaSessionId, "--json"], { timeoutMs: 15_000 });
+        const places = Array.isArray(show.json?.result?.places) ? show.json.result.places : [];
+        const terminalPlace = places.find(item => item && item.kind === "terminal");
+        const terminalHandle = String(terminalPlace?.terminalHandle || "").trim();
+        if (request.modality === "terminal" && /^term_[A-Za-z0-9-]+$/i.test(terminalHandle)) {
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            await runCli(request.orcaPath, [
+              "terminal", "send", "--terminal", terminalHandle, "--interrupt", "--json"
+            ], { timeoutMs: 15_000 }).catch(() => null);
+            await new Promise(resolve => setTimeout(resolve, attempt === 0 ? 1200 : 0));
+            const afterShow = await runCli(request.orcaPath, ["agent", "show", request.orcaSessionId, "--json"], { timeoutMs: 15_000 }).catch(() => null);
+            const afterPlaces = Array.isArray(afterShow?.json?.result?.places) ? afterShow.json.result.places : [];
+            const afterPlace = afterPlaces.find(item => item && item.kind === "terminal");
+            if (!/^(?:working|running|busy|starting)$/i.test(String(afterPlace?.state || ""))) break;
+          }
         }
-        throw new Error(`向 Orca 终端代理发送催写失败：${sendError}`);
-      }
-      writeStatus("nudge-started", { orcaTerminalHandle: terminalHandle });
-      await waitForOrcaTerminalTurn(
-        runCli, request.orcaPath, request.orcaSessionId, terminalHandle,
-        handoffFile, baseline, Date.now() + maxTurnMs
-      );
+      } catch { /* 原会话可能已关闭或报错退出，继续走本地兜底 */ }
+      useLocalFallback("会话达到交接红线，已直接打断原会话并使用本地最新记录续接");
     } else {
-      const place = places.find(item => item && item.kind === "chat");
-      if (!place) {
-        throw new Error("Orca 原会话当前不是聊天代理，无法通过聊天接口发送催写");
-      }
-      const send = await runCli(request.orcaPath, ["agent", "send", request.orcaSessionId, request.nudgePrompt, "--json"], {
-        timeoutMs: 60_000
-      });
-      const sendError = orcaEnvelopeError(send);
-      if (sendError) throw new Error(`向 Orca 原会话发送催写失败：${sendError}`);
-      orcaRequestId = findFirstString(send.json, ["requestId", "request_id"]) || "";
-      if (!orcaRequestId) throw new Error("Orca 未返回发送请求 ID，未创建新会话");
-      writeStatus("nudge-started", { orcaRequestId });
-      await waitForOrcaTurn(runCli, request.orcaPath, orcaRequestId, Date.now() + maxTurnMs);
-    }
-    writeStatus("nudge-completed");
+      try {
+        // 可选催写模式：通过 Orca 聊天代理或终端代理发送“催写 HANDOFF.md”，并等待本轮结束。
+        stage = "nudge";
+        const show = await runCli(request.orcaPath, ["agent", "show", request.orcaSessionId, "--json"], { timeoutMs: 30_000 });
+        const showError = orcaEnvelopeError(show);
+        if (showError) throw new Error(`未找到 Orca 原会话：${showError}`);
+        const places = show.json?.result?.places;
+        if (!Array.isArray(places) || places.length === 0) {
+          throw new Error("Orca 原会话当前未在 Orca 中打开");
+        }
+        if (request.modality === "terminal") {
+          const place = places.find(item => item && item.kind === "terminal");
+          if (!place) throw new Error("Orca 原会话当前不是终端代理");
+          const terminalHandle = String(place.terminalHandle || "").trim();
+          if (!/^term_[A-Za-z0-9-]+$/i.test(terminalHandle)) {
+            throw new Error("未找到 Orca 终端代理的终端句柄");
+          }
+          const terminalSend = await runCli(request.orcaPath, [
+            "terminal", "send", "--terminal", terminalHandle,
+            "--text", request.nudgePrompt, "--enter", "--wait-submit", "30", "--json"
+          ], { timeoutMs: 90_000 });
+          const sendError = orcaEnvelopeError(terminalSend);
+          if (sendError) throw new Error(`向 Orca 终端代理发送催写失败：${sendError}`);
+          writeStatus("nudge-started", { orcaTerminalHandle: terminalHandle });
+          await waitForOrcaTerminalTurn(
+            runCli, request.orcaPath, request.orcaSessionId, terminalHandle,
+            handoffFile, baseline, Date.now() + maxTurnMs
+          );
+        } else {
+          const place = places.find(item => item && item.kind === "chat");
+          if (!place) throw new Error("Orca 原会话当前不是聊天代理");
+          const send = await runCli(request.orcaPath, ["agent", "send", request.orcaSessionId, request.nudgePrompt, "--json"], {
+            timeoutMs: 60_000
+          });
+          const sendError = orcaEnvelopeError(send);
+          if (sendError) throw new Error(`向 Orca 原会话发送催写失败：${sendError}`);
+          orcaRequestId = findFirstString(send.json, ["requestId", "request_id"]) || "";
+          if (!orcaRequestId) throw new Error("Orca 未返回发送请求 ID");
+          writeStatus("nudge-started", { orcaRequestId });
+          await waitForOrcaTurn(runCli, request.orcaPath, orcaRequestId, Date.now() + maxTurnMs);
+        }
+        writeStatus("nudge-completed");
 
-    // 第二阶段前置条件：必须看到本轮催写产生的新 HANDOFF.md，并通过五节/敏感凭据校验。
-    stage = "validate";
-    const after = inspectHandoffFile(handoffFile);
-    if (!after.readable) throw new Error("催写完成后未找到有效的 HANDOFF.md，未创建新会话");
-    const changed = !baseline.readable || after.hash !== baseline.hash || after.mtimeMs > baseline.mtimeMs + 1;
-    if (!changed) throw new Error("催写完成后 HANDOFF.md 没有更新，未创建新会话");
-    const fileCheck = validateHandoffText(after.text);
-    if (!fileCheck.ok) {
-      if (fileCheck.reason === "missing-sections") {
-        throw new Error(`新的 HANDOFF.md 缺少 ${fileCheck.missing.length} 个必需小节，未创建新会话`);
+        stage = "validate";
+        const after = inspectHandoffFile(handoffFile);
+        if (!after.readable) throw new Error("催写完成后未找到有效的 HANDOFF.md");
+        const changed = !baseline.readable || after.hash !== baseline.hash || after.mtimeMs > baseline.mtimeMs + 1;
+        if (!changed) throw new Error("催写完成后 HANDOFF.md 没有更新");
+        const fileCheck = validateHandoffText(after.text);
+        if (!fileCheck.ok && fileCheck.reason === "sensitive-credentials") {
+          throw new Error("新的 HANDOFF.md 疑似含敏感凭据");
+        }
+        if (!fileCheck.ok) throw new Error(`新的 HANDOFF.md 缺少 ${fileCheck.missing.length} 个必需小节`);
+        writeStatus("handoff-validated", { handoffHash: after.hash });
+      } catch (nudgeError) {
+        if (/敏感凭据/.test(String(nudgeError?.message || ""))) throw nudgeError;
+        useLocalFallback(`催写未完成（${cleanError(nudgeError)}），改用本地最新记录续接`);
       }
-      throw new Error("新的 HANDOFF.md 疑似含敏感凭据，未创建新会话");
     }
-    writeStatus("handoff-validated", { handoffHash: after.hash });
 
     // 第三阶段：在 Orca 同项目新建同类代理并提交续接任务。
     stage = "resume";
@@ -642,7 +764,7 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
     const launch = await runCli(request.orcaPath, [
       "agent", "launch", "--agent", "codex",
       "--worktree", `path:${request.project}`,
-      "--prompt", request.prompt,
+      "--prompt", resumePrompt,
       "--surface", launchSurface, "--focus", "--json"
     ], { timeoutMs: 120_000 });
     const launchError = orcaEnvelopeError(launch);
@@ -662,14 +784,15 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
     if (/^(?:failed|refused|rejected)$/i.test(promptOutcome)) {
       throw new Error(`Orca 新${launchLabel}未接受续接任务（${promptOutcome}）`);
     }
-    writeStatus("thread-created", { threadId: newSessionId, orcaOutcomeKind: outcomeKind, orcaHandle: handle });
-    // 新建聊天及首轮任务已由 Orca 接受；不阻塞等待新会话完成，避免重复创建。
+    writeStatus("thread-created", { threadId: newSessionId, orcaOutcomeKind: outcomeKind, orcaHandle: handle, handoffMode: usedFallback ? "fallback" : "nudged" });
+    // 新建会话及首轮任务已由 Orca 接受；不阻塞等待新会话完成，避免重复创建。
     writeStatus("started", {
-      threadId: newSessionId, orcaOutcomeKind: outcomeKind, orcaHandle: handle, promptOutcome
+      threadId: newSessionId, orcaOutcomeKind: outcomeKind, orcaHandle: handle, promptOutcome,
+      handoffMode: usedFallback ? "fallback" : "nudged", contextFile
     });
     return {
       ok: true, backend: "orca", oldThreadId: request.oldThreadId,
-      threadId: newSessionId, turnId: "", status: "started"
+      threadId: newSessionId, turnId: "", status: "started", handoffMode: usedFallback ? "fallback" : "nudged"
     };
   } catch (error) {
     writeStatus(newSessionId ? "uncertain" : "failed", {

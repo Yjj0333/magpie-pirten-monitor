@@ -120,6 +120,8 @@ test("同项目存在多个会话时优先最近活跃会话，不被更早的�
 
 test("同项目多个并行会话分别跟踪、可备注区分，并按项目串行交接加冷却", async t => {
   const f = fixture(t);
+  f.session.totalCalls = 20;
+  f.session.strictTurns = 10;
   const secondId = "22222222-2222-4222-8222-222222222222";
   const reqA = recordGatewayRequest(f.state,
     { model: "pirten/gpt-6.3-astra", input: "继续重构登录页" },
@@ -339,15 +341,18 @@ test("文件不变也会随原会话达到预警而更新候选，执行前状�
   const candidate = manager.getView().projects[0].candidate;
   assert.equal(candidate.status, "ready");
   assert.ok(candidate.profile);
-  f.session.inFlightCount = 1;
+  f.session.totalCalls = 10;
+  f.session.strictTurns = 10;
   manager.configure({ ...f.options, autoHandoffMode: "semi", autoHandoffApproveId: `${manager.getView().runId}:${candidate.id}` }, f.state);
   await manager.drain();
   assert.equal(calls.length, 0);
   assert.equal(manager.getView().projects[0].candidate.status, "waiting");
 });
 
-test("同项目运行中的会话应显示运行中并保留会话身份，响应结束后立即变为可交接", async t => {
+test("未达红线的运行中会话显示运行中，一旦变红即使仍在运行也立即交接", async t => {
   const f = fixture(t);
+  f.session.totalCalls = 20;
+  f.session.strictTurns = 10;
   f.session.inFlightCount = 1;
   const calls = [];
   const manager = managerFor(f, calls);
@@ -359,22 +364,16 @@ test("同项目运行中的会话应显示运行中并保留会话身份，响�
   assert.equal(candidate.sessionShortId, "111111…1111");
   assert.ok(candidate.profile);
   assert.match(candidate.reason, /运行/);
-  assert.equal(calls.length, 0, "运行中不得执行交接");
+  assert.equal(calls.length, 0, "未达红线且运行中不交接");
 
-  fs.writeFileSync(path.join(f.project, "HANDOFF.md"), HANDOFF + "当前会话新写入的交接内容。\n");
-  manager.tick(f.state);
-  candidate = manager.getView().projects[0].candidate;
-  assert.equal(candidate.status, "waiting");
-  assert.equal(candidate.waitingKind, "running", "文件变化后仍需等本轮请求结束");
-  assert.equal(calls.length, 0);
-
-  f.session.inFlightCount = 0;
+  f.session.totalCalls = 67;
+  f.session.strictTurns = 56;
   manager.tick(f.state);
   await manager.drain();
   candidate = manager.getView().projects[0].candidate;
   assert.equal(candidate.status, "launched");
   assert.equal(candidate.waitingKind, "");
-  assert.equal(calls.length, 1, "响应结束后应立刻识别为可交接并按全自动执行");
+  assert.equal(calls.length, 1, "达到红线后无需等本轮响应结束，立即交接");
 });
 
 test("只有已归档会话时不冒充未达预警，并清除残留的旧会话信息", t => {
@@ -423,7 +422,7 @@ test("从预演切到全自动时，空闲预警会话立即发起一次两段�
   manager.configure(f.options, f.state);
   const previewCandidate = manager.getView().projects[0].candidate;
   assert.equal(previewCandidate.status, "ready");
-  assert.match(previewCandidate.reason, /先向原会话发送催写/);
+  assert.match(previewCandidate.reason, /立即打断原会话/);
   assert.equal(calls.length, 0, "仅预演绝不发送催写指令或新建会话");
   fs.writeFileSync(path.join(f.project, "HANDOFF.md"), HANDOFF + "预演期间新增。\n");
   manager.tick(f.state);
@@ -523,6 +522,7 @@ test("Orca 聊天后端：发现 CLI、校验 Codex→Orca 会话映射、构建
   const orcaPath = path.join(f.root, "bin", "orca.exe");
   fs.writeFileSync(orcaPath, "synthetic");
   assert.equal(findOrcaExecutable({ explicitPath: orcaPath, env: { PATH: "" }, home: f.home, allowRegistry: false }), orcaPath);
+  assert.equal(findOrcaExecutable({ env: { Path: path.dirname(orcaPath) }, home: f.home, allowRegistry: false }), orcaPath, "兼容 Bun 下只有大驼峰 Path 的环境");
   const orcaSessionId = "33333333-3333-4333-8333-333333333333";
   const base = { id: "candidate-orca", project: f.project, provider: "pirten", model: "gpt-6.3-astra", clientSessionId: SESSION_ID, orcaSessionId, profile: {
     model: "pirten/gpt-6.3-astra", cwd: f.project, sandbox: "workspace-write", approval: "never", effort: "high"
@@ -574,7 +574,7 @@ test("Orca 聊天按半自动确认只执行一次，并记录 Orca 原会话 ID
   assert.equal(candidate.status, "ready");
   assert.equal(candidate.backend, "orca");
   assert.equal(candidate.canApprove, false);
-  assert.match(candidate.reason, /通过 Orca 先向原聊天会话发送催写/);
+  assert.match(candidate.reason, /一旦变红立即接管/);
   assert.equal(calls.length, 0, "仅预演不执行");
 
   manager.configure({ ...previewOptions, autoHandoffMode: "semi" }, f.state);
@@ -638,7 +638,7 @@ test("Orca 终端代理（CLI 模式）可预览并透传 terminal 模式执行�
   let candidate = view.projects[0].candidate;
   assert.equal(candidate.status, "ready");
   assert.equal(candidate.backend, "orca");
-  assert.match(candidate.reason, /Orca 先向原终端代理（CLI 模式）发送催写/);
+  assert.match(candidate.reason, /打断原终端代理/);
   assert.equal(calls.length, 0, "仅预演不执行");
 
   manager.configure({ ...previewOptions, autoHandoffMode: "semi" }, f.state);
@@ -754,6 +754,38 @@ test("失败锁不会自动重试，但半自动下可手动清除失败记录�
   assert.equal(calls.length, 2, "手动清除后需再次点击开始交接并确认才会重试");
 });
 
+test("全自动下失败会话可手动单次重试，其他失败锁不受影响", async t => {
+  const f = fixture(t);
+  let calls = 0;
+  let shouldFail = true;
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => f.now + 5000, home: f.home, codexHome: f.codexHome,
+    env: { LOCALAPPDATA: f.localAppData, PATH: "" },
+    executor: async () => {
+      calls += 1;
+      if (shouldFail) throw new Error("synthetic-orca-failure");
+      return { accepted: true, backend: "desktop", threadId: NEW_THREAD_ID_FOR_TEST, handoffMode: "fallback" };
+    }
+  });
+  t.after(() => manager.dispose());
+  manager.configure({ ...f.options, autoHandoffMode: "auto" }, f.state);
+  await manager.drain();
+  assert.equal(calls, 1);
+  assert.equal(manager.getView().projects[0].candidate.status, "failed");
+
+  shouldFail = false;
+  manager.configure(normalizeOptions({
+    ...f.options, autoHandoffMode: "auto", autoHandoffResetId: `${manager.getView().projects[0].candidate.id}:${f.now + 8000}`
+  }), f.state);
+  await manager.drain();
+  assert.equal(calls, 2, "手动确认重试后立即对该会话再执行一次");
+  assert.equal(manager.getView().projects[0].candidate.status, "launched");
+  assert.match(manager.getView().projects[0].candidate.reason, /本地最新记录/);
+  await manager.drain();
+  assert.equal(calls, 2, "重试后不会继续自动重试");
+});
+const NEW_THREAD_ID_FOR_TEST = "22222222-2222-4222-8222-222222222222";
+
 test("桌面后端不依赖 Windows Terminal，半自动仍只执行一次", async t => {
   const f = fixture(t);
   fs.rmSync(f.wtPath);
@@ -797,7 +829,7 @@ test("两段式交接进度会实时反映在候选状态中，完成后才标�
   assert.equal(calls.length, 1);
   assert.equal(typeof progress, "function");
   assert.equal(manager.getView().projects[0].candidate.status, "starting");
-  assert.match(manager.getView().projects[0].candidate.reason, /正在准备向原会话发送催写/);
+  assert.match(manager.getView().projects[0].candidate.reason, /正在准备交接/);
   progress("nudge-started");
   assert.match(manager.getView().projects[0].candidate.reason, /已向原会话发送催写 HANDOFF\.md 指令，等待本轮完成/);
   f.session.inFlightCount = 1;
@@ -805,12 +837,12 @@ test("两段式交接进度会实时反映在候选状态中，完成后才标�
   assert.equal(manager.getView().projects[0].candidate.status, "starting", "催写轮次进行中仍应显示交接进度");
   assert.match(manager.getView().projects[0].candidate.reason, /等待本轮完成/);
   progress("handoff-validated");
-  assert.match(manager.getView().projects[0].candidate.reason, /校验通过，正在创建新会话/);
+  assert.match(manager.getView().projects[0].candidate.reason, /交接上下文已就绪，正在创建新会话/);
   finish();
   await manager.drain();
   const done = manager.getView().projects[0].candidate;
   assert.equal(done.status, "launched");
-  assert.match(done.reason, /先向原会话发送催写并校验新的 HANDOFF\.md/);
+  assert.match(done.reason, /本地最新记录/);
   assert.equal(calls[0].nudgePrompt, HANDOFF_WRITE_MESSAGE);
   assert.equal(calls[0].prompt, HANDOFF_RESUME_MESSAGE);
 });

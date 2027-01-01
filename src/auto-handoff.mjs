@@ -24,10 +24,10 @@ const MAX_PROFILE_BYTES = 256_000;
 const PROJECT_HANDOFF_COOLDOWN_MS = 60_000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HANDOFF_PROGRESS = Object.freeze({
-  "starting": "正在准备向原会话发送催写 HANDOFF.md 指令",
+  "starting": "正在准备交接（直接打断原会话并读取本地最新记录）",
   "nudge-started": "已向原会话发送催写 HANDOFF.md 指令，等待本轮完成",
   "nudge-completed": "原会话已完成催写，正在校验新的 HANDOFF.md",
-  "handoff-validated": "新的 HANDOFF.md 校验通过，正在创建新会话",
+  "handoff-validated": "交接上下文已就绪，正在创建新会话",
   "thread-created": "新会话已创建，正在发送续接任务"
 });
 
@@ -84,6 +84,21 @@ function existingFile(candidate) {
   }
 }
 
+function envPathValue(env) {
+  return env.PATH || env.Path || env.path || "";
+}
+
+function systemToolPath(relativePath, fallbackName) {
+  const root = process.env.SystemRoot || process.env.windir || "C:\\Windows";
+  const full = path.join(root, relativePath);
+  return fs.statSync(full, { throwIfNoEntry: false })?.isFile() ? full : fallbackName;
+}
+
+// Bun 在 Windows 下只继承 "Path" 时 execFileSync 找不到命令；补齐大写 PATH 兼容。
+if (process.platform === "win32" && !process.env.PATH && process.env.Path) {
+  try { process.env.PATH = process.env.Path; } catch { /* 环境只读时由调用点显式处理 */ }
+}
+
 /** 原生 Codex CLI 自动发现：显式配置 > PATH > Codex 桌面版随附副本。 */
 export function findCodexExecutable(options = {}) {
   const env = options.env || process.env;
@@ -91,7 +106,7 @@ export function findCodexExecutable(options = {}) {
   const candidates = [];
   if (options.explicitPath) candidates.push(options.explicitPath);
   if (env.CODEX_CLI_PATH) candidates.push(env.CODEX_CLI_PATH);
-  for (const directory of String(env.PATH || "").split(path.delimiter)) {
+  for (const directory of String(envPathValue(env)).split(path.delimiter)) {
     const clean = directory.replaceAll('"', "").trim();
     if (!clean || !path.isAbsolute(clean)) continue;
     candidates.push(path.join(clean, process.platform === "win32" ? "codex.exe" : "codex"));
@@ -117,23 +132,44 @@ export function findWindowsTerminalExecutable(env = process.env) {
 }
 
 let orcaRegistryCache = { key: "", at: 0, value: "" };
+let orcaResolvedCache = { key: "", at: 0, value: "" };
+
+function findWindowsOrcaViaProcess() {
+  if (process.platform !== "win32") return "";
+  let output = "";
+  try {
+    output = execFileSync(systemToolPath("System32\\WindowsPowerShell\\v1.0\\powershell.exe", "powershell.exe"), [
+      "-NoProfile", "-NonInteractive", "-Command",
+      "(Get-Process Orca -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path)"
+    ], { encoding: "utf8", timeout: 4000, windowsHide: true, env: { ...process.env, PATH: envPathValue(process.env) } });
+  } catch (error) {
+    output = typeof error?.stdout === "string" ? error.stdout : "";
+  }
+  const exePath = String(output || "").trim().split(/\r?\n/)[0]?.trim();
+  if (!exePath || !/^Orca\.exe$/i.test(path.basename(exePath))) return "";
+  return existingFile(path.join(path.dirname(exePath), "resources", "bin", "orca.exe"));
+}
 
 function findWindowsOrcaViaRegistry(env) {
   // 测试与隔离环境通常不提供 APPDATA；没有真实注册表上下文时不做系统级探测。
   if (process.platform !== "win32" || !env?.APPDATA) return "";
   const key = [env.APPDATA, env.LOCALAPPDATA || "", env.ProgramFiles || ""].join("|");
   const now = Date.now();
-  if (orcaRegistryCache.key === key && now - orcaRegistryCache.at < 60_000) return orcaRegistryCache.value;
+  if (orcaRegistryCache.key === key && now - orcaRegistryCache.at < (orcaRegistryCache.value ? 10 * 60_000 : 15_000)) {
+    return orcaRegistryCache.value;
+  }
   let value = "";
   const roots = [
     "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
     "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
   ];
+  const regExe = systemToolPath("System32\\reg.exe", "reg.exe");
   for (const root of roots) {
     let output = "";
     try {
-      output = execFileSync("reg.exe", ["query", root, "/s", "/f", "Orca.exe", "/d"], {
-        encoding: "utf8", timeout: 1500, windowsHide: true, env: { ...process.env, ...env }
+      output = execFileSync(regExe, ["query", root, "/s", "/f", "Orca.exe", "/d"], {
+        encoding: "utf8", timeout: 5000, windowsHide: true,
+        env: { ...process.env, ...env, PATH: envPathValue(env) || envPathValue(process.env) }
       });
     } catch (error) {
       output = typeof error?.stdout === "string" ? error.stdout : "";
@@ -158,15 +194,20 @@ function findWindowsOrcaViaRegistry(env) {
   return value;
 }
 
-/** Orca CLI 自动发现：显式配置 > 环境变量 > PATH > 系统安装位置（含 Windows 注册表卸载项）。 */
+/** Orca CLI 自动发现：显式配置 > 环境变量 > PATH > 系统安装位置 > 运行中进程 > Windows 注册表卸载项。 */
 export function findOrcaExecutable(options = {}) {
   const env = options.env || process.env;
   const home = options.home || os.homedir();
+  const cacheKey = [options.explicitPath || "", env.ORCA_CLI_PATH || "", envPathValue(env), env.LOCALAPPDATA || "", options.allowRegistry].join("|");
+  const now = Date.now();
+  if (orcaResolvedCache.key === cacheKey && now - orcaResolvedCache.at < (orcaResolvedCache.value ? 10 * 60_000 : 15_000)) {
+    return orcaResolvedCache.value;
+  }
   const candidates = [];
   if (options.explicitPath) candidates.push(options.explicitPath);
   if (env.ORCA_CLI_PATH) candidates.push(env.ORCA_CLI_PATH);
   const exeName = process.platform === "win32" ? "orca.exe" : "orca";
-  for (const directory of String(env.PATH || "").split(path.delimiter)) {
+  for (const directory of String(envPathValue(env)).split(path.delimiter)) {
     const clean = directory.replaceAll('"', "").trim();
     if (!clean || !path.isAbsolute(clean)) continue;
     candidates.push(path.join(clean, exeName));
@@ -195,9 +236,25 @@ export function findOrcaExecutable(options = {}) {
   }
   for (const candidate of candidates) {
     const resolved = existingFile(candidate);
-    if (resolved) return resolved;
+    if (resolved) {
+      orcaResolvedCache = { key: cacheKey, at: now, value: resolved };
+      return resolved;
+    }
   }
-  return options.allowRegistry === false ? "" : findWindowsOrcaViaRegistry(env);
+  if (options.allowRegistry !== false) {
+    const viaProcess = findWindowsOrcaViaProcess();
+    if (viaProcess) {
+      orcaResolvedCache = { key: cacheKey, at: now, value: viaProcess };
+      return viaProcess;
+    }
+    const viaRegistry = findWindowsOrcaViaRegistry(env);
+    if (viaRegistry) {
+      orcaResolvedCache = { key: cacheKey, at: now, value: viaRegistry };
+      return viaRegistry;
+    }
+  }
+  orcaResolvedCache = { key: cacheKey, at: now, value: "" };
+  return "";
 }
 
 function orcaDataDirectories(options = {}) {
@@ -397,6 +454,9 @@ export function buildCodexDesktopHandoffCommand(candidate, dependencies = {}) {
     effort,
     nudgePrompt: HANDOFF_WRITE_MESSAGE,
     prompt: HANDOFF_RESUME_MESSAGE,
+    codexHome: dependencies.codexHome || "",
+    sessionTitle: String(candidate.sessionTitle || ""),
+    totalCalls: Number(candidate.totalCalls) || 0,
     candidateId: String(candidate.id || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64)
   };
 }
@@ -427,6 +487,9 @@ export function buildOrcaHandoffCommand(candidate, dependencies = {}) {
     modality,
     nudgePrompt: HANDOFF_WRITE_MESSAGE,
     prompt: HANDOFF_RESUME_MESSAGE,
+    codexHome: dependencies.codexHome || "",
+    sessionTitle: String(candidate.sessionTitle || ""),
+    totalCalls: Number(candidate.totalCalls) || 0,
     candidateId: String(candidate.id || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64)
   };
 }
@@ -464,6 +527,10 @@ async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null
     modality: command.modality || "chat",
     nudgePrompt: command.nudgePrompt,
     prompt: command.prompt,
+    nudgeFirst: command.nudgeFirst === true,
+    codexHome: command.codexHome || "",
+    sessionTitle: command.sessionTitle || "",
+    totalCalls: Number(command.totalCalls) || 0,
     statusFile
   } : {
     codexPath: command.codexPath,
@@ -476,6 +543,10 @@ async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null
     effort: command.effort,
     nudgePrompt: command.nudgePrompt,
     prompt: command.prompt,
+    nudgeFirst: command.nudgeFirst === true,
+    codexHome: command.codexHome || "",
+    sessionTitle: command.sessionTitle || "",
+    totalCalls: Number(command.totalCalls) || 0,
     openDesktop: true,
     statusFile
   };
@@ -507,7 +578,7 @@ async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null
       try { onProgress?.(status.status, status); } catch { /* 进度回调失败不影响执行 */ }
     }
     if (status?.status === "started" || status?.status === "completed" || status?.status === "turn-ended") {
-      return { accepted: true, backend, threadId: status.threadId || "", statusFile };
+      return { accepted: true, backend, threadId: status.threadId || "", statusFile, handoffMode: status.handoffMode || "" };
     }
     if (status?.status === "uncertain" || (exited && status?.threadCreated)) {
       return { accepted: true, backend, uncertain: true, threadId: status.threadId || "", statusFile };
@@ -609,7 +680,8 @@ export function createAutoHandoffManager(config = {}) {
       backend: normalizeAutoHandoffBackend(options.autoHandoffBackend),
       rootDir,
       workerPath: DEFAULT_WORKER_PATH,
-      nodePath: process.execPath
+      nodePath: process.execPath,
+      codexHome: config.codexHome || env.CODEX_HOME || (config.home ? path.join(config.home, ".codex") : "")
     };
   }
 
@@ -706,16 +778,12 @@ export function createAutoHandoffManager(config = {}) {
       }
       return;
     }
-    if (match.running) {
-      candidate.status = "waiting";
-      candidate.waitingKind = "running";
-      candidate.reason = "已识别原会话，但本轮请求仍在运行；等响应结束后再评估交接";
-      return;
-    }
     if (!match.status.isWarnHandoff && !match.status.isDangerLimit) {
       candidate.status = "waiting";
-      candidate.waitingKind = "threshold";
-      candidate.reason = "已识别原会话，但尚未达到交接预警线（56 条目 / 67 次调用 / 180K 上下文任一）";
+      candidate.waitingKind = match.running ? "running" : "threshold";
+      candidate.reason = match.running
+        ? "已识别原会话，本轮仍在运行且未达交接红线；等变红后直接打断交接"
+        : "已识别原会话，但尚未达到交接预警线（56 条目 / 67 次调用 / 180K 上下文任一）";
       return;
     }
 
@@ -757,8 +825,8 @@ export function createAutoHandoffManager(config = {}) {
           candidate.status = "ready";
           candidate.canApprove = options.autoHandoffMode === "semi";
           candidate.reason = candidate.orcaModality === "terminal"
-            ? "校验通过：将通过 Orca 先向原终端代理（CLI 模式）发送催写 HANDOFF.md 指令，等本轮结束并校验新文件后，再在 Orca 新建终端代理会话续接"
-            : "校验通过：将通过 Orca 先向原聊天会话发送催写 HANDOFF.md 指令，等本轮结束并校验新文件后，再在 Orca 新建聊天会话续接";
+            ? "校验通过：一旦变红立即打断原终端代理（不等本轮完成），直接用本地最新会话记录生成交接上下文并在 Orca 新建终端代理续接"
+            : "校验通过：一旦变红立即接管（不等本轮完成），直接用本地最新会话记录生成交接上下文并在 Orca 新建聊天续接";
         }
       }
     } else if (backend !== "desktop") {
@@ -774,7 +842,7 @@ export function createAutoHandoffManager(config = {}) {
     } else {
       candidate.status = "ready";
       candidate.canApprove = options.autoHandoffMode === "semi";
-      candidate.reason = "校验通过：将先向原会话发送催写 HANDOFF.md 指令，等本轮结束并校验新文件后，再创建新会话续接";
+      candidate.reason = "校验通过：一旦变红立即打断原会话（不等本轮完成），直接用本地最新会话记录生成交接上下文并新建桌面会话续接";
     }
   }
 
@@ -889,20 +957,14 @@ export function createAutoHandoffManager(config = {}) {
     try {
       const { active } = findProjectMatches(entry.project);
       const match = active.find(item => item.session.id === candidate.sessionId);
-      const stillWarned = match && !match.running && (match.status.isWarnHandoff || match.status.isDangerLimit);
+      const stillWarned = match && (match.status.isWarnHandoff || match.status.isDangerLimit);
       if (!stillWarned || !match) {
         candidate.status = "waiting";
         candidate.canApprove = false;
-        if (match?.running) {
-          attachSession(candidate, match);
-          candidate.waitingKind = "running";
-          candidate.reason = "原会话正在运行（有在途请求），已取消本次交接";
-        } else {
-          if (match) attachSession(candidate, match);
-          else clearSession(candidate);
-          candidate.waitingKind = match ? "threshold" : "unmatched";
-          candidate.reason = "执行前原会话状态已变化，已取消本次交接";
-        }
+        if (match) attachSession(candidate, match);
+        else clearSession(candidate);
+        candidate.waitingKind = match ? "threshold" : "unmatched";
+        candidate.reason = "执行前原会话状态已变化（未达交接红线或会话消失），已取消本次交接";
         notify();
         return false;
       }
@@ -929,7 +991,7 @@ export function createAutoHandoffManager(config = {}) {
         other.canApprove = false;
         other.reason = "同项目另一会话正在交接，完成后会重新评估";
       }
-      setAction("starting", "正在向原会话发送催写 HANDOFF.md 指令，尚未创建新会话");
+      setAction("starting", "正在直接打断原会话并准备本地最新交接上下文，随后立即创建新会话");
       notify();
       const onProgress = (stage) => {
         const message = HANDOFF_PROGRESS[stage];
@@ -953,18 +1015,28 @@ export function createAutoHandoffManager(config = {}) {
         candidate.reason = command.backend === "orca"
           ? "交接过程结果不完全明确，已按可能已创建处理并阻止重试；请到 Orca 核对新会话"
           : "交接过程结果不完全明确，已按可能已创建处理并阻止重试；请到 Codex 桌面端核对";
-      } else if (command.backend === "orca") {
-        candidate.reason = command.modality === "terminal"
-          ? "已通过 Orca 先向原终端代理（CLI 模式）发送催写并校验新的 HANDOFF.md，再在 Orca 新建终端代理会话发送续接任务，待核对"
-          : "已通过 Orca 先向原聊天会话发送催写并校验新的 HANDOFF.md，再在 Orca 新建聊天会话发送续接任务，待核对";
       } else {
-        candidate.reason = "已先向原会话发送催写并校验新的 HANDOFF.md，再创建新会话发送续接任务，待核对";
+        const directLocal = command.nudgeFirst !== true || launchResult?.handoffMode === "fallback";
+        if (directLocal) {
+          candidate.reason = command.backend === "orca"
+            ? `已直接打断原会话并用本地最新记录生成脱敏上下文，在 Orca 新建${command.modality === "terminal" ? "终端代理" : "聊天"}发送续接任务，待核对`
+            : "已直接打断原会话并用本地最新记录生成脱敏上下文，新建桌面会话发送续接任务，待核对";
+        } else if (command.backend === "orca") {
+          candidate.reason = command.modality === "terminal"
+            ? "已通过 Orca 先向原终端代理（CLI 模式）发送催写并校验新的 HANDOFF.md，再在 Orca 新建终端代理会话发送续接任务，待核对"
+            : "已通过 Orca 先向原聊天会话发送催写并校验新的 HANDOFF.md，再在 Orca 新建聊天会话发送续接任务，待核对";
+        } else {
+          candidate.reason = "已先向原会话发送催写并校验新的 HANDOFF.md，再创建新会话发送续接任务，待核对";
+        }
       }
+      const usedDirectLocal = command.nudgeFirst !== true || launchResult?.handoffMode === "fallback";
       setAction("launched", launchResult?.uncertain
         ? "交接结果不完全明确，已阻止重复发送，请人工核对"
-        : command.backend === "orca"
-          ? `已通过 Orca 先催写 HANDOFF.md 再新建${command.modality === "terminal" ? "终端代理" : "聊天"}续接，待核对；不会自动重复发送`
-          : "已先催写 HANDOFF.md 再创建新会话续接，待核对；不会自动重复发送");
+        : usedDirectLocal
+          ? "已直接打断原会话并用本地上下文新建会话续接，待核对；不会自动重复发送"
+          : command.backend === "orca"
+            ? `已通过 Orca 先催写 HANDOFF.md 再新建${command.modality === "terminal" ? "终端代理" : "聊天"}续接，待核对；不会自动重复发送`
+            : "已先催写 HANDOFF.md 再创建新会话续接，待核对；不会自动重复发送");
       notify();
       return true;
     } catch (error) {
@@ -1041,16 +1113,31 @@ export function createAutoHandoffManager(config = {}) {
       const resetEntry = [...watchers.values()].find(item => [...(item.candidates?.values() || [])].some(candidate => candidate.id === resetCandidateId));
       const resetCandidate = resetEntry ? [...resetEntry.candidates.values()].find(candidate => candidate.id === resetCandidateId) : null;
       const resetLock = resetCandidate?.sessionId ? locks.sessions[resetCandidate.sessionId] : null;
-      if (options.autoHandoffMode === "auto") {
-        setAction("reset-skipped", "全自动模式下不直接重试；请先切换到半自动，再清除该会话的失败记录");
-      } else if (resetEntry && resetCandidate && resetLock && resetLock.status === "failed") {
+      if (resetEntry && resetCandidate && resetLock && resetLock.status === "failed") {
         const sessionId = resetCandidate.sessionId;
         delete locks.sessions[sessionId];
         try {
           saveLocks();
           resetEntry.cooldownUntil = 0;
-          setAction("lock-cleared", "已清除该会话的失败记录；半自动下请再次点击“开始交接”并确认，不会自动重试");
-          scanProject(resetEntry, false);
+          if (options.autoHandoffMode === "preview") {
+            scanProject(resetEntry, false);
+            setAction("lock-cleared", "已清除该会话的失败记录（当前为仅预演，不会执行交接）");
+          } else if (options.autoHandoffMode === "auto") {
+            const { active } = findProjectMatches(resetEntry.project);
+            const match = active.find(item => item.session.id === sessionId) || null;
+            const fileInfo = inspectHandoffFile(resetCandidate.file || path.join(resetEntry.project, "HANDOFF.md"));
+            validateCandidate(resetEntry, resetCandidate, match, fileInfo);
+            if (resetCandidate.status === "ready") {
+              setAction("reset-running", "已手动触发该会话重试（仅本次，其他失败会话不会自动重试）");
+              track(executeCandidate(resetEntry, resetCandidate, false));
+            } else {
+              notify();
+              setAction("reset-skipped", `已清除失败记录，但当前不满足交接条件：${resetCandidate.reason || "未知"}`);
+            }
+          } else {
+            scanProject(resetEntry, false);
+            setAction("lock-cleared", "已清除该会话的失败记录；半自动下请再次点击“开始交接”并确认");
+          }
         } catch (error) {
           locks.sessions[sessionId] = resetLock;
           setAction("reset-failed", "清除失败记录失败：" + String(error?.message || "unknown").slice(0, 120));

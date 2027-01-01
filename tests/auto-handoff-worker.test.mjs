@@ -36,7 +36,10 @@ process.stdin.on("data", chunk => {
     if (message.method === "initialize") {
       send({ jsonrpc: "2.0", id: message.id, result: { userAgent: "fake" } });
     } else if (message.method === "thread/resume") {
-      send({ jsonrpc: "2.0", id: message.id, result: { threadId: "${OLD_THREAD_ID}" } });
+      send({ jsonrpc: "2.0", id: message.id, result: { threadId: "${OLD_THREAD_ID}", thread: { id: "${OLD_THREAD_ID}", turns: [{ id: "turn-busy", status: "inProgress" }] } } });
+    } else if (message.method === "turn/interrupt") {
+      fs.appendFileSync(logFile + ".interrupts", JSON.stringify(message.params) + "\n");
+      send({ jsonrpc: "2.0", id: message.id, result: {} });
     } else if (message.method === "project/list") {
       send({ jsonrpc: "2.0", id: message.id, result: { data: [
         { id: "project-1", roots: [{ path: project }] },
@@ -97,6 +100,7 @@ function fixture(t, scenario = "write-handoff", initialHandoff = "# 当前总目
     effort: "ultra",
     nudgePrompt: HANDOFF_WRITE_MESSAGE,
     prompt: HANDOFF_RESUME_MESSAGE,
+    nudgeFirst: true,
     openDesktop: true
   };
   const spawnImpl = (_file, _args, options) => spawn(process.execPath,
@@ -153,42 +157,61 @@ test("两段式桌面交接：先向原会话催写 HANDOFF，校验新文件后
   assert.equal(status.threadId, NEW_THREAD_ID);
 });
 
-test("催写后 HANDOFF.md 未变化时不会创建新会话", async t => {
+test("催写后 HANDOFF.md 未变化时自动改用本地上下文新建会话续接", async t => {
   const f = fixture(t, "no-change");
   let openCalls = 0;
   const result = await runDesktopHandoff(f.request, { spawnImpl: f.spawnImpl, openThread: () => { openCalls += 1; return true; } });
-  assert.equal(result.ok, false);
-  assert.equal(result.uncertain, false);
-  assert.equal(result.threadId, "");
-  assert.equal(openCalls, 0);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.handoffMode, "fallback");
+  assert.equal(result.threadId, NEW_THREAD_ID);
+  assert.equal(openCalls, 1);
   const methods = JSON.parse(fs.readFileSync(f.requestLog, "utf8")).map(item => item.method);
-  assert.deepEqual(methods, ["initialize", "thread/resume", "turn/start"], "不得进入新建会话阶段");
+  assert.deepEqual(methods, ["initialize", "thread/resume", "turn/start", "project/list", "thread/start", "turn/start"]);
+  const fallbackFiles = fs.readdirSync(f.project).filter(name => name.startsWith("HANDOFF-FALLBACK-"));
+  assert.equal(fallbackFiles.length, 1);
   const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
-  assert.equal(status.status, "failed");
-  assert.match(status.error, /没有更新/);
+  assert.equal(status.handoffMode, "fallback");
 });
 
-test("催写后的 HANDOFF.md 缺少小节或含密钥时不会创建新会话", async t => {
-  for (const [scenario, expected] of [["missing-sections", /缺少 4 个必需小节/], ["secret", /敏感凭据/]]) {
-    const f = fixture(t, scenario);
-    const result = await runDesktopHandoff(f.request, { spawnImpl: f.spawnImpl, openThread: () => true });
-    assert.equal(result.ok, false);
-    assert.equal(result.threadId, "");
-    assert.match(result.error, expected);
-    const methods = JSON.parse(fs.readFileSync(f.requestLog, "utf8")).map(item => item.method);
-    assert.equal(methods.includes("thread/start"), false);
-  }
+test("催写后缺小节自动兜底续接，但含敏感凭据时严格阻止新建会话", async t => {
+  const missing = fixture(t, "missing-sections");
+  const missingResult = await runDesktopHandoff(missing.request, { spawnImpl: missing.spawnImpl, openThread: () => true });
+  assert.equal(missingResult.ok, true, "缺小节不阻塞本地兜底续接");
+  assert.equal(missingResult.handoffMode, "fallback");
+
+  const secret = fixture(t, "secret");
+  const secretResult = await runDesktopHandoff(secret.request, { spawnImpl: secret.spawnImpl, openThread: () => true });
+  assert.equal(secretResult.ok, false);
+  assert.equal(secretResult.threadId, "");
+  assert.match(secretResult.error, /敏感凭据/);
+  const methods = JSON.parse(fs.readFileSync(secret.requestLog, "utf8")).map(item => item.method);
+  assert.equal(methods.includes("thread/start"), false, "含敏感凭据绝不能新建会话");
 });
 
-test("原会话催写失败或未正常完成时不会创建新会话", async t => {
+test("原会话催写失败或未正常完成时自动本地兜底新建会话", async t => {
   for (const scenario of ["fail-nudge", "interrupted"]) {
     const f = fixture(t, scenario);
     const result = await runDesktopHandoff(f.request, { spawnImpl: f.spawnImpl, openThread: () => true });
-    assert.equal(result.ok, false, scenario);
-    assert.equal(result.threadId, "", scenario);
-    const methods = JSON.parse(fs.readFileSync(f.requestLog, "utf8")).map(item => item.method);
-    assert.equal(methods.includes("thread/start"), false, scenario);
+    assert.equal(result.ok, true, scenario);
+    assert.equal(result.handoffMode, "fallback", scenario);
+    assert.equal(result.threadId, NEW_THREAD_ID, scenario);
   }
+});
+
+test("桌面默认直接打断模式：运行中会话 turn/interrupt 后立即新建会话发送本地上下文续接", async t => {
+  const f = fixture(t);
+  const request = { ...f.request, nudgeFirst: false };
+  const result = await runDesktopHandoff(request, { spawnImpl: f.spawnImpl, openThread: () => true });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.handoffMode, "fallback");
+  assert.equal(result.threadId, NEW_THREAD_ID);
+  const interrupts = fs.readFileSync(f.requestLog + ".interrupts", "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.equal(interrupts.length, 1, "对正在运行的原会话回合发出一次 turn/interrupt");
+  assert.equal(interrupts[0].threadId, OLD_THREAD_ID);
+  const secondRequests = JSON.parse(fs.readFileSync(f.requestLog, "utf8"));
+  assert.deepEqual(secondRequests.map(item => item.method), ["initialize", "project/list", "thread/start", "turn/start"]);
+  assert.match(secondRequests[3].params.input[0].text, /HANDOFF-FALLBACK-/);
+  assert.match(secondRequests[3].params.input[0].text, /直接/);
 });
 
 test("新线程创建后首条续接任务失败会标记不确定，绝不伪装成可安全重试", async t => {
@@ -233,17 +256,29 @@ function orcaFixture(t, initialHandoff = "# 当前总目标与验收标准\n旧�
   fs.writeFileSync(orcaPath, "synthetic");
   const statusFile = path.join(root, "status.json");
   const orcaSessionId = "33333333-3333-4333-8333-333333333333";
+  const codexHome = path.join(root, ".codex");
+  const rolloutDir = path.join(codexHome, "sessions", "2027", "01", "01");
+  fs.mkdirSync(rolloutDir, { recursive: true });
+  fs.writeFileSync(path.join(rolloutDir, `rollout-2027-01-01T10-00-00-${OLD_THREAD_ID}.jsonl`), [
+    JSON.stringify({ timestamp: "2027-01-01T10:00:00Z", type: "session_meta", payload: { id: OLD_THREAD_ID, cwd: project } }),
+    JSON.stringify({ timestamp: "2027-01-01T10:00:01Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context>cwd: test</environment_context>" }] } }),
+    JSON.stringify({ timestamp: "2027-01-01T10:00:02Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "修复剩余两个 P0 问题并补齐回归测试" }] } }),
+    JSON.stringify({ timestamp: "2027-01-01T10:01:00Z", type: "response_item", payload: { type: "custom_tool_call", name: "apply_patch", input: "*** Begin Patch\n*** Update File: src/client.rs\n*** End Patch" } }),
+    JSON.stringify({ timestamp: "2027-01-01T10:02:00Z", type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "已完成两个 P0 修复，Rust 223 项测试通过，下一步补集成测试。密码 password=supersecretvalue 不应外泄" }] } })
+  ].join("\n"), "utf8");
   const request = {
     backend: "orca",
     orcaPath,
     project,
     oldThreadId: OLD_THREAD_ID,
     orcaSessionId,
+    codexHome,
     statusFile,
     nudgePrompt: HANDOFF_WRITE_MESSAGE,
-    prompt: HANDOFF_RESUME_MESSAGE
+    prompt: HANDOFF_RESUME_MESSAGE,
+    nudgeFirst: true
   };
-  return { root, project, orcaPath, statusFile, orcaSessionId, request };
+  return { root, project, orcaPath, statusFile, orcaSessionId, codexHome, request };
 }
 
 test("Orca 两段式交接：agent show/send/wait 催写并校验 HANDOFF 后 agent launch 新建聊天", async t => {
@@ -299,7 +334,7 @@ test("Orca 两段式交接：agent show/send/wait 催写并校验 HANDOFF 后 ag
   assert.equal(launchArgs[launchArgs.indexOf("--prompt") + 1], HANDOFF_RESUME_MESSAGE);
 });
 
-test("Orca 催写后 HANDOFF.md 没有更新时不会新建聊天", async t => {
+test("Orca 原会话触发上游 100 次 HTTP 400 时催写失败自动本地兜底新建续接", async t => {
   const f = orcaFixture(t);
   const calls = [];
   const runOrcaCli = async (_exe, args) => {
@@ -308,21 +343,25 @@ test("Orca 催写后 HANDOFF.md 没有更新时不会新建聊天", async t => {
       return { code: 0, json: { ok: true, result: { places: [{ kind: "chat" }] } } };
     }
     if (args[0] === "agent" && args[1] === "send") {
-      return { code: 0, json: { ok: true, result: { requestId: "orca-request-2" } } };
+      return { code: 1, json: { ok: false, error: { code: "http_400", message: "本会话累计调用已达 100 次上限（HTTP 400）" } } };
     }
-    if (args[0] === "agent" && args[1] === "wait") {
-      return { code: 0, json: { ok: true, result: { outcome: "success" } } };
+    if (args[0] === "agent" && args[1] === "launch") {
+      return {
+        code: 0,
+        json: { ok: true, result: { launch: { outcome: { kind: "structured", handle: `orca_session_id:${NEW_THREAD_ID}` }, prompt: { outcome: "journaled" } } } }
+      };
     }
     throw new Error("不应调用：" + args.join(" "));
   };
   const result = await runOrcaHandoff(f.request, { runOrcaCli });
-  assert.equal(result.ok, false);
-  assert.equal(result.threadId, "");
-  assert.match(result.error, /HANDOFF\.md 没有更新/);
-  assert.equal(calls.some(args => args[0] === "agent" && args[1] === "launch"), false);
-  const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
-  assert.equal(status.status, "failed");
-  assert.equal(status.threadCreated, false);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.handoffMode, "fallback");
+  assert.equal(result.threadId, NEW_THREAD_ID);
+  const sends = calls.filter(args => args[0] === "agent" && args[1] === "send");
+  assert.equal(sends.length, 1, "催写失败后绝不重发给已 400 的原会话");
+  const launches = calls.filter(args => args[0] === "agent" && args[1] === "launch");
+  assert.equal(launches.length, 1);
+  assert.match(launches[0][launches[0].indexOf("--prompt") + 1], /HANDOFF-FALLBACK-/);
 });
 
 test("Orca 新建聊天失败时保留已催写事实，不伪装成无副作用", async t => {
@@ -419,26 +458,50 @@ test("Orca 终端代理两段式交接：terminal send/wait 催写并校验 HAND
   assert.equal(launchArgs[launchArgs.indexOf("--prompt") + 1], HANDOFF_RESUME_MESSAGE);
 });
 
-test("Orca 终端停在权限确认或未开始处理时不会新建代理", async t => {
+test("Orca 默认模式：终端代理即使正在运行也直接 --interrupt 打断并用本地上下文新建终端代理，绝不催写", async t => {
   const f = orcaFixture(t);
+  const terminalHandle = "term_66666666-6666-4666-8666-666666666666";
   const calls = [];
   const runOrcaCli = async (_exe, args) => {
     calls.push(args);
     if (args[0] === "agent" && args[1] === "show") {
-      return { code: 0, json: { ok: true, result: { places: [{ kind: "terminal", state: "done", terminalHandle: "term_66666666-6666-4666-8666-666666666666" }] } } };
+      return { code: 0, json: { ok: true, result: { places: [{ kind: "terminal", state: "working", terminalHandle }] } } };
     }
     if (args[0] === "terminal" && args[1] === "send") {
-      return { code: 1, json: { ok: false, error: { code: "agent_prompt_blocked", message: "agent is waiting for permission" } } };
+      return { code: 0, json: { ok: true, result: { stage: "interrupt_sent" } } };
+    }
+    if (args[0] === "agent" && args[1] === "launch") {
+      return {
+        code: 0,
+        json: { ok: true, result: { launch: { outcome: { kind: "terminal", handle: terminalHandle }, prompt: { outcome: "journaled" } } } }
+      };
     }
     throw new Error("不应调用：" + args.join(" "));
   };
-  const result = await runOrcaHandoff({ ...f.request, modality: "terminal" }, { runOrcaCli });
-  assert.equal(result.ok, false);
-  assert.equal(result.threadId, "");
-  assert.match(result.error, /权限或信任确认菜单/);
-  assert.equal(calls.some(args => args[0] === "agent" && args[1] === "launch"), false);
-  const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
-  assert.equal(status.status, "failed");
+  const result = await runOrcaHandoff({ ...f.request, nudgeFirst: false, modality: "terminal", totalCalls: 105 }, { runOrcaCli });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.handoffMode, "fallback");
+
+  const sends = calls.filter(args => args[0] === "terminal" && args[1] === "send");
+  assert.ok(sends.length >= 1, "至少向原终端发送一次中断");
+  assert.ok(sends.every(args => args.includes("--interrupt") && !args.includes("--text")), "只发送中断，绝不向运行中原终端输入文字");
+  assert.equal(calls.some(args => args[0] === "agent" && args[1] === "send"), false, "不走聊天催写");
+  assert.equal(calls.some(args => args[0] === "agent" && args[1] === "wait"), false, "不等待原会话完成");
+
+  const contextFiles = fs.readdirSync(f.project).filter(name => name.startsWith("HANDOFF-FALLBACK-"));
+  assert.equal(contextFiles.length, 1);
+  const contextText = fs.readFileSync(path.join(f.project, contextFiles[0]), "utf8");
+  assert.ok(contextText.includes("修复剩余两个 P0 问题并补齐回归测试"), "包含最初真实任务目标");
+  assert.ok(!contextText.includes("environment_context"), "剥离系统注入包装");
+  assert.ok(contextText.includes("src/client.rs"), "包含补丁涉及的文件");
+  assert.ok(contextText.includes("Rust 223 项测试通过"), "包含最近助手进展");
+  assert.ok(!contextText.includes("supersecretvalue"), "敏感凭据必须被脱敏");
+
+  const launches = calls.filter(args => args[0] === "agent" && args[1] === "launch");
+  assert.equal(launches.length, 1);
+  const prompt = launches[0][launches[0].indexOf("--prompt") + 1];
+  assert.ok(prompt.includes(contextFiles[0]));
+  assert.ok(launches[0][launches[0].indexOf("--surface") + 1] === "terminal");
 });
 
 test("Orca 请求在启动前校验请求 ID 与 Orca 会话 ID", t => {

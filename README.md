@@ -56,32 +56,34 @@ magpie plugin add github:Yjj0333/magpie-pirten-monitor
 | `notificationSound` | `true` | 提醒时同时播放系统提示音两声；提示音先于弹窗播放，弹窗被系统「专注助手 / 勿扰」拦截时也能听到 |
 | `autoMergeSubagents` | `true` | 根据明确父会话 ID 自动归并 |
 | `autoHandoffMode` | `preview` | `preview` 仅预演、`semi` 半自动、`auto` 全自动；非法值回退到仅预演。主面板只有这一组三档控件，切换自动保存，全自动需二次点击确认 |
-| `autoHandoffBackend` | `desktop` | `desktop` 使用官方 Codex app-server 协议执行两段式交接（先催写 HANDOFF.md，再新建会话续接）；`orca` 通过 Orca CLI 驱动 Orca 聊天代理（Chat）或终端 CLI 代理（terminal）完成两段式交接；`terminal` 暂不支持自动催写，会阻止执行 |
-| `autoHandoffProjects` | `[]` | 允许监听并自动催写的项目绝对路径白名单数组；设置抽屉中每行一个，留空表示不监听任何项目 |
+| `autoHandoffBackend` | `desktop` | `desktop` 使用官方 Codex app-server 协议；`orca` 通过 Orca CLI 驱动 Orca 聊天代理（Chat）或终端 CLI 代理（terminal）；`terminal`（旧 Windows Terminal 新标签页）不支持自动打断与续接，会阻止执行 |
+| `autoHandoffProjects` | `[]` | 允许监听并自动交接的项目绝对路径白名单数组；设置抽屉中每行一个，留空表示不监听任何项目 |
 | `autoHandoffCodexPath` | 空 | 可选原生 `codex.exe` 绝对路径；留空依次检查显式配置、环境/PATH、`.codex` 副本和 Codex Desktop 常见路径 |
-| `autoHandoffOrcaPath` | 空 | 可选 Orca CLI（`resources\\bin\\orca.exe`）绝对路径；留空依次检查显式配置、`ORCA_CLI_PATH`、PATH、常见安装目录与 Windows 卸载注册表 |
+| `autoHandoffOrcaPath` | 空 | 可选 Orca CLI（`resources\bin\orca.exe`）绝对路径；留空依次检查显式配置、`ORCA_CLI_PATH`、PATH（兼容 `Path` 大小写）、常见安装目录、正在运行的 Orca 进程路径与 Windows 卸载注册表 |
 | `autoHandoffApproveId` | 空 | 半自动一次性候选确认 ID，由面板二次确认后写入并被后端消费；不建议手工填写 |
-| `autoHandoffResetId` | 空 | 半自动下一次性的“清除失败记录”请求 ID；只删除失败锁，不自动执行，需重新点击开始交接；全自动模式下忽略 |
+| `autoHandoffResetId` | 空 | 半自动下一次性的“清除失败记录”请求 ID；只删除失败锁，不自动执行。全自动模式下为「手动单次重试该会话」请求 ID（面板二次确认后仅对这一个会话重跑一次） |
 | `autoHandoffSessionLabels` | `{}` | 同项目并行会话的本地备注名映射（候选 ID → 最多 40 字备注），用于在面板区分会话，仅保存在本机配置中 |
 | `pirtenRedactionEnabled` | `true` | 发前请求副本敏感凭据脱敏总开关；面板勾选后自动保存，无需再点保存 |
 | `redactProviders` | `["pirten"]` | 要对哪些供应商做发前脱敏（供应商 id 数组）。主面板「发前脱敏状态」条的唯一「脱敏供应商」多选列表通过 `providers:list` 权限读取 Magpie 供应商列表并自动保存；设置抽屉只保留总开关。留空数组表示不脱敏任何供应商 |
 
 用户消息数量无法证明交流有效性。应在同一会话内完成实际开发和验证，并给出真实的测试或验收反馈。
 
-## 三档两段式自动交接
+## 三档自动交接（默认直接打断 + 本地上下文续接）
 
-自动交接现在按两段执行：**先向已经达到预警线的原会话发送「催写 5 小节 HANDOFF.md 并立即停下」的指令**；等该轮响应结束、并且 `HANDOFF.md` 确实更新且校验通过后，才会创建新会话并发送「阅读 HANDOFF.md 继续执行」的续接指令。不会跳过催写直接新建聊天。
+自动交接默认策略是**「变红即打断」**：候选一旦达到预警/危险红线，立即尽力打断原会话当前回合（不等待对话完成、不要求原会话再写 HANDOFF.md），直接从本机 Codex rollout 日志提取最新脱敏上下文生成 `HANDOFF-FALLBACK-<id>.md`，并立即新建同类型会话续接。（在 `options` 中手动配置 `autoHandoffNudgeFirst: true` 才会切回旧的「先催写 HANDOFF.md 再新建」流程；催写失败除敏感凭据外也会自动降级本地上下文兜底。）
 
 1. 在主面板展开「自动交接」，点击「项目与启动设置」。每行填写一个需要监听的项目**绝对路径**；白名单为空时不会监听任何项目。启动方式默认是 **Codex 桌面同协议接口**；使用 Orca 的聊天代理或终端 CLI 代理时选择 **Orca 代理（聊天 Chat / 终端 CLI）**（自动识别 Orca CLI，也可填写 `resources\bin\orca.exe`）。Codex 路径通常留空即可，自动发现覆盖 PATH、`.codex/.sandbox-bin`、`.codex/plugins/.plugin-appserver` 和 Codex Desktop 常见安装目录。
-2. 候选必须匹配同项目、属于监控范围的未归档 Codex 会话，并达到本地 56 条目 / 67 次调用 / 180K tokens 任一预警线；同项目有会话正在请求时显示「运行中」，等本轮响应结束再评估。同一项目可同时列出多个候选：本轮观察到的运行中/曾运行会话、最近活跃会话以及已有交接锁的会话都会单独跟踪；更早且未在运行的旧历史会话不会混入。每个候选显示脱敏标题、短标识、最近活跃时间、调用/回合/tokens 计数，并可在面板直接填写备注名（如「登录修复」）加以区分。**同一项目同一时间只执行一个交接**：共用根目录 `HANDOFF.md`，其余达标候选显示「等待交接」，一次交接完成后有 60 秒冷却期再评估下一个，避免互相覆盖文件。已经存在旧的 `HANDOFF.md` 不会阻止催写，旧文件仍按上一轮内容保留，直到原会话按催写指令重新写入。
+2. 候选必须匹配同项目、属于监控范围的未归档 Codex 会话，并达到本地 56 条目 / 67 次调用 / 180K tokens 任一预警线（未达线的运行中会话会显示「运行中」并继续观察，**一旦达线即使在运行中也会立即触发**）。同一项目可同时列出多个候选：本轮观察到的运行中/曾运行会话、最近活跃会话以及已有交接锁的会话都会单独跟踪；更早且未在运行的旧历史会话不会混入。每个候选显示脱敏标题、短标识、最近活跃时间、调用/回合/tokens 计数，并可在面板直接填写备注名（如「登录修复」）加以区分。**同一项目同一时间只执行一个交接**：一次交接完成后有 60 秒冷却期再评估下一个。
 3. 选择模式：
-   - **仅预演（默认）**：只显示会话、接口、权限与计划，绝不发送催写指令或创建会话。
-   - **半自动**：候选可交接时显示「开始交接」，点击后还需在 6 秒内再次点击确认；随后自动完成「催写 HANDOFF.md → 校验新文件 → 创建新会话续接」。每个旧会话最多一次，不自动重试。
-   - **全自动**：需要二次点击确认开启。开启后，满足条件的空闲预警会话会自动执行同样的两段式交接；每个旧会话最多一次。若当时会话仍在请求中，会等响应结束后再触发。
-4. **第一阶段（催写）**：工作进程通过官方 `codex app-server --stdio` 调用 `thread/resume` 恢复原会话，再用 `turn/start` 发送催写指令，并等待 `turn/completed`。原会话本轮响应结束前不会创建新会话；如果原会话需要人工审批（`on-request`），不会自动发送催写指令，避免后台卡在不可见审批上。选择 `orca` 时，改为只读映射 Orca 数据库中的 Codex thread ↔ Orca 会话，通过 `orca agent show` 确认聊天（Chat）或终端（terminal）模式：聊天模式用 `orca agent send` 发送催写、`orca agent wait` 等待本轮成功结束；终端 CLI 模式用 `orca terminal send --terminal <handle> --enter --wait-submit 30` 发送一次催写（绝不自动重发），观察代理进入 working 后调用 `orca terminal wait --for tui-idle` 等空闲，再校验 HANDOFF.md。终端停在权限/信任确认菜单或未在 Orca 打开的原会话会被阻止。
-5. **校验**：催写完成后必须检测到 `HANDOFF.md` 相对催写前发生更新，大小在 40～200000 字节、包含五个必需小节，并且不含真实敏感凭据；任一不满足都会停止，不创建新会话。只靠旧文件或催写后未更新文件不会续接。
-6. **第二阶段（续接）**：桌面方式调用 `project/list`、`thread/start`、`turn/start` 创建新会话并发送续接指令，再用 `codex://threads/<id>` 请求桌面端打开新会话；Orca 方式调用 `orca agent launch --agent codex --worktree path:<项目> --surface chat|terminal --prompt ... --focus` 在同一项目新建同类代理（聊天原会话建聊天，终端 CLI 原会话建终端）并提交续接任务。独立隐藏工作进程维持到发起完成，Magpie 刷新不会终止它。此时不要求 Windows Terminal。
-7. **失败与防重复**：每个旧会话在 `data/auto-handoff-locks.json` 中只允许发起一次；失败状态不会自动重试。半自动/仅预演下，失败候选旁会显示「允许重试」：它只清除该会话的失败记录，不会自动执行；清除后仍须点击「开始交接」并二次确认。全自动模式不提供直接重试。新线程已创建后首轮续接失败或结果不明确时，按「可能已创建」处理并阻止重复创建。旧的 `terminal` 启动方式（Windows Terminal）或人工审批会话当前仍会被阻止，不会跳过催写直接打开新标签页。模式切换保存失败会自动重试一次并回滚界面，避免显示的模式与已保存配置不一致。
+   - **仅预演（默认）**：只显示会话、接口、权限与计划，绝不打断原会话或创建会话。
+   - **半自动**：候选可交接时显示「开始交接」，点击后还需在 6 秒内再次点击确认；随后立即打断原会话、生成本地上下文并新建会话续接。每个旧会话最多自动/单次确认执行一次，不自动重试。
+   - **全自动**：需要二次点击确认开启。开启后，满足条件的会话（包括正在运行中刚变红的会话）会自动执行交接；每个旧会话最多自动尝试一次。
+4. **打断与本地上下文**：
+   - **打断**：Orca 终端模式通过 `orca terminal send --terminal <handle> --interrupt` 尽力停止原终端当前回合（最多尝试 2 次，只发中断不输入文字）；Codex 桌面模式通过 `turn/interrupt` 中断当前回合；打断失败或原会话已退出不会阻塞交接。
+   - **本地兜底上下文**：插件只读扫描本机 `~/.codex/sessions`（含 `archived_sessions`）中原会话的 `rollout-*.jsonl` 末尾记录，提取最初任务目标、最近真实用户指令（剥离 environment_context / AGENTS 包装与历史催写指令）、最近助手进展说明、近期补丁涉及文件与工具命令摘要，经脱敏后写入项目下 `HANDOFF-FALLBACK-<id前8位>.md`（不覆盖已有 `HANDOFF.md`，绝不在摘要中保留真实密钥）。即使原会话因 HTTP 400 一个字都写不出来，也能拿到它中断前的最新进展（例如哪些测试已通过、哪几项待核实）。
+5. **凭据保护**：无论是兜底上下文还是手动开启 `autoHandoffNudgeFirst: true` 后的 HANDOFF 校验，都经过脱敏管道处理；一旦检出疑似真实密钥或敏感凭据，立即阻止新建并保留失败记录（绝不带着密钥新建会话）。
+6. **新建会话续接**：Orca 方式调用 `orca agent launch --agent codex --worktree path:<项目> --surface chat|terminal --prompt ... --focus` 在同一项目新建**同模式**代理（终端 CLI 原会话建终端 CLI，聊天原会话建聊天）并发送续接指令（先读 `HANDOFF-FALLBACK-*.md`，参考旧 `HANDOFF.md`，再用 `git status`/`git diff` 核对后直接接着干）；桌面方式通过 `thread/start` + `turn/start` 新建桌面会话并发送同样的续接指令。工作进程发起成功后即返回，不阻塞等待新会话首轮跑完，避免长任务超时误判。
+7. **失败与防重复**：每个旧会话在 `data/auto-handoff-locks.json` 中只自动尝试一次；失败状态**绝不自动重试**（避免反复新建会话）。失败候选在所有模式下都会显示「允许重试」按钮：仅预演/半自动下只清除该会话失败记录；全自动下点击需二次确认，确认后**只对这一个会话手动重试一次**，其他失败锁不受影响。新会话已创建后结果不明确时，按「可能已创建」处理并阻止重复创建。需要人工审批（`approval != never`）的会话会被阻止，旧 Windows Terminal 启动方式也会被阻止。
 
 桌面版内部的 `codex_app.create_thread` 已在本机操作记录中确认，但它使用每次会话独立的命名管道和令牌。插件不提取或复用该私有令牌，而是使用官方公开的 app-server 协议。
 

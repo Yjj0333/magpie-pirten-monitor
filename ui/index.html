@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Pirten 开发者计划监控台</title>
-    <link rel="stylesheet" href="./styles.css?v=20270101p" />
+    <link rel="stylesheet" href="./styles.css?v=20270101q" />
   </head>
   <body>
     <main class="page-shell">
@@ -84,7 +84,7 @@
             <span class="field-label">Orca CLI 路径（可留空，自动识别 PATH、安装目录及注册表）</span>
             <input type="text" id="optAutoHandoffOrcaPath" class="field-input" placeholder="自动识别 resources\bin\orca.exe" />
           </label>
-          <p class="session-meta handoff-settings-note">修改后自动保存。桌面方式通过官方 app-server 先向原会话发送催写 HANDOFF.md 指令，等待本轮结束并校验新文件后，再调用 thread/start 与 turn/start 创建新会话续接；Orca 方式通过 Orca CLI 先催写（聊天用 agent send/wait，终端 CLI 用 terminal send/wait），再通过 agent launch 在同一项目按相同模式新建代理；需要人工审批的原会话不会自动发送。</p>
+          <p class="session-meta handoff-settings-note">修改后自动保存。默认策略：会话一旦达到红线（含正在运行、已达上游 100 次上限 HTTP 400）立即打断原会话，不等本轮完成，直接从本机最新 Codex 会话记录提取脱敏交接上下文，在 Orca（按原聊天/终端模式）或 Codex 桌面新建会话立即续接；不再需要原会话亲自重写 HANDOFF.md。</p>
         </div>
         <div class="checkbox-row">
           <label>
@@ -246,7 +246,7 @@
 
     <script src="_magpie/bridge.js"></script>
     <script src="./live-state.js"></script>
-    <script src="./shared-ui.js?v=20270101p"></script>
-    <script src="./app.js?v=20270101p"></script>
+    <script src="./shared-ui.js?v=20270101q"></script>
+    <script src="./app.js?v=20270101q"></script>
   </body>
 </html>
