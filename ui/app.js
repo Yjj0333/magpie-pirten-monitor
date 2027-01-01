@@ -14,13 +14,9 @@
   let magpieProvidersLoading = false;
   // 请求预览面板：selectedRequestId 为 null 表示跟随最新一条；用户在下拉条选了历史请求后固定看那一条
   let selectedRequestId = null;
-  // 默认只显示有脱敏变化的条目及其命中附近片段；用户可切回完整请求。
-  let showFullRequest = false;
+  // 只显示真正被脱敏改写的片段及命中附近上下文，不提供完整请求模式。
   let requestSelectSignature = "";
   let requestRenderKey = "";
-  // 哪些条目被用户展开过（key = requestId|index），跨轮询保留
-  const expandedRequestItems = new Set();
-  let currentRequestItemNodes = [];
   let pendingHandoffConfirmation = "";
   let handoffConfirmationTimer = null;
   let handoffActionSaving = false;
@@ -924,76 +920,25 @@
   }
 
   function buildRequestOptionLabel(item, seqNo) {
-    const hit = item.changed ? "脱敏 " + (item.redactedTotal || 0) + " 处" : "无命中";
-    return "#" + seqNo + " · " + formatClockTime(item.capturedAt) + " · " + (item.provider || "pirten") + " · " + hit + " · " + requestSizeLabel(item.bytes) + " · " + (item.itemCount || 0) + " 段";
+    const hit = "脱敏 " + (item.redactedTotal || 0) + " 处";
+    const changedSegments = Array.isArray(item.items) ? item.items.length : (Number(item.changedItemCount) || 0);
+    return "#" + seqNo + " · " + formatClockTime(item.capturedAt) + " · " + (item.provider || "pirten") + " · " + hit + " · " + changedSegments + " 段片段";
   }
 
-  function buildRequestCell(side, text, fullLength, truncated, excerptText) {
+  function buildRequestCell(side, text) {
     const wrap = document.createElement("div");
     wrap.className = "req-cell req-cell-" + side;
-    const meta = document.createElement("div");
-    meta.className = "req-cell-meta";
-    const sideTag = document.createElement("span");
-    sideTag.className = "req-cell-side";
-    sideTag.textContent = side === "before" ? "原始请求（敏感值已隐藏）" : "脱敏后（实际发出）";
-    meta.appendChild(sideTag);
-    const len = document.createElement("span");
-    len.className = "req-cell-len";
-    len.textContent = (fullLength != null ? fullLength : text.length) + " 字符" + (truncated ? " · 仅显示前 " + text.length + " 字符" : "");
-    meta.appendChild(len);
-    const hasExcerpt = typeof excerptText === "string" && excerptText !== text;
     const pre = document.createElement("pre");
-    pre.className = "req-cell-text" + (hasExcerpt ? " req-excerpt-text" : "");
-    appendHighlightedRequestText(pre, hasExcerpt ? excerptText : text);
-    wrap.appendChild(meta);
+    pre.className = "req-cell-text";
+    appendHighlightedRequestText(pre, text);
     wrap.appendChild(pre);
-    if (hasExcerpt) {
-      const full = document.createElement("pre");
-      full.className = "req-cell-text req-full-text";
-      appendHighlightedRequestText(full, text);
-      wrap.appendChild(full);
-    }
     return wrap;
   }
 
-  function applyRequestItemExpanded(entry) {
-    const expanded = expandedRequestItems.has(entry.key);
-    entry.block.classList.toggle("is-expanded", expanded);
-    if (entry.button) entry.button.textContent = expanded ? "收起" : (entry.collapsedLabel || "展开全文");
-  }
-
-  function toggleRequestItem(key, entry) {
-    if (expandedRequestItems.has(key)) expandedRequestItems.delete(key);
-    else expandedRequestItems.add(key);
-    applyRequestItemExpanded(entry);
-  }
-
-  function setAllRequestItemsExpanded(expand) {
-    for (const entry of currentRequestItemNodes) {
-      if (expand) expandedRequestItems.add(entry.key);
-      else expandedRequestItems.delete(entry.key);
-      applyRequestItemExpanded(entry);
-    }
-  }
-
-  function updateRequestModeControls(panel, hasRequest) {
-    panel.classList.toggle("is-diff-mode", !showFullRequest);
-    const toggleFull = el("btnReqToggleFull");
-    if (toggleFull) {
-      toggleFull.disabled = !hasRequest;
-      toggleFull.textContent = showFullRequest ? "返回脱敏差异" : "查看完整请求";
-      toggleFull.setAttribute("aria-pressed", showFullRequest ? "true" : "false");
-    }
-    for (const id of ["btnReqExpandAll", "btnReqCollapseAll"]) {
-      const button = el(id);
-      if (button) button.classList.toggle("hidden", !hasRequest || !showFullRequest);
-    }
-    const note = el("requestToolsNote");
-    if (note) {
-      note.textContent = showFullRequest
-        ? "完整模式：逐段显示全部请求；可全部展开或收起。"
-        : "差异模式：只看脱敏点附近，未变化内容不占用页面。";
-    }
+  function visibleRedactionText(item, text) {
+    // 新快照已在后端裁剪为命中附近片段；旧快照的超长完整段落在前端兜底裁剪。
+    if (item && (item.beforeTruncated || item.afterTruncated)) return text;
+    return text.length > 1200 ? UI.buildRedactionExcerpt(text, 110, 12) : text;
   }
 
   function renderRequestPreview(vm) {
@@ -1004,6 +949,7 @@
     const itemsBox = el("requestItems");
     const select = el("requestSelect");
     if (!meta || !hint || !itemsBox || !select) return;
+    panel.classList.add("is-diff-mode");
 
     const redactionEnabled = !vm.redaction || vm.redaction.enabled !== false;
     const redactProviders = vm.redaction && Array.isArray(vm.redaction.providers) ? vm.redaction.providers : [];
@@ -1038,8 +984,6 @@
       meta.textContent = "发前脱敏已关闭";
       hint.textContent = "脱敏关闭时不生成请求数据预览（避免把未脱敏的凭据写进本地快照）。重新开启并发送请求后再查看。";
       itemsBox.textContent = "";
-      currentRequestItemNodes = [];
-      updateRequestModeControls(panel, false);
       return;
     }
 
@@ -1058,10 +1002,8 @@
       meta.textContent = "尚无命中脱敏的请求";
       hint.textContent = redactProviders.length === 0
         ? "尚未勾选脱敏供应商，因此不会生成差异预览。"
-        : "发送一条 " + redactProviders.join(" / ") + " 的含敏感凭据请求后，这里会直接列出脱敏前后的差异。";
+        : "发送一条 " + redactProviders.join(" / ") + " 的含敏感凭据请求后，这里会直接列出脱敏前后的片段。";
       itemsBox.textContent = "";
-      currentRequestItemNodes = [];
-      updateRequestModeControls(panel, false);
       return;
     }
 
@@ -1087,71 +1029,54 @@
 
     const lr = chosen.item;
     const lrProvider = lr.provider || "pirten";
+    const rawItems = Array.isArray(lr.items) ? lr.items : [];
+    // 只渲染脱敏前后确实不同的片段；旧快照里混入的未变化条目在这里也被过滤。
+    const visibleItems = rawItems.filter(function (item) {
+      return String(item.beforeText || "") !== String(item.afterText || "");
+    });
+    const totalSegments = Math.max(Number(lr.itemCount) || 0, rawItems.length);
+    const hiddenSegments = Math.max(0, totalSegments - visibleItems.length);
     const parts = [
       formatClockTime(lr.capturedAt),
       lrProvider,
       lr.path || "/v1/responses",
       lr.model || "pirten",
       lr.stream ? "stream" : "非流式",
-      requestSizeLabel(lr.bytes),
-      (lr.itemCount || 0) + " 段内容"
+      visibleItems.length + " 段脱敏片段"
     ];
     if (selectedRequestId === null && entries.length > 1) parts.push("最新一条");
     meta.textContent = parts.join(" · ");
 
-    const allItems = Array.isArray(lr.items) ? lr.items : [];
-    const changedItemCount = allItems.filter(function (item) {
-      return String(item.beforeText || "") !== String(item.afterText || "");
-    }).length;
-    const unchangedItemCount = Math.max(0, allItems.length - changedItemCount);
-    updateRequestModeControls(panel, true);
-
-    if (showFullRequest) {
-      hint.textContent = "完整请求模式 · 共 " + allItems.length + " 段，其中 " + changedItemCount + " 段有脱敏变化。";
-    } else if (lr.changed) {
+    if (lr.changed) {
       const breakdown = formatRedactionCounts(lr.redactedCounts);
       hint.textContent =
         "脱敏 " + lr.redactedTotal + " 处" + (breakdown ? "（" + breakdown + "）" : "") +
-        " · " + changedItemCount + " 段有变化 · 已隐藏 " + unchangedItemCount + " 段未变化内容。红底为脱敏位置。";
+        " · 只显示命中的 " + visibleItems.length + " 段" +
+        (hiddenSegments > 0 ? "（已隐藏其余 " + hiddenSegments + " 段未变化内容）" : "") +
+        " · 每段只保留命中附近，红底为脱敏位置。";
     } else {
-      hint.textContent = "本次请求未命中敏感凭据，左右两侧内容一致。";
+      hint.textContent = "本次请求未命中敏感凭据，无脱敏片段可显示。";
     }
 
-    const renderKey = chosen.id + "|" + sig + "|" + (showFullRequest ? "full" : "diff");
+    const renderKey = chosen.id + "|" + sig;
     if (renderKey === requestRenderKey) return;
     requestRenderKey = renderKey;
 
     itemsBox.textContent = "";
-    currentRequestItemNodes = [];
-    const visibleItems = (!showFullRequest && changedItemCount > 0)
-      ? allItems.filter(function (item) { return String(item.beforeText || "") !== String(item.afterText || ""); })
-      : allItems;
     visibleItems.forEach(function (item) {
-      const idx = allItems.indexOf(item);
-      const beforeText = item.beforeText || "";
-      const afterText = item.afterText || "";
-      const role = String(item.role || "");
+      const beforeRaw = String(item.beforeText || "");
+      const afterRaw = String(item.afterText || "");
+      const beforeText = visibleRedactionText(item, beforeRaw);
+      const afterText = visibleRedactionText(item, afterRaw);
       const labelText = item.label || "内容";
-      const isSystem = role === "system" || role === "developer" || labelText === "instructions" || labelText === "system";
       const fullLen = Math.max(
-        typeof item.beforeLength === "number" ? item.beforeLength : beforeText.length,
-        typeof item.afterLength === "number" ? item.afterLength : afterText.length
+        typeof item.beforeLength === "number" ? item.beforeLength : beforeRaw.length,
+        typeof item.afterLength === "number" ? item.afterLength : afterRaw.length
       );
-      const key = chosen.id + "|" + idx;
-      const hasChange = beforeText !== afterText;
-      const beforeExcerpt = !showFullRequest && hasChange ? UI.buildRedactionExcerpt(beforeText) : null;
-      const afterExcerpt = !showFullRequest && hasChange ? UI.buildRedactionExcerpt(afterText) : null;
-      const hasExcerpt = !showFullRequest && (
-        (typeof beforeExcerpt === "string" && beforeExcerpt !== beforeText) ||
-        (typeof afterExcerpt === "string" && afterExcerpt !== afterText)
-      );
-      const itemHitCount = (afterText.match(/\[(?:REDACTED)_[A-Z0-9_]+\]/g) || []).length;
+      const itemHitCount = Number(item.redactedHits) || (afterRaw.match(/\[(?:REDACTED)_[A-Z0-9_]+\]/g) || []).length;
 
       const block = document.createElement("div");
-      block.className = "req-item"
-        + (isSystem ? " is-system" : "")
-        + (hasExcerpt ? " has-excerpt" : "")
-        + (hasChange ? " is-hit" : "");
+      block.className = "req-item is-hit is-expanded";
 
       const head = document.createElement("div");
       head.className = "req-item-head";
@@ -1162,47 +1087,25 @@
       label.textContent = labelText;
       const sub = document.createElement("span");
       sub.className = "req-item-sub";
-      sub.textContent = !showFullRequest && hasChange
-        ? itemHitCount + " 处脱敏 · 原段 " + fullLen + " 字符"
-        : (isSystem ? "系统指令 · " : "") + fullLen + " 字符";
+      sub.textContent = itemHitCount + " 处脱敏 · 原段 " + fullLen + " 字符 · 仅显示命中附近";
       headMain.appendChild(label);
       headMain.appendChild(sub);
       head.appendChild(headMain);
 
-      const collapsedLabel = !showFullRequest && hasExcerpt ? "展开完整段落" : "展开全文";
-      const needsToggle = isSystem || fullLen > 160 || hasExcerpt;
-      let toggleBtn = null;
-      if (needsToggle) {
-        toggleBtn = document.createElement("button");
-        toggleBtn.type = "button";
-        toggleBtn.className = "btn btn-small req-toggle";
-        toggleBtn.textContent = collapsedLabel;
-        head.appendChild(toggleBtn);
-      }
-
       const pair = document.createElement("div");
       pair.className = "req-pair";
-      pair.appendChild(buildRequestCell("before", beforeText, item.beforeLength, item.beforeTruncated, beforeExcerpt));
-      pair.appendChild(buildRequestCell("after", afterText, item.afterLength, item.afterTruncated, afterExcerpt));
-
-      const entry = { key: key, block: block, button: toggleBtn, collapsedLabel: collapsedLabel };
-      if (toggleBtn) {
-        toggleBtn.addEventListener("click", function () {
-          toggleRequestItem(key, entry);
-        });
-      }
-      currentRequestItemNodes.push(entry);
+      pair.appendChild(buildRequestCell("before", beforeText));
+      pair.appendChild(buildRequestCell("after", afterText));
 
       block.appendChild(head);
       block.appendChild(pair);
       itemsBox.appendChild(block);
-      applyRequestItemExpanded(entry);
     });
-    if (lr.omittedItems > 0) {
-      const more = document.createElement("div");
-      more.className = "req-more";
-      more.textContent = "另有 " + lr.omittedItems + " 段内容因预览体积上限未展示（仅影响面板展示，不影响实际发送）。";
-      itemsBox.appendChild(more);
+    if (visibleItems.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "req-more";
+      empty.textContent = "本次命中脱敏 " + (lr.redactedTotal || 0) + " 处，但没有可显示的文本片段（命中可能位于工具定义等未分段字段）。";
+      itemsBox.appendChild(empty);
     }
   }
 
@@ -1499,30 +1402,6 @@
       });
     }
 
-    const btnReqToggleFull = el("btnReqToggleFull");
-    if (btnReqToggleFull) {
-      btnReqToggleFull.addEventListener("click", function () {
-        showFullRequest = !showFullRequest;
-        requestRenderKey = "";
-        if (currentViewModel) renderRequestPreview(currentViewModel);
-      });
-    }
-
-    const btnReqExpandAll = el("btnReqExpandAll");
-    if (btnReqExpandAll) {
-      btnReqExpandAll.addEventListener("click", function () {
-        setAllRequestItemsExpanded(true);
-      });
-    }
-
-    const btnReqCollapseAll = el("btnReqCollapseAll");
-    if (btnReqCollapseAll) {
-      btnReqCollapseAll.addEventListener("click", function () {
-        expandedRequestItems.clear();
-        setAllRequestItemsExpanded(false);
-      });
-    }
-
     el("btnToggleSettings").addEventListener("click", function () {
       const drawer = el("settingsDrawer");
       const willOpen = drawer.classList.contains("hidden");
@@ -1677,7 +1556,13 @@
   });
 
   UI.startSnapshotPolling(function (freshData) {
+    const unchanged = rawSnapshot && freshData && rawSnapshot.generatedAt === freshData.generatedAt;
     rawSnapshot = freshData;
+    if (unchanged && currentViewModel && typeof freshData.generatedAt === "number") {
+      // 快照内容未更新时只刷新同步时间，避免每 2.5 秒重绘整个面板造成卡顿。
+      el("syncTimeLabel").textContent = "实时同步 · " + UI.formatRelativeTime(freshData.generatedAt);
+      return;
+    }
     renderDashboard();
   }, 2500);
 })();

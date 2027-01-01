@@ -100,6 +100,7 @@ export function packRequestPreviewsForSnapshot(previews, charBudget = REQUEST_PR
       stream: Boolean(p.stream),
       bytes: Number(p.bytes) || 0,
       itemCount: Number(p.itemCount) || 0,
+      changedItemCount: Number(p.changedItemCount ?? items.length) || 0,
       omittedItems: Number(p.omittedItems) || 0,
       changed: Boolean(p.changed),
       redactedTotal: Number(p.redactedTotal) || 0,
@@ -115,6 +116,7 @@ export function packRequestPreviewsForSnapshot(previews, charBudget = REQUEST_PR
           afterLength: typeof item.afterLength === "number" ? item.afterLength : afterText.length,
           beforeTruncated: Boolean(item.beforeTruncated),
           afterTruncated: Boolean(item.afterTruncated),
+          redactedHits: Number(item.redactedHits) || 0,
           b: intern(beforeText),
           a: intern(afterText)
         };

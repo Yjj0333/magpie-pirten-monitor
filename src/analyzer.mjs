@@ -280,6 +280,29 @@ function collectRequestPreviewItems(body) {
  * - 两边的明文秘密都不会进入返回值；原始请求体不会被修改
  * - 按条数/单条字符/总字符三级上限截断，避免撑爆前端快照
  */
+function buildPreviewRedactionExcerpt(text, contextChars = 110, maxRanges = 12) {
+  const value = String(text || "");
+  const re = /\[(?:REDACTED|HIDDEN)_[A-Z0-9_]+\]/g;
+  const ranges = [];
+  let match;
+  while ((match = re.exec(value)) !== null) {
+    const start = Math.max(0, match.index - contextChars);
+    const end = Math.min(value.length, match.index + match[0].length + contextChars);
+    const previous = ranges[ranges.length - 1];
+    if (previous && start <= previous.end) previous.end = Math.max(previous.end, end);
+    else ranges.push({ start, end });
+  }
+  if (ranges.length === 0) {
+    return value.length <= 400 ? value : value.slice(0, 400) + "…";
+  }
+  const parts = [];
+  for (const range of ranges.slice(0, maxRanges)) {
+    parts.push((range.start > 0 ? "… " : "") + value.slice(range.start, range.end) + (range.end < value.length ? " …" : ""));
+  }
+  if (ranges.length > maxRanges) parts.push("… 另有 " + (ranges.length - maxRanges) + " 处脱敏位置未展示");
+  return parts.join("\n\n⋯\n\n");
+}
+
 export function buildPirtenRequestPreview(body = {}, preview = {}, ctx = {}, now = Date.now()) {
   try {
     const safeBody = body && typeof body === "object" ? body : {};
@@ -291,21 +314,25 @@ export function buildPirtenRequestPreview(body = {}, preview = {}, ctx = {}, now
     const afterItems = collectRequestPreviewItems(afterBody);
     const count = Math.max(beforeItems.length, afterItems.length);
     const items = [];
-    let omitted = 0;
     for (let i = 0; i < count; i++) {
       const b = beforeItems[i] || { label: "", role: "", text: "" };
       const a = afterItems[i] || { label: b.label, role: b.role, text: "" };
       const beforeFull = b.text || "";
       const afterFull = a.text || "";
+      // 只保留真正被脱敏改写的片段，未变化内容完全不进入快照。
+      if (beforeFull === afterFull) continue;
+      const beforeExcerpt = buildPreviewRedactionExcerpt(beforeFull);
+      const afterExcerpt = buildPreviewRedactionExcerpt(afterFull);
       items.push({
         label: a.label || b.label || "内容",
         role: a.role || b.role || "",
-        beforeText: beforeFull,
-        afterText: afterFull,
+        beforeText: beforeExcerpt,
+        afterText: afterExcerpt,
         beforeLength: beforeFull.length,
         afterLength: afterFull.length,
-        beforeTruncated: false,
-        afterTruncated: false
+        beforeTruncated: beforeExcerpt !== beforeFull,
+        afterTruncated: afterExcerpt !== afterFull,
+        redactedHits: (afterFull.match(/\[REDACTED_[A-Z0-9_]+\]/g) || []).length
       });
     }
     let bytes = 0;
@@ -324,8 +351,9 @@ export function buildPirtenRequestPreview(body = {}, preview = {}, ctx = {}, now
       stream: Boolean(safeCtx && typeof safeCtx.stream === "boolean" ? safeCtx.stream : safeBody.stream),
       bytes,
       itemCount: count,
+      changedItemCount: items.length,
       items,
-      omittedItems: omitted,
+      omittedItems: 0,
       changed: Boolean(safePreview.changed),
       redactedTotal: Number(safePreview.total) || 0,
       redactedCounts: safePreview.counts ? { ...safePreview.counts } : {}
