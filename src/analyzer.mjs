@@ -1807,6 +1807,7 @@ export function buildDashboardViewModel(state, rawOptions = {}, now = Date.now()
       maxCalls: opts.maxCalls,
       warnTurns: opts.warnTurns,
       dangerTurns: opts.dangerTurns,
+      maxTurns: opts.maxTurns,
       minUserTurns: opts.minUserTurns,
       minQualifyRounds: opts.minQualifyRounds,
       warnTokens: opts.warnTokens,

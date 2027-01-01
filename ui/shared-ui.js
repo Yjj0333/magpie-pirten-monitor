@@ -97,7 +97,7 @@
 
   function normalizeUiOptions(raw) {
     const opts = Object.assign({}, DEFAULT_OPTS, raw || {});
-    for (const key of ["warnCalls", "dangerCalls", "maxCalls", "warnTurns", "dangerTurns", "minUserTurns", "minQualifyRounds", "warnTokens", "dangerTokens", "maxTokens", "idleRescueMinutes"]) {
+    for (const key of ["warnCalls", "dangerCalls", "maxCalls", "warnTurns", "dangerTurns", "maxTurns", "minUserTurns", "minQualifyRounds", "warnTokens", "dangerTokens", "maxTokens", "idleRescueMinutes"]) {
       const value = Number(opts[key]);
       const minimum = key.endsWith("Tokens") ? 1000 : 1;
       opts[key] = Number.isFinite(value) && value >= minimum ? value : DEFAULT_OPTS[key];
