@@ -1265,14 +1265,16 @@
     // 后端已消费一次性确认；终态后清掉面板里的批准 ID，避免配置中长期残留。
     if (userOptions.autoHandoffApproveId && !handoffActionSaving) {
       const rawApproval = String(userOptions.autoHandoffApproveId);
-      const sep = rawApproval.indexOf(":");
-      const approvalRun = sep > 0 ? rawApproval.slice(0, sep) : "";
-      const approvalCandidate = sep > 0 ? rawApproval.slice(sep + 1) : "";
+      const approvalParts = rawApproval.split(":");
+      const approvalRun = approvalParts[0] || "";
+      const approvalCandidate = approvalParts[1] || "";
+      const approvalIssuedAt = Number(approvalParts[2]) || 0;
       const staleRun = approvalRun !== String(handoff.runId || "");
+      const expired = approvalIssuedAt > 0 && Date.now() - approvalIssuedAt > 60_000;
       const approved = projects.map(function (p) { return p.candidate; }).find(function (c) {
-        return c && c.id === approvalCandidate && (c.status === "launched" || c.status === "failed");
+        return c && c.id === approvalCandidate && (c.status === "launched" || c.status === "failed" || c.status === "starting");
       });
-      if (staleRun || approved) {
+      if (staleRun || expired || approved) {
         userOptions = Object.assign({}, userOptions, { autoHandoffApproveId: "" });
         Promise.resolve(UI.savePluginOptions(userOptions)).catch(function () {});
       }
@@ -1307,14 +1309,15 @@
       .find(function (c) { return c && c.id === candidateId && c.canApprove && c.status === "ready"; });
     if (!candidate) return;
     if (!requireSecondHandoffClick("approve:" + candidateId)) {
-      handoffLocalNotice = "请再次点击“再次确认打开”；只会请求打开一次，6 秒内未确认则取消。";
+      handoffLocalNotice = "请再次点击“再次确认交接”；只会执行一次，6 秒内未确认则取消。";
       renderAutoHandoff(currentViewModel);
       return;
     }
     handoffActionSaving = true;
     handoffLocalNotice = "";
     renderAutoHandoff(currentViewModel);
-    const ok = await persistOptionsAndRender({ autoHandoffMode: "semi", autoHandoffApproveId: String((currentViewModel.autoHandoff || {}).runId || "") + ":" + candidateId });
+    const runIdText = String((currentViewModel.autoHandoff || {}).runId || "");
+    const ok = await persistOptionsAndRender({ autoHandoffMode: "semi", autoHandoffApproveId: runIdText + ":" + candidateId + ":" + Date.now() });
     handoffActionSaving = false;
     handoffLocalNotice = ok ? "一次性确认已提交，等待本机返回打开状态；这不表示任务已经续跑成功。" : "确认保存失败，未提交执行请求。";
     renderAutoHandoff(currentViewModel);

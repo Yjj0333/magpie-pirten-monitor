@@ -168,6 +168,41 @@ test("重启后遗留的半自动确认自动失效，必须在新运行中重�
   assert.equal(calls.length, 1, "当前运行中确认后只执行一次");
 });
 
+test("带点击时间的确认在有效期内不受 runId 上下文差异影响，过期确认被忽略", async t => {
+  const f = fixture(t);
+  const calls = [];
+  let clockNow = f.now + 5000;
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => clockNow, home: f.home, codexHome: f.codexHome,
+    env: { LOCALAPPDATA: f.localAppData, PATH: "" },
+    executor: async command => { calls.push(command); return { accepted: true }; }
+  });
+  t.after(() => manager.dispose());
+  manager.configure({ ...f.options, autoHandoffMode: "semi" }, f.state);
+  const candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "ready");
+  manager.configure({ ...f.options, autoHandoffMode: "semi",
+    autoHandoffApproveId: `other-runtime:${candidate.id}:${f.now + 4500}` }, f.state);
+  await manager.drain();
+  assert.equal(calls.length, 1, "有效期内的确认不应因 runId 来源不同被丢弃");
+
+  const f2 = fixture(t);
+  const calls2 = [];
+  const expired = createAutoHandoffManager({
+    rootDir: f2.root, now: () => f2.now + 5000, home: f2.home, codexHome: f2.codexHome,
+    env: { LOCALAPPDATA: f2.localAppData, PATH: "" },
+    executor: async command => { calls2.push(command); return { accepted: true }; }
+  });
+  t.after(() => expired.dispose());
+  expired.configure({ ...f2.options, autoHandoffMode: "semi" }, f2.state);
+  const c2 = expired.getView().projects[0].candidate;
+  expired.configure({ ...f2.options, autoHandoffMode: "semi",
+    autoHandoffApproveId: `${expired.getView().runId}:${c2.id}:${f2.now - 120_000}` }, f2.state);
+  await expired.drain();
+  assert.equal(calls2.length, 0, "过期确认不得执行");
+  assert.match(expired.getView().lastAction.message, /已过期/);
+});
+
 test("全自动对已达到预警的空闲会话自动发起两段式交接，同一旧会话只执行一次", async t => {
   const f = fixture(t);
   const calls = [];
@@ -515,6 +550,7 @@ test("面板仅有一组三档控件，默认预演且危险动作需要二次�
   assert.ok(html.includes("optAutoHandoffCodexPath"));
   assert.ok(app.includes("requireSecondHandoffClick"));
   assert.ok(app.includes("autoHandoffApproveId"));
+  assert.ok(app.includes('+ ":" + candidateId + ":" + Date.now()'), "半自动确认应带点击时间以避免跨运行上下文误判旧确认");
   assert.equal(pkg.main, "./server.js");
   assert.equal(pkg.magpie.options.autoHandoffMode, "preview");
   assert.equal(pkg.magpie.options.autoHandoffBackend, "desktop");

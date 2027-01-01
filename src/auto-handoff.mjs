@@ -710,13 +710,19 @@ export function createAutoHandoffManager(config = {}) {
     const approval = typeof options.autoHandoffApproveId === "string" ? options.autoHandoffApproveId.trim() : "";
     if (approval && !consumedApprovals.has(approval)) {
       consumedApprovals.add(approval);
-      const separator = approval.indexOf(":");
-      const approvalRunId = separator > 0 ? approval.slice(0, separator) : "";
-      const candidateId = separator > 0 ? approval.slice(separator + 1) : "";
-      const currentRun = approvalRunId === runId;
-      const entry = currentRun ? [...watchers.values()].find(item => item.candidate?.id === candidateId) : null;
-      if (currentRun && entry && options.autoHandoffMode === "semi") track(executeCandidate(entry, entry.candidate, false));
-      else if (!currentRun) setAction("approval-skipped", "旧运行的确认已失效并被忽略，请在当前面板重新确认");
+      const parts = approval.split(":");
+      const approvalRunId = parts[0] || "";
+      const candidateId = parts[1] || "";
+      const issuedAt = Number(parts[2]) || 0;
+      // 新版确认携带点击时间：即使插件入口与钩子处于不同运行上下文、runId 不一致，
+      // 只要确认足够新且候选仍有效就执行。旧两段式格式保留 runId 校验。
+      const timestamped = parts.length >= 3 && issuedAt > 0;
+      const fresh = timestamped ? Math.abs(clock() - issuedAt) <= 60_000 : false;
+      const valid = timestamped ? fresh : approvalRunId === runId && Boolean(candidateId);
+      const entry = valid ? [...watchers.values()].find(item => item.candidate?.id === candidateId) : null;
+      if (valid && entry && options.autoHandoffMode === "semi") track(executeCandidate(entry, entry.candidate, false));
+      else if (timestamped && !fresh) setAction("approval-skipped", "交接确认已过期（超过 60 秒），请重新点击开始交接并二次确认");
+      else if (!valid) setAction("approval-skipped", "旧运行的确认已失效并被忽略，请在当前面板重新确认");
       else setAction("approval-skipped", "确认请求已消费，但候选已变化、无效或不处于半自动模式");
     }
     notify();
