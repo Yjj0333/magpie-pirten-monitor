@@ -363,6 +363,7 @@ export function normalizeOrcaHandoffRequest(raw = {}) {
   const statusFile = typeof raw.statusFile === "string" && path.isAbsolute(raw.statusFile) ? path.resolve(raw.statusFile) : "";
   const oldThreadId = typeof raw.oldThreadId === "string" ? raw.oldThreadId.trim() : "";
   const orcaSessionId = typeof raw.orcaSessionId === "string" ? raw.orcaSessionId.trim() : "";
+  const modality = raw.modality === "terminal" ? "terminal" : "chat";
   const prompt = typeof raw.prompt === "string" ? raw.prompt : "";
   const nudgePrompt = typeof raw.nudgePrompt === "string" ? raw.nudgePrompt : HANDOFF_WRITE_PROMPT;
   if (!project || !orcaPath || !statusFile) throw new Error("invalid-orca-request-path");
@@ -372,7 +373,7 @@ export function normalizeOrcaHandoffRequest(raw = {}) {
   if (!fs.statSync(orcaPath, { throwIfNoEntry: false })?.isFile()) throw new Error("orca-cli-missing");
   if (!prompt || prompt.length > 4000 || /[\0]/.test(prompt)) throw new Error("invalid-prompt");
   if (!nudgePrompt || nudgePrompt.length > 4000 || /[\0]/.test(nudgePrompt)) throw new Error("invalid-nudge-prompt");
-  return { backend: "orca", project, orcaPath, statusFile, oldThreadId, orcaSessionId, prompt, nudgePrompt };
+  return { backend: "orca", modality, project, orcaPath, statusFile, oldThreadId, orcaSessionId, prompt, nudgePrompt };
 }
 
 function parseOrcaJson(text) {
@@ -495,6 +496,54 @@ async function waitForOrcaTurn(runCli, orcaPath, requestId, deadline) {
   throw new Error("原会话催写超时，未创建新会话");
 }
 
+async function waitForOrcaTerminalTurn(runCli, orcaPath, orcaSessionId, terminalHandle, handoffFile, baseline, deadline) {
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const handoffChanged = () => {
+    const current = inspectHandoffFile(handoffFile);
+    return current.readable && (!baseline.readable || current.hash !== baseline.hash || current.mtimeMs > baseline.mtimeMs + 1);
+  };
+  const showTerminalPlace = async () => {
+    const response = await runCli(orcaPath, ["agent", "show", orcaSessionId, "--json"], { timeoutMs: 30_000 });
+    const error = orcaEnvelopeError(response);
+    if (error) throw new Error(`读取 Orca 终端代理状态失败：${error}`);
+    const places = response.json?.result?.places;
+    if (!Array.isArray(places)) return null;
+    return places.find(item => item && item.kind === "terminal") || null;
+  };
+  const isWorking = place => /^(?:working|running|busy|starting)$/i.test(String(place?.state || ""));
+
+  // terminal send 的 wait-submit 只负责确认输入已提交；先观察代理进入 working 或 HANDOFF 已开始更新，再等待空闲。
+  const startDeadline = Math.min(deadline, Date.now() + 90_000);
+  let started = false;
+  while (Date.now() < startDeadline) {
+    if (handoffChanged()) { started = true; break; }
+    const place = await showTerminalPlace();
+    if (isWorking(place)) { started = true; break; }
+    await sleep(750);
+  }
+  if (!started && !handoffChanged()) {
+    throw new Error("Orca 终端代理未开始处理催写指令，未创建新会话");
+  }
+
+  while (Date.now() < deadline) {
+    const remaining = Math.max(1000, Math.min(600_000, deadline - Date.now()));
+    const waitResponse = await runCli(orcaPath, [
+      "terminal", "wait", "--terminal", terminalHandle, "--for", "tui-idle",
+      "--timeout-ms", String(remaining), "--json"
+    ], { timeoutMs: remaining + 20_000 });
+    const waitOutcome = findFirstString(waitResponse?.json, ["outcome", "status"]) || "";
+    if (/tim(?:e|ed)[_\s-]?out|timeout/i.test(waitOutcome)) continue;
+    const error = orcaEnvelopeError(waitResponse);
+    if (waitResponse?.timedOut || (error && /tim(?:e|ed)[_\s-]?out|timeout/i.test(error))) continue;
+    if (waitResponse?.code === 2 && !/success|idle/i.test(waitOutcome)) continue;
+    if (error) throw new Error(`等待 Orca 终端代理结束失败：${error}`);
+    await sleep(300);
+    const place = await showTerminalPlace();
+    if (!isWorking(place)) return;
+  }
+  throw new Error("原会话催写超时，未创建新会话");
+}
+
 export async function runOrcaHandoff(rawRequest, dependencies = {}) {
   const request = normalizeOrcaHandoffRequest(rawRequest);
   const spawnImpl = dependencies.spawnImpl || spawn;
@@ -509,7 +558,7 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
   const writeStatus = (status, extra = {}) => {
     atomicWriteJson(request.statusFile, {
       status, stage, backend: "orca", oldThreadId: request.oldThreadId,
-      orcaSessionId: request.orcaSessionId, orcaRequestId,
+      orcaSessionId: request.orcaSessionId, orcaModality: request.modality, orcaRequestId,
       threadCreated: Boolean(newSessionId), threadId: newSessionId || "",
       at: now(), ...extra
     });
@@ -519,7 +568,7 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
     writeStatus("starting");
     const baseline = inspectHandoffFile(handoffFile);
 
-    // 第一阶段：通过 Orca 聊天代理发送“催写 HANDOFF.md”，并等待本轮结束。
+    // 第一阶段：通过 Orca 聊天代理或终端代理发送“催写 HANDOFF.md”，并等待本轮结束。
     stage = "nudge";
     const show = await runCli(request.orcaPath, ["agent", "show", request.orcaSessionId, "--json"], { timeoutMs: 30_000 });
     const showError = orcaEnvelopeError(show);
@@ -528,19 +577,48 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
     if (!Array.isArray(places) || places.length === 0) {
       throw new Error("Orca 原会话当前未在 Orca 中打开，无法自动发送催写");
     }
-    const place = places.find(item => item && item.kind === "chat") || places[0];
-    if (place?.kind !== "chat") {
-      throw new Error("Orca 原会话不是聊天模式，无法通过 Orca 聊天接口自动催写");
+    if (request.modality === "terminal") {
+      const place = places.find(item => item && item.kind === "terminal");
+      if (!place) throw new Error("Orca 原会话当前不是终端代理，无法通过终端发送催写");
+      const terminalHandle = String(place.terminalHandle || "").trim();
+      if (!/^term_[A-Za-z0-9-]+$/i.test(terminalHandle)) {
+        throw new Error("未找到 Orca 终端代理的终端句柄，无法发送催写");
+      }
+      if (/^(?:working|running|busy|starting)$/i.test(String(place.state || ""))) {
+        throw new Error("Orca 终端代理仍在运行，未发送催写");
+      }
+      const terminalSend = await runCli(request.orcaPath, [
+        "terminal", "send", "--terminal", terminalHandle,
+        "--text", request.nudgePrompt, "--enter", "--wait-submit", "30", "--json"
+      ], { timeoutMs: 90_000 });
+      const sendError = orcaEnvelopeError(terminalSend);
+      if (sendError) {
+        const sendErrorCode = String(terminalSend?.json?.error?.code || "");
+        if (sendErrorCode === "agent_prompt_blocked" || /agent_prompt_blocked|waiting for (?:permission|approval|trust)/i.test(sendError)) {
+          throw new Error("Orca 终端代理停在权限或信任确认菜单，请先在 Orca 中手动处理");
+        }
+        throw new Error(`向 Orca 终端代理发送催写失败：${sendError}`);
+      }
+      writeStatus("nudge-started", { orcaTerminalHandle: terminalHandle });
+      await waitForOrcaTerminalTurn(
+        runCli, request.orcaPath, request.orcaSessionId, terminalHandle,
+        handoffFile, baseline, Date.now() + maxTurnMs
+      );
+    } else {
+      const place = places.find(item => item && item.kind === "chat");
+      if (!place) {
+        throw new Error("Orca 原会话当前不是聊天代理，无法通过聊天接口发送催写");
+      }
+      const send = await runCli(request.orcaPath, ["agent", "send", request.orcaSessionId, request.nudgePrompt, "--json"], {
+        timeoutMs: 60_000
+      });
+      const sendError = orcaEnvelopeError(send);
+      if (sendError) throw new Error(`向 Orca 原会话发送催写失败：${sendError}`);
+      orcaRequestId = findFirstString(send.json, ["requestId", "request_id"]) || "";
+      if (!orcaRequestId) throw new Error("Orca 未返回发送请求 ID，未创建新会话");
+      writeStatus("nudge-started", { orcaRequestId });
+      await waitForOrcaTurn(runCli, request.orcaPath, orcaRequestId, Date.now() + maxTurnMs);
     }
-    const send = await runCli(request.orcaPath, ["agent", "send", request.orcaSessionId, request.nudgePrompt, "--json"], {
-      timeoutMs: 60_000
-    });
-    const sendError = orcaEnvelopeError(send);
-    if (sendError) throw new Error(`向 Orca 原会话发送催写失败：${sendError}`);
-    orcaRequestId = findFirstString(send.json, ["requestId", "request_id"]) || "";
-    if (!orcaRequestId) throw new Error("Orca 未返回发送请求 ID，未创建新会话");
-    writeStatus("nudge-started", { orcaRequestId });
-    await waitForOrcaTurn(runCli, request.orcaPath, orcaRequestId, Date.now() + maxTurnMs);
     writeStatus("nudge-completed");
 
     // 第二阶段前置条件：必须看到本轮催写产生的新 HANDOFF.md，并通过五节/敏感凭据校验。
@@ -558,16 +636,17 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
     }
     writeStatus("handoff-validated", { handoffHash: after.hash });
 
-    // 第三阶段：在 Orca 同项目新建聊天代理并提交续接任务。
+    // 第三阶段：在 Orca 同项目新建同类代理并提交续接任务。
     stage = "resume";
+    const launchSurface = request.modality === "terminal" ? "terminal" : "chat";
     const launch = await runCli(request.orcaPath, [
       "agent", "launch", "--agent", "codex",
       "--worktree", `path:${request.project}`,
       "--prompt", request.prompt,
-      "--surface", "chat", "--focus", "--json"
+      "--surface", launchSurface, "--focus", "--json"
     ], { timeoutMs: 120_000 });
     const launchError = orcaEnvelopeError(launch);
-    if (launchError) throw new Error(`在 Orca 新建聊天失败：${launchError}`);
+    if (launchError) throw new Error(`在 Orca 新建${launchSurface === "terminal" ? "终端代理" : "聊天"}失败：${launchError}`);
     const result = launch.json?.result || {};
     const launchInfo = result.launch && typeof result.launch === "object" ? result.launch : result;
     const outcomeKind = String(launchInfo?.outcome?.kind || result.kind || "");
@@ -578,9 +657,10 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
     const idUuid = uuidInText(idCandidate);
     const handleUuid = uuidInText(handle);
     newSessionId = idUuid || handleUuid || (idCandidate || handle).slice(0, 120);
-    if (!newSessionId) throw new Error("Orca 新建聊天后未返回会话标识");
+    const launchLabel = launchSurface === "terminal" ? "终端代理" : "聊天";
+    if (!newSessionId) throw new Error(`Orca 新建${launchLabel}后未返回会话标识`);
     if (/^(?:failed|refused|rejected)$/i.test(promptOutcome)) {
-      throw new Error(`Orca 新聊天未接受续接任务（${promptOutcome}）`);
+      throw new Error(`Orca 新${launchLabel}未接受续接任务（${promptOutcome}）`);
     }
     writeStatus("thread-created", { threadId: newSessionId, orcaOutcomeKind: outcomeKind, orcaHandle: handle });
     // 新建聊天及首轮任务已由 Orca 接受；不阻塞等待新会话完成，避免重复创建。

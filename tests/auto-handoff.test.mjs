@@ -535,7 +535,10 @@ test("Orca 聊天后端：发现 CLI、校验 Codex→Orca 会话映射、构建
   assert.equal(command.nudgePrompt, HANDOFF_WRITE_MESSAGE);
   assert.equal(command.prompt, HANDOFF_RESUME_MESSAGE);
   assert.equal(command.args, undefined, "提示词不进入命令行");
-  assert.throws(() => buildOrcaHandoffCommand({ ...base, orcaSessionId: "" }, deps), /未找到该 Codex 会话对应的 Orca 聊天会话/);
+  assert.equal(command.modality, "chat");
+  const terminalCommand = buildOrcaHandoffCommand({ ...base, orcaModality: "terminal" }, deps);
+  assert.equal(terminalCommand.modality, "terminal");
+  assert.throws(() => buildOrcaHandoffCommand({ ...base, orcaSessionId: "" }, deps), /未找到该 Codex 会话对应的 Orca 会话/);
   assert.throws(() => buildOrcaHandoffCommand({ ...base, profile: { ...base.profile, approval: "on-request" } }, deps), /interactive-approval-requires-terminal/);
   assert.equal(normalizeAutoHandoffBackend("orca"), "orca");
 });
@@ -610,24 +613,48 @@ test("Orca 后端找不到原会话映射时明确阻止，不误用桌面接口
   assert.match(candidate.reason, /未在 Orca 中找到这个原会话/);
 });
 
-test("Orca 终端代理（CLI 模式）不会误走聊天发送接口", async t => {
+test("Orca 终端代理（CLI 模式）可预览并透传 terminal 模式执行，不误走聊天接口", async t => {
   const f = fixture(t);
   const orcaPath = path.join(f.root, "bin", "orca.exe");
   fs.writeFileSync(orcaPath, "synthetic");
-  const manager = createAutoHandoffManager({
+  const calls = [];
+  const makeManager = () => createAutoHandoffManager({
     rootDir: f.root, now: () => f.now + 5000, home: f.home, codexHome: f.codexHome,
     env: { LOCALAPPDATA: f.localAppData, PATH: "" },
     orcaSessionLookup: () => ({ orcaSessionId: "33333333-3333-4333-8333-333333333333", modality: "terminal" }),
-    executor: async () => { throw new Error("不应执行"); }
+    executor: async command => {
+      calls.push(command);
+      return { accepted: true, backend: "orca", threadId: "term_55555555-5555-4555-8555-555555555555" };
+    }
   });
+  let manager = makeManager();
   t.after(() => manager.dispose());
-  manager.configure(normalizeOptions({
+  const previewOptions = normalizeOptions({
     ...f.options, autoHandoffMode: "preview", autoHandoffBackend: "orca", autoHandoffOrcaPath: orcaPath
-  }), f.state);
-  const candidate = manager.getView().projects[0].candidate;
-  assert.equal(candidate.status, "blocked");
-  assert.match(candidate.reason, /Orca 终端代理（CLI 模式）/);
-  assert.match(candidate.reason, /仅支持聊天模式（Chat）/);
+  });
+  manager.configure(previewOptions, f.state);
+  await manager.drain();
+  let view = manager.getView();
+  let candidate = view.projects[0].candidate;
+  assert.equal(candidate.status, "ready");
+  assert.equal(candidate.backend, "orca");
+  assert.match(candidate.reason, /Orca 先向原终端代理（CLI 模式）发送催写/);
+  assert.equal(calls.length, 0, "仅预演不执行");
+
+  manager.configure({ ...previewOptions, autoHandoffMode: "semi" }, f.state);
+  view = manager.getView();
+  candidate = view.projects[0].candidate;
+  assert.equal(candidate.canApprove, true);
+  const approveId = `${view.runId}:${candidate.id}:${f.now + 5000}`;
+  manager.configure({ ...previewOptions, autoHandoffMode: "semi", autoHandoffApproveId: approveId }, f.state);
+  await manager.drain();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].backend, "orca");
+  assert.equal(calls[0].modality, "terminal");
+  assert.equal(calls[0].orcaSessionId, "33333333-3333-4333-8333-333333333333");
+  view = manager.getView();
+  assert.equal(view.projects[0].candidate.status, "launched");
+  assert.match(view.projects[0].candidate.reason, /新建终端代理/);
 });
 
 test("桌面启动握手：明确启动才报成功，未知退出按可能创建处理，明确失败才抛错", async t => {

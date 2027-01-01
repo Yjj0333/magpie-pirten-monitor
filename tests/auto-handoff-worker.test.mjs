@@ -352,6 +352,95 @@ test("Orca 新建聊天失败时保留已催写事实，不伪装成无副作用
   assert.equal(status.status, "failed");
 });
 
+test("Orca 终端代理两段式交接：terminal send/wait 催写并校验 HANDOFF 后 agent launch 新建终端代理", async t => {
+  const f = orcaFixture(t);
+  const terminalHandle = "term_55555555-5555-4555-8555-555555555555";
+  const calls = [];
+  let showCount = 0;
+  let waitDone = false;
+  const runOrcaCli = async (_exe, args) => {
+    calls.push(args);
+    const command = `${args[0]} ${args[1]}`;
+    if (command === "agent show") {
+      showCount += 1;
+      const state = waitDone ? "done" : showCount === 1 ? "done" : showCount === 2 ? "working" : "done";
+      return {
+        code: 0,
+        json: { ok: true, result: { places: [{ orcaSessionId: f.orcaSessionId, kind: "terminal", state, terminalHandle }] } }
+      };
+    }
+    if (command === "terminal send") {
+      return { code: 0, json: { ok: true, result: { stage: "turn_started" } } };
+    }
+    if (command === "terminal wait") {
+      waitDone = true;
+      fs.writeFileSync(path.join(f.project, "HANDOFF.md"), FRESH_HANDOFF);
+      return { code: 0, json: { ok: true, result: { status: "tui-idle" } } };
+    }
+    if (command === "agent launch") {
+      return {
+        code: 0,
+        json: {
+          ok: true,
+          result: {
+            launch: {
+              outcome: { kind: "terminal", handle: terminalHandle },
+              prompt: { outcome: "journaled" }
+            }
+          }
+        }
+      };
+    }
+    throw new Error("unexpected command " + command);
+  };
+  const result = await runOrcaHandoff({ ...f.request, modality: "terminal" }, { runOrcaCli, now: () => 123456 });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.backend, "orca");
+  assert.equal(result.threadId, "55555555-5555-4555-8555-555555555555");
+  const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
+  assert.equal(status.status, "started");
+  assert.equal(status.orcaModality, "terminal");
+  const sendCalls = calls.filter(args => args[0] === "terminal" && args[1] === "send");
+  assert.equal(sendCalls.length, 1, "终端催写只发送一次");
+  const sendArgs = sendCalls[0];
+  assert.equal(sendArgs[sendArgs.indexOf("--terminal") + 1], terminalHandle);
+  assert.equal(sendArgs[sendArgs.indexOf("--text") + 1], HANDOFF_WRITE_MESSAGE);
+  assert.ok(sendArgs.includes("--enter"));
+  assert.equal(sendArgs[sendArgs.indexOf("--wait-submit") + 1], "30");
+  const waitCalls = calls.filter(args => args[0] === "terminal" && args[1] === "wait");
+  assert.equal(waitCalls.length, 1);
+  assert.equal(waitCalls[0][waitCalls[0].indexOf("--for") + 1], "tui-idle");
+  assert.equal(calls.some(args => args[0] === "agent" && args[1] === "send"), false, "终端模式不得误走聊天发送");
+  const launchCalls = calls.filter(args => args[0] === "agent" && args[1] === "launch");
+  assert.equal(launchCalls.length, 1);
+  const launchArgs = launchCalls[0];
+  assert.equal(launchArgs[launchArgs.indexOf("--surface") + 1], "terminal");
+  assert.equal(launchArgs[launchArgs.indexOf("--worktree") + 1], `path:${f.project}`);
+  assert.equal(launchArgs[launchArgs.indexOf("--prompt") + 1], HANDOFF_RESUME_MESSAGE);
+});
+
+test("Orca 终端停在权限确认或未开始处理时不会新建代理", async t => {
+  const f = orcaFixture(t);
+  const calls = [];
+  const runOrcaCli = async (_exe, args) => {
+    calls.push(args);
+    if (args[0] === "agent" && args[1] === "show") {
+      return { code: 0, json: { ok: true, result: { places: [{ kind: "terminal", state: "done", terminalHandle: "term_66666666-6666-4666-8666-666666666666" }] } } };
+    }
+    if (args[0] === "terminal" && args[1] === "send") {
+      return { code: 1, json: { ok: false, error: { code: "agent_prompt_blocked", message: "agent is waiting for permission" } } };
+    }
+    throw new Error("不应调用：" + args.join(" "));
+  };
+  const result = await runOrcaHandoff({ ...f.request, modality: "terminal" }, { runOrcaCli });
+  assert.equal(result.ok, false);
+  assert.equal(result.threadId, "");
+  assert.match(result.error, /权限或信任确认菜单/);
+  assert.equal(calls.some(args => args[0] === "agent" && args[1] === "launch"), false);
+  const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
+  assert.equal(status.status, "failed");
+});
+
 test("Orca 请求在启动前校验请求 ID 与 Orca 会话 ID", t => {
   const f = orcaFixture(t);
   assert.throws(() => normalizeOrcaHandoffRequest({ ...f.request, orcaSessionId: "bad" }), /Orca 原会话 ID 无效/);
@@ -359,4 +448,6 @@ test("Orca 请求在启动前校验请求 ID 与 Orca 会话 ID", t => {
   const normalized = normalizeOrcaHandoffRequest(f.request);
   assert.equal(normalized.backend, "orca");
   assert.equal(normalized.orcaSessionId, f.orcaSessionId);
+  assert.equal(normalized.modality, "chat");
+  assert.equal(normalizeOrcaHandoffRequest({ ...f.request, modality: "terminal" }).modality, "terminal");
 });

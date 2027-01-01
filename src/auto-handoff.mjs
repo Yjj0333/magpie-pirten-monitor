@@ -413,7 +413,8 @@ export function buildOrcaHandoffCommand(candidate, dependencies = {}) {
   const oldThreadId = String(candidate.clientSessionId || candidate.sessionId || "").trim();
   if (!UUID_RE.test(oldThreadId)) throw new Error("原会话 ID 无效，无法发送催写指令");
   const orcaSessionId = String(candidate.orcaSessionId || "").trim();
-  if (!UUID_RE.test(orcaSessionId)) throw new Error("未找到该 Codex 会话对应的 Orca 聊天会话");
+  if (!UUID_RE.test(orcaSessionId)) throw new Error("未找到该 Codex 会话对应的 Orca 会话");
+  const modality = candidate.orcaModality === "terminal" ? "terminal" : "chat";
   return {
     backend: "orca",
     orcaPath,
@@ -423,6 +424,7 @@ export function buildOrcaHandoffCommand(candidate, dependencies = {}) {
     project,
     oldThreadId,
     orcaSessionId,
+    modality,
     nudgePrompt: HANDOFF_WRITE_MESSAGE,
     prompt: HANDOFF_RESUME_MESSAGE,
     candidateId: String(candidate.id || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64)
@@ -459,6 +461,7 @@ async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null
     project: command.project,
     oldThreadId: command.oldThreadId,
     orcaSessionId: command.orcaSessionId,
+    modality: command.modality || "chat",
     nudgePrompt: command.nudgePrompt,
     prompt: command.prompt,
     statusFile
@@ -673,6 +676,7 @@ export function createAutoHandoffManager(config = {}) {
     candidate.profile = null;
     candidate.backend = "";
     candidate.orcaSessionId = "";
+    candidate.orcaModality = "";
   }
 
   function validateCandidate(entry, candidate, match, fileInfo) {
@@ -731,6 +735,7 @@ export function createAutoHandoffManager(config = {}) {
       candidate.reason = "无法确认原 Codex 会话的沙箱与审批权限";
     } else if (backend === "orca") {
       candidate.orcaSessionId = "";
+      candidate.orcaModality = "";
       if (candidate.profile?.approval !== "never") {
         candidate.status = "blocked";
         candidate.reason = "当前会话需要人工审批，无法自动发送催写指令；请在 Orca 中手动发送催写并生成 HANDOFF.md";
@@ -743,24 +748,24 @@ export function createAutoHandoffManager(config = {}) {
         const modality = typeof lookup === "object" && lookup ? lookup.modality || "" : "chat";
         if (!mapped) {
           candidate.status = "blocked";
-          candidate.reason = "未在 Orca 中找到这个原会话；请确认该聊天由本机 Orca 打开，且 Orca 数据目录可读";
-        } else if (modality === "terminal") {
-          candidate.status = "blocked";
-          candidate.reason = "该原会话是 Orca 终端代理（CLI 模式），当前 Orca 自动交接仅支持聊天模式（Chat）；请在 Orca 中用 Chat 模式继续，或切换为 Codex 桌面接口";
+          candidate.reason = "未在 Orca 中找到这个原会话；请确认该会话由本机 Orca 打开，且 Orca 数据目录可读";
         } else if (fileInfo?.readable && sensitiveCredentialCount(fileInfo.text) > 0) {
           blockedByCredentials();
         } else {
           candidate.orcaSessionId = mapped;
+          candidate.orcaModality = modality === "terminal" ? "terminal" : "chat";
           candidate.status = "ready";
           candidate.canApprove = options.autoHandoffMode === "semi";
-          candidate.reason = "校验通过：将通过 Orca 先向原聊天会话发送催写 HANDOFF.md 指令，等本轮结束并校验新文件后，再在 Orca 新建聊天会话续接";
+          candidate.reason = candidate.orcaModality === "terminal"
+            ? "校验通过：将通过 Orca 先向原终端代理（CLI 模式）发送催写 HANDOFF.md 指令，等本轮结束并校验新文件后，再在 Orca 新建终端代理会话续接"
+            : "校验通过：将通过 Orca 先向原聊天会话发送催写 HANDOFF.md 指令，等本轮结束并校验新文件后，再在 Orca 新建聊天会话续接";
         }
       }
     } else if (backend !== "desktop") {
       candidate.status = "blocked";
       candidate.reason = candidate.profile?.approval !== "never"
         ? "当前会话需要人工审批，无法自动发送催写指令；请手动复制催写指令并生成 HANDOFF.md"
-        : "当前启动方式为 Windows Terminal，无法自动发送催写指令；请改回桌面接口或 Orca 聊天代理，或手动复制催写指令";
+        : "当前启动方式为 Windows Terminal，无法自动发送催写指令；请改回桌面接口或 Orca 代理（聊天 Chat / 终端 CLI），或手动复制催写指令";
     } else if (!deps.codexPath) {
       candidate.status = "blocked";
       candidate.reason = "未找到 Codex，请在设置中指定桌面版随附的 codex.exe";
@@ -910,7 +915,8 @@ export function createAutoHandoffManager(config = {}) {
       locks.sessions[candidate.sessionId] = {
         candidateId: candidate.id, status: "starting", at: clock(), backend: command.backend,
         oldThreadId: command.oldThreadId,
-        orcaSessionId: command.orcaSessionId || ""
+        orcaSessionId: command.orcaSessionId || "",
+        orcaModality: command.modality || ""
       };
       saveLocks();
       candidate.status = "starting";
@@ -936,6 +942,7 @@ export function createAutoHandoffManager(config = {}) {
       locks.sessions[candidate.sessionId] = {
         candidateId: candidate.id, status: "launched", at: clock(), backend: command.backend,
         oldThreadId: command.oldThreadId, orcaSessionId: command.orcaSessionId || "",
+        orcaModality: command.modality || "",
         newThreadId: launchResult?.threadId || ""
       };
       saveLocks();
@@ -944,17 +951,19 @@ export function createAutoHandoffManager(config = {}) {
       candidate.isNew = false;
       if (launchResult?.uncertain) {
         candidate.reason = command.backend === "orca"
-          ? "交接过程结果不完全明确，已按可能已创建处理并阻止重试；请到 Orca 核对新聊天"
+          ? "交接过程结果不完全明确，已按可能已创建处理并阻止重试；请到 Orca 核对新会话"
           : "交接过程结果不完全明确，已按可能已创建处理并阻止重试；请到 Codex 桌面端核对";
       } else if (command.backend === "orca") {
-        candidate.reason = "已通过 Orca 先向原聊天会话发送催写并校验新的 HANDOFF.md，再在 Orca 新建聊天会话发送续接任务，待核对";
+        candidate.reason = command.modality === "terminal"
+          ? "已通过 Orca 先向原终端代理（CLI 模式）发送催写并校验新的 HANDOFF.md，再在 Orca 新建终端代理会话发送续接任务，待核对"
+          : "已通过 Orca 先向原聊天会话发送催写并校验新的 HANDOFF.md，再在 Orca 新建聊天会话发送续接任务，待核对";
       } else {
         candidate.reason = "已先向原会话发送催写并校验新的 HANDOFF.md，再创建新会话发送续接任务，待核对";
       }
       setAction("launched", launchResult?.uncertain
         ? "交接结果不完全明确，已阻止重复发送，请人工核对"
         : command.backend === "orca"
-          ? "已通过 Orca 先催写 HANDOFF.md 再新建聊天续接，待核对；不会自动重复发送"
+          ? `已通过 Orca 先催写 HANDOFF.md 再新建${command.modality === "terminal" ? "终端代理" : "聊天"}续接，待核对；不会自动重复发送`
           : "已先催写 HANDOFF.md 再创建新会话续接，待核对；不会自动重复发送");
       notify();
       return true;

@@ -1203,7 +1203,7 @@
       return listCandidates(p).some(function (c) { return c && c.backend === "orca"; });
     });
     const primaryDep = configuredBackend === "orca" || needsOrca
-      ? { ok: deps.orcaFound, text: deps.orcaFound ? "Orca CLI 已就绪" : "未找到 Orca CLI", path: deps.orcaPath }
+      ? { ok: deps.orcaFound, text: deps.orcaFound ? "Orca CLI 已就绪（支持 Chat / CLI 终端代理）" : "未找到 Orca CLI", path: deps.orcaPath }
       : configuredBackend === "terminal"
         ? { ok: deps.codexFound, text: deps.codexFound ? "Codex CLI 已找到" : "未找到 Codex CLI", path: deps.codexPath }
         : { ok: deps.desktopProtocolFound, text: deps.desktopProtocolFound ? "Codex 桌面同协议接口已就绪" : "未找到 Codex 桌面接口", path: deps.codexPath };
@@ -1215,7 +1215,7 @@
           ? { ok: true, text: "通过 Orca CLI 发送催写并在同项目新建聊天续接" }
           : { ok: true, text: "无需 Windows Terminal；仅桌面同协议接口可执行两段式交接" },
       ...(needsTerminal && deps.orcaFound
-        ? [{ ok: false, text: "检测到 Orca：可在设置中改用 Orca 聊天代理" }]
+        ? [{ ok: false, text: "检测到 Orca：可在设置中改用 Orca 代理（聊天 Chat / 终端 CLI）" }]
         : []),
       { ok: true, text: "仅限 Pirten 预警会话" },
       { ok: !handoff.locksCorrupt, text: handoff.locksCorrupt ? "防重复锁文件异常，已阻止执行" : "同会话防重复锁已启用" }
