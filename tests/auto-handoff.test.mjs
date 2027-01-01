@@ -9,7 +9,7 @@ import {
 } from "../src/analyzer.mjs";
 import {
   createAutoHandoffManager, findCodexExecutable, buildWindowsTerminalHandoffCommand,
-  buildCodexDesktopHandoffCommand, buildAutoHandoffCommand, launchCodexDesktopHandoff,
+  buildCodexDesktopHandoffCommand, buildAutoHandoffCommand, launchCodexDesktopHandoff, launchAutoHandoff,
   normalizeAutoHandoffMode, normalizeAutoHandoffBackend, HANDOFF_RESUME_MESSAGE, HANDOFF_WRITE_MESSAGE
 } from "../src/auto-handoff.mjs";
 import { createPirtenHooksRuntime } from "../pirten.hooks.mjs";
@@ -551,6 +551,67 @@ test("桌面启动握手：明确启动才报成功，未知退出按可能创�
     child.unref = () => {};
     return child;
   }), /synthetic-launch-failure/);
+});
+
+test("默认执行器只把进度回调当进度处理，不会误当 spawn 实现", async t => {
+  const f = fixture(t);
+  const candidate = { id: "candidate-default-executor", project: f.project, provider: "pirten", model: "gpt-6.3-astra", clientSessionId: SESSION_ID, profile: {
+    model: "pirten/gpt-6.3-astra", cwd: f.project, sandbox: "workspace-write", approval: "never", effort: "high"
+  } };
+  const command = buildCodexDesktopHandoffCommand(candidate, {
+    backend: "desktop", codexPath: f.codexPath, rootDir: f.root, nodePath: process.execPath
+  });
+  let spawned = 0;
+  const progress = [];
+  const result = await launchAutoHandoff(command, stage => progress.push(stage), (_file, args) => {
+    spawned += 1;
+    const request = JSON.parse(fs.readFileSync(args[1], "utf8"));
+    fs.writeFileSync(request.statusFile, JSON.stringify({ status: "started", threadId: "123e4567-e89b-42d3-a456-426614174099" }));
+    const child = new EventEmitter();
+    child.unref = () => {};
+    return child;
+  });
+  assert.equal(spawned, 1, "必须调用真正的 spawn 实现");
+  assert.equal(result.accepted, true);
+  assert.equal(result.threadId, "123e4567-e89b-42d3-a456-426614174099");
+  assert.deepEqual(progress, []);
+});
+
+test("失败锁不会自动重试，但半自动下可手动清除失败记录后再次确认", async t => {
+  const f = fixture(t);
+  const calls = [];
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => f.now + 5000, home: f.home, codexHome: f.codexHome,
+    env: { LOCALAPPDATA: f.localAppData, PATH: "" },
+    executor: async () => { calls.push("called"); throw new Error("synthetic-dispatch-failure"); }
+  });
+  t.after(() => manager.dispose());
+  manager.configure({ ...f.options, autoHandoffMode: "auto" }, f.state);
+  await manager.drain();
+  let view = manager.getView();
+  const candidate = view.projects[0].candidate;
+  assert.equal(candidate.status, "failed");
+  assert.match(candidate.reason, /synthetic-dispatch-failure/);
+  manager.tick(f.state);
+  await manager.drain();
+  assert.equal(calls.length, 1, "失败后不会自动重试");
+
+  const resetId = candidate.id + ":" + (f.now + 6000);
+  manager.configure(normalizeOptions({ ...f.options, autoHandoffMode: "semi", autoHandoffResetId: resetId }), f.state);
+  view = manager.getView();
+  const revived = view.projects[0].candidates.find(item => item.id === candidate.id);
+  assert.equal(revived.status, "ready");
+  assert.equal(revived.canApprove, true);
+  assert.match(manager.getView().lastAction.message, /已清除该会话的失败记录/);
+  const locks = JSON.parse(fs.readFileSync(path.join(f.root, "data", "auto-handoff-locks.json"), "utf8"));
+  assert.equal(locks.sessions[SESSION_ID], undefined);
+  manager.tick(f.state);
+  await manager.drain();
+  assert.equal(calls.length, 1, "清除失败记录本身不会自动执行");
+
+  manager.configure(normalizeOptions({ ...f.options, autoHandoffMode: "semi", autoHandoffApproveId: `${manager.getView().runId}:${candidate.id}:${f.now + 7000}` }), f.state);
+  await manager.drain();
+  assert.equal(calls.length, 2, "手动清除后需再次点击开始交接并确认才会重试");
 });
 
 test("桌面后端不依赖 Windows Terminal，半自动仍只执行一次", async t => {

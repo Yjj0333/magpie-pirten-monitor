@@ -71,6 +71,7 @@
       "autoHandoffProjects": [],
       "autoHandoffCodexPath": "",
       "autoHandoffApproveId": "",
+      "autoHandoffResetId": "",
       "autoHandoffSessionLabels": {},
       "pirtenRedactionEnabled": true,
       "redactProviders": ["pirten"]

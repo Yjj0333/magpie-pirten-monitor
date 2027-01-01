@@ -49,15 +49,21 @@
   }
 
   async function persistOptionsAndRender(patch) {
+    const previous = userOptions;
     userOptions = Object.assign({}, userOptions, patch);
     renderDashboard();
-    try {
-      await UI.savePluginOptions(userOptions);
-      return true;
-    } catch {
-      // ignore offline preview error
-      return false;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        await UI.savePluginOptions(userOptions);
+        return true;
+      } catch {
+        // 插件宿主热重载或短暂重启时 RPC 会拒绝一次；稍等后重试一次，仍失败则回滚界面避免“看起来切了其实没保存”。
+        if (attempt === 0) await new Promise(resolve => setTimeout(resolve, 300));
+      }
     }
+    userOptions = previous;
+    renderDashboard();
+    return false;
   }
 
   // 与中间件、shared-ui 同一套规范化：非数组回退 ["pirten"]；显式空数组表示不脱敏任何供应商
@@ -1339,6 +1345,16 @@
           approve.disabled = handoffActionSaving;
           side.appendChild(approve);
         }
+        if (candidate.status === "failed" && candidate.sessionShortId && mode !== "auto") {
+          const reset = document.createElement("button");
+          reset.type = "button";
+          reset.className = "btn btn-small";
+          reset.setAttribute("data-reset-handoff", candidate.id);
+          reset.textContent = "允许重试";
+          reset.disabled = handoffActionSaving;
+          reset.title = "清除该会话的失败记录；不会自动执行，需再次点击“开始交接”并确认";
+          side.appendChild(reset);
+        }
         candidateRow.appendChild(side);
         candidateList.appendChild(candidateRow);
       }
@@ -1414,6 +1430,24 @@
     handoffActionSaving = false;
     handoffLocalNotice = ok ? "一次性确认已提交，等待本机返回打开状态；这不表示任务已经续跑成功。" : "确认保存失败，未提交执行请求。";
     renderAutoHandoff(currentViewModel);
+  }
+
+  async function resetAutoHandoff(candidateId) {
+    if (handoffActionSaving || !currentViewModel) return;
+    if (currentViewModel.options.autoHandoffMode === "auto") return;
+    handoffActionSaving = true;
+    handoffLocalNotice = "";
+    renderAutoHandoff(currentViewModel);
+    const ok = await persistOptionsAndRender({ autoHandoffResetId: candidateId + ":" + Date.now() });
+    handoffActionSaving = false;
+    handoffLocalNotice = ok
+      ? "已清除该会话的失败记录；请点击“开始交接”并二次确认重试，不会自动执行。"
+      : "清除失败记录失败，请稍后再试。";
+    if (ok) {
+      userOptions = Object.assign({}, userOptions, { autoHandoffResetId: "" });
+      try { await UI.savePluginOptions(userOptions); } catch { /* 已消费，下次保存会继续清空 */ }
+    }
+    if (currentViewModel) renderAutoHandoff(currentViewModel);
   }
 
   function renderDashboard() {
@@ -1560,8 +1594,13 @@
       if (button) setAutoHandoffMode(button.getAttribute("data-handoff-mode"));
     });
     el("autoHandoffProjects").addEventListener("click", function (event) {
-      const button = event.target.closest("[data-approve-handoff]");
-      if (button) approveAutoHandoff(button.getAttribute("data-approve-handoff"));
+      const approveButton = event.target.closest("[data-approve-handoff]");
+      if (approveButton) {
+        approveAutoHandoff(approveButton.getAttribute("data-approve-handoff"));
+        return;
+      }
+      const resetButton = event.target.closest("[data-reset-handoff]");
+      if (resetButton) resetAutoHandoff(resetButton.getAttribute("data-reset-handoff"));
     });
     el("btnAutoHandoffSettings").addEventListener("click", function () {
       const drawer = el("settingsDrawer");

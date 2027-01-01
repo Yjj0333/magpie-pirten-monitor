@@ -319,7 +319,7 @@ export async function launchCodexDesktopHandoff(command, spawnImpl = spawn, onPr
   return { accepted: true, backend: "desktop", uncertain: true, statusFile };
 }
 
-export function launchAutoHandoff(command, spawnImpl = spawn, onProgress = null) {
+export function launchAutoHandoff(command, onProgress = null, spawnImpl = spawn) {
   return command.backend === "desktop"
     ? launchCodexDesktopHandoff(command, spawnImpl, onProgress)
     : launchWindowsTerminal(command, spawnImpl);
@@ -364,6 +364,7 @@ export function createAutoHandoffManager(config = {}) {
   const lockFile = path.join(rootDir, "data", "auto-handoff-locks.json");
   const watchers = new Map();
   const consumedApprovals = new Set();
+  const consumedResets = new Set();
   const pending = new Set();
   // 每次插件运行生成新标识；半自动确认必须带本次 runId，重启后遗留的旧确认自动失效。
   const runId = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
@@ -768,6 +769,31 @@ export function createAutoHandoffManager(config = {}) {
       for (const entry of watchers.values()) scanProject(entry, false);
     }
     lastWatcherSignature = signature;
+    const resetRequest = typeof options.autoHandoffResetId === "string" ? options.autoHandoffResetId.trim() : "";
+    if (resetRequest && !consumedResets.has(resetRequest)) {
+      consumedResets.add(resetRequest);
+      const resetCandidateId = resetRequest.split(":")[0] || "";
+      const resetEntry = [...watchers.values()].find(item => [...(item.candidates?.values() || [])].some(candidate => candidate.id === resetCandidateId));
+      const resetCandidate = resetEntry ? [...resetEntry.candidates.values()].find(candidate => candidate.id === resetCandidateId) : null;
+      const resetLock = resetCandidate?.sessionId ? locks.sessions[resetCandidate.sessionId] : null;
+      if (options.autoHandoffMode === "auto") {
+        setAction("reset-skipped", "全自动模式下不直接重试；请先切换到半自动，再清除该会话的失败记录");
+      } else if (resetEntry && resetCandidate && resetLock && resetLock.status === "failed") {
+        const sessionId = resetCandidate.sessionId;
+        delete locks.sessions[sessionId];
+        try {
+          saveLocks();
+          resetEntry.cooldownUntil = 0;
+          setAction("lock-cleared", "已清除该会话的失败记录；半自动下请再次点击“开始交接”并确认，不会自动重试");
+          scanProject(resetEntry, false);
+        } catch (error) {
+          locks.sessions[sessionId] = resetLock;
+          setAction("reset-failed", "清除失败记录失败：" + String(error?.message || "unknown").slice(0, 120));
+        }
+      } else {
+        setAction("reset-skipped", "没有找到可清除的失败交接记录");
+      }
+    }
     const approval = typeof options.autoHandoffApproveId === "string" ? options.autoHandoffApproveId.trim() : "";
     if (approval && !consumedApprovals.has(approval)) {
       consumedApprovals.add(approval);

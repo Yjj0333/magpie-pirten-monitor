@@ -40,6 +40,7 @@ export const DEFAULT_OPTIONS = Object.freeze({
   autoHandoffProjects: [],
   autoHandoffCodexPath: "",
   autoHandoffApproveId: "",
+  autoHandoffResetId: "",
   autoHandoffSessionLabels: {},
   pirtenRedactionEnabled: true,
   redactProviders: ["pirten"]
@@ -105,6 +106,7 @@ export function normalizeOptions(raw = {}) {
     autoHandoffProjects: autoHandoffProjects.map(item => String(item).trim()).filter(Boolean).slice(0, 16),
     autoHandoffCodexPath: typeof raw.autoHandoffCodexPath === "string" ? raw.autoHandoffCodexPath.trim() : "",
     autoHandoffApproveId: typeof raw.autoHandoffApproveId === "string" ? raw.autoHandoffApproveId.trim() : "",
+    autoHandoffResetId: typeof raw.autoHandoffResetId === "string" ? raw.autoHandoffResetId.trim() : "",
     autoHandoffSessionLabels: normalizeSessionLabels(raw.autoHandoffSessionLabels),
     pirtenRedactionEnabled: raw.pirtenRedactionEnabled !== false,
     redactProviders: normalizeRedactProviders(raw.redactProviders),

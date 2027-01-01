@@ -52,6 +52,7 @@
     autoHandoffProjects: [],
     autoHandoffCodexPath: "",
     autoHandoffApproveId: "",
+    autoHandoffResetId: "",
     autoHandoffSessionLabels: {},
     pirtenRedactionEnabled: true,
     redactProviders: ["pirten"],
@@ -112,6 +113,7 @@
     opts.autoHandoffProjects = handoffProjects.map(item => String(item).trim()).filter(Boolean).slice(0, 16);
     opts.autoHandoffCodexPath = typeof opts.autoHandoffCodexPath === "string" ? opts.autoHandoffCodexPath.trim() : "";
     opts.autoHandoffApproveId = typeof opts.autoHandoffApproveId === "string" ? opts.autoHandoffApproveId.trim() : "";
+    opts.autoHandoffResetId = typeof opts.autoHandoffResetId === "string" ? opts.autoHandoffResetId.trim() : "";
     const rawLabels = opts.autoHandoffSessionLabels;
     if (rawLabels && typeof rawLabels === "object" && !Array.isArray(rawLabels)) {
       const labels = {};
