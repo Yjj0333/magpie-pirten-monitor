@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { runDesktopHandoff, normalizeDesktopHandoffRequest } from "../src/auto-handoff-worker.mjs";
+import { runDesktopHandoff, runOrcaHandoff, normalizeOrcaHandoffRequest, normalizeDesktopHandoffRequest } from "../src/auto-handoff-worker.mjs";
 import { HANDOFF_WRITE_MESSAGE, HANDOFF_RESUME_MESSAGE } from "../src/auto-handoff.mjs";
 
 const OLD_THREAD_ID = "11111111-1111-4111-8111-111111111111";
@@ -221,4 +221,142 @@ test("需要人工审批或缺少原会话 ID 的请求在启动任何进程前�
   };
   assert.throws(() => normalizeDesktopHandoffRequest(base), /interactive-approval-requires-terminal/);
   assert.throws(() => normalizeDesktopHandoffRequest({ ...base, approval: "never", oldThreadId: "not-a-thread" }), /原会话 ID 无效/);
+});
+
+function orcaFixture(t, initialHandoff = "# 当前总目标与验收标准\n旧命令。\n# 已完成改动清单\n旧清单。\n# 已运行验证与真实结果\n旧验证。\n# 未完成事项与下一步第一条指令\n旧下一步。\n# 关键约束与已排雷结论\n旧约束。\n") {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pirten-orca-worker-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const project = path.join(root, "project");
+  fs.mkdirSync(project);
+  fs.writeFileSync(path.join(project, "HANDOFF.md"), initialHandoff);
+  const orcaPath = path.join(root, "orca.exe");
+  fs.writeFileSync(orcaPath, "synthetic");
+  const statusFile = path.join(root, "status.json");
+  const orcaSessionId = "33333333-3333-4333-8333-333333333333";
+  const request = {
+    backend: "orca",
+    orcaPath,
+    project,
+    oldThreadId: OLD_THREAD_ID,
+    orcaSessionId,
+    statusFile,
+    nudgePrompt: HANDOFF_WRITE_MESSAGE,
+    prompt: HANDOFF_RESUME_MESSAGE
+  };
+  return { root, project, orcaPath, statusFile, orcaSessionId, request };
+}
+
+test("Orca 两段式交接：agent show/send/wait 催写并校验 HANDOFF 后 agent launch 新建聊天", async t => {
+  const f = orcaFixture(t);
+  const calls = [];
+  const runOrcaCli = async (exe, args) => {
+    calls.push({ exe, args });
+    const command = `${args[0]} ${args[1]}`;
+    if (command === "agent show") {
+      return { code: 0, json: { ok: true, result: { places: [{ orcaSessionId: f.orcaSessionId, kind: "chat", state: "done" }] } } };
+    }
+    if (command === "agent send") {
+      return { code: 0, json: { ok: true, result: { accepted: true, requestId: "orca-request-1" } } };
+    }
+    if (command === "agent wait") {
+      fs.writeFileSync(path.join(f.project, "HANDOFF.md"), FRESH_HANDOFF);
+      return { code: 0, json: { ok: true, result: { outcome: "success" } } };
+    }
+    if (command === "agent launch") {
+      return {
+        code: 0,
+        json: {
+          ok: true,
+          result: {
+            launch: {
+              outcome: { kind: "structured", handle: `orca_session_id:${NEW_THREAD_ID}` },
+              prompt: { outcome: "journaled" }
+            }
+          }
+        }
+      };
+    }
+    throw new Error("unexpected command " + command);
+  };
+  const result = await runOrcaHandoff(f.request, { runOrcaCli, now: () => 123456 });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.backend, "orca");
+  assert.equal(result.oldThreadId, OLD_THREAD_ID);
+  assert.equal(result.threadId, NEW_THREAD_ID);
+  const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
+  assert.equal(status.status, "started");
+  assert.equal(status.threadId, NEW_THREAD_ID);
+  assert.equal(status.orcaRequestId, "orca-request-1");
+  const sendCalls = calls.filter(item => item.args[0] === "agent" && item.args[1] === "send");
+  assert.equal(sendCalls.length, 1, "催写只发送一次");
+  assert.equal(sendCalls[0].args[2], f.orcaSessionId);
+  assert.equal(sendCalls[0].args[3], HANDOFF_WRITE_MESSAGE);
+  const launchCalls = calls.filter(item => item.args[0] === "agent" && item.args[1] === "launch");
+  assert.equal(launchCalls.length, 1);
+  const launchArgs = launchCalls[0].args;
+  assert.ok(launchArgs.includes("--surface") && launchArgs[launchArgs.indexOf("--surface") + 1] === "chat");
+  assert.equal(launchArgs[launchArgs.indexOf("--worktree") + 1], `path:${f.project}`);
+  assert.equal(launchArgs[launchArgs.indexOf("--prompt") + 1], HANDOFF_RESUME_MESSAGE);
+});
+
+test("Orca 催写后 HANDOFF.md 没有更新时不会新建聊天", async t => {
+  const f = orcaFixture(t);
+  const calls = [];
+  const runOrcaCli = async (_exe, args) => {
+    calls.push(args);
+    if (args[0] === "agent" && args[1] === "show") {
+      return { code: 0, json: { ok: true, result: { places: [{ kind: "chat" }] } } };
+    }
+    if (args[0] === "agent" && args[1] === "send") {
+      return { code: 0, json: { ok: true, result: { requestId: "orca-request-2" } } };
+    }
+    if (args[0] === "agent" && args[1] === "wait") {
+      return { code: 0, json: { ok: true, result: { outcome: "success" } } };
+    }
+    throw new Error("不应调用：" + args.join(" "));
+  };
+  const result = await runOrcaHandoff(f.request, { runOrcaCli });
+  assert.equal(result.ok, false);
+  assert.equal(result.threadId, "");
+  assert.match(result.error, /HANDOFF\.md 没有更新/);
+  assert.equal(calls.some(args => args[0] === "agent" && args[1] === "launch"), false);
+  const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
+  assert.equal(status.status, "failed");
+  assert.equal(status.threadCreated, false);
+});
+
+test("Orca 新建聊天失败时保留已催写事实，不伪装成无副作用", async t => {
+  const f = orcaFixture(t);
+  const runOrcaCli = async (_exe, args) => {
+    if (args[0] === "agent" && args[1] === "show") {
+      return { code: 0, json: { ok: true, result: { places: [{ kind: "chat" }] } } };
+    }
+    if (args[0] === "agent" && args[1] === "send") {
+      return { code: 0, json: { ok: true, result: { requestId: "orca-request-3" } } };
+    }
+    if (args[0] === "agent" && args[1] === "wait") {
+      fs.writeFileSync(path.join(f.project, "HANDOFF.md"), FRESH_HANDOFF);
+      return { code: 0, json: { ok: true, result: { outcome: "success" } } };
+    }
+    if (args[0] === "agent" && args[1] === "launch") {
+      return { code: 1, json: { ok: false, error: { code: "selector_not_found", message: "synthetic launch failure" } } };
+    }
+    throw new Error("unexpected");
+  };
+  const result = await runOrcaHandoff(f.request, { runOrcaCli });
+  assert.equal(result.ok, false);
+  assert.equal(result.threadId, "");
+  assert.equal(result.uncertain, false);
+  assert.match(result.error, /在 Orca 新建聊天失败：synthetic launch failure/);
+  const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
+  assert.equal(status.status, "failed");
+});
+
+test("Orca 请求在启动前校验请求 ID 与 Orca 会话 ID", t => {
+  const f = orcaFixture(t);
+  assert.throws(() => normalizeOrcaHandoffRequest({ ...f.request, orcaSessionId: "bad" }), /Orca 原会话 ID 无效/);
+  assert.throws(() => normalizeOrcaHandoffRequest({ ...f.request, oldThreadId: "bad" }), /原会话 ID 无效/);
+  const normalized = normalizeOrcaHandoffRequest(f.request);
+  assert.equal(normalized.backend, "orca");
+  assert.equal(normalized.orcaSessionId, f.orcaSessionId);
 });

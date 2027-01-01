@@ -8,8 +8,9 @@ import {
   createInitialState, recordGatewayRequest, recordGatewayResponse, normalizeOptions
 } from "../src/analyzer.mjs";
 import {
-  createAutoHandoffManager, findCodexExecutable, buildWindowsTerminalHandoffCommand,
-  buildCodexDesktopHandoffCommand, buildAutoHandoffCommand, launchCodexDesktopHandoff, launchAutoHandoff,
+  createAutoHandoffManager, findCodexExecutable, findOrcaExecutable, buildWindowsTerminalHandoffCommand,
+  buildCodexDesktopHandoffCommand, buildOrcaHandoffCommand, buildAutoHandoffCommand,
+  launchCodexDesktopHandoff, launchAutoHandoff,
   normalizeAutoHandoffMode, normalizeAutoHandoffBackend, HANDOFF_RESUME_MESSAGE, HANDOFF_WRITE_MESSAGE
 } from "../src/auto-handoff.mjs";
 import { createPirtenHooksRuntime } from "../pirten.hooks.mjs";
@@ -517,6 +518,118 @@ test("桌面接口为默认后端，完整继承权限；交互审批自动回�
   assert.throws(() => buildCodexDesktopHandoffCommand(interactive, deps), /interactive-approval-requires-terminal/);
 });
 
+test("Orca 聊天后端：发现 CLI、校验 Codex→Orca 会话映射、构建命令且不进终端", t => {
+  const f = fixture(t);
+  const orcaPath = path.join(f.root, "bin", "orca.exe");
+  fs.writeFileSync(orcaPath, "synthetic");
+  assert.equal(findOrcaExecutable({ explicitPath: orcaPath, env: { PATH: "" }, home: f.home, allowRegistry: false }), orcaPath);
+  const orcaSessionId = "33333333-3333-4333-8333-333333333333";
+  const base = { id: "candidate-orca", project: f.project, provider: "pirten", model: "gpt-6.3-astra", clientSessionId: SESSION_ID, orcaSessionId, profile: {
+    model: "pirten/gpt-6.3-astra", cwd: f.project, sandbox: "workspace-write", approval: "never", effort: "high"
+  } };
+  const deps = { backend: "orca", orcaPath, rootDir: f.root, nodePath: process.execPath };
+  const command = buildOrcaHandoffCommand(base, deps);
+  assert.equal(command.backend, "orca");
+  assert.equal(command.orcaSessionId, orcaSessionId);
+  assert.equal(command.oldThreadId, SESSION_ID);
+  assert.equal(command.nudgePrompt, HANDOFF_WRITE_MESSAGE);
+  assert.equal(command.prompt, HANDOFF_RESUME_MESSAGE);
+  assert.equal(command.args, undefined, "提示词不进入命令行");
+  assert.throws(() => buildOrcaHandoffCommand({ ...base, orcaSessionId: "" }, deps), /未找到该 Codex 会话对应的 Orca 聊天会话/);
+  assert.throws(() => buildOrcaHandoffCommand({ ...base, profile: { ...base.profile, approval: "on-request" } }, deps), /interactive-approval-requires-terminal/);
+  assert.equal(normalizeAutoHandoffBackend("orca"), "orca");
+});
+
+test("Orca 聊天按半自动确认只执行一次，并记录 Orca 原会话 ID", async t => {
+  const f = fixture(t);
+  const orcaPath = path.join(f.root, "bin", "orca.exe");
+  fs.writeFileSync(orcaPath, "synthetic");
+  const orcaSessionId = "33333333-3333-4333-8333-333333333333";
+  const calls = [];
+  const makeManager = () => createAutoHandoffManager({
+    rootDir: f.root, now: () => f.now + 5000, home: f.home, codexHome: f.codexHome,
+    env: { LOCALAPPDATA: f.localAppData, PATH: "" },
+    orcaSessionLookup: id => id === SESSION_ID ? orcaSessionId : "",
+    executor: async (command, onProgress) => {
+      calls.push(command);
+      onProgress?.("nudge-started");
+      return { accepted: true, backend: "orca", threadId: "44444444-4444-4444-8444-444444444444" };
+    }
+  });
+  let manager = makeManager();
+  t.after(() => manager.dispose());
+  const previewOptions = normalizeOptions({
+    ...f.options, autoHandoffMode: "preview", autoHandoffBackend: "orca", autoHandoffOrcaPath: orcaPath
+  });
+  manager.configure(previewOptions, f.state);
+  await manager.drain();
+  let view = manager.getView();
+  assert.equal(view.backend, "orca");
+  assert.equal(view.dependencies.orcaFound, true);
+  assert.equal(view.dependencies.orcaPath, orcaPath);
+  let candidate = view.projects[0].candidate;
+  assert.equal(candidate.status, "ready");
+  assert.equal(candidate.backend, "orca");
+  assert.equal(candidate.canApprove, false);
+  assert.match(candidate.reason, /通过 Orca 先向原聊天会话发送催写/);
+  assert.equal(calls.length, 0, "仅预演不执行");
+
+  manager.configure({ ...previewOptions, autoHandoffMode: "semi" }, f.state);
+  view = manager.getView();
+  candidate = view.projects[0].candidate;
+  assert.equal(candidate.canApprove, true);
+  const approveId = `${view.runId}:${candidate.id}:${f.now + 5000}`;
+  manager.configure({ ...previewOptions, autoHandoffMode: "semi", autoHandoffApproveId: approveId }, f.state);
+  await manager.drain();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].backend, "orca");
+  assert.equal(calls[0].orcaSessionId, orcaSessionId);
+  view = manager.getView();
+  assert.equal(view.projects[0].candidate.status, "launched");
+  assert.match(view.projects[0].candidate.reason, /Orca/);
+  await manager.drain();
+  assert.equal(calls.length, 1, "同一原会话不会重复执行");
+});
+
+test("Orca 后端找不到原会话映射时明确阻止，不误用桌面接口", async t => {
+  const f = fixture(t);
+  const orcaPath = path.join(f.root, "bin", "orca.exe");
+  fs.writeFileSync(orcaPath, "synthetic");
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => f.now + 5000, home: f.home, codexHome: f.codexHome,
+    env: { LOCALAPPDATA: f.localAppData, PATH: "" },
+    orcaSessionLookup: () => "",
+    executor: async () => { throw new Error("不应执行"); }
+  });
+  t.after(() => manager.dispose());
+  manager.configure(normalizeOptions({
+    ...f.options, autoHandoffMode: "preview", autoHandoffBackend: "orca", autoHandoffOrcaPath: orcaPath
+  }), f.state);
+  const candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "blocked");
+  assert.match(candidate.reason, /未在 Orca 中找到这个原会话/);
+});
+
+test("Orca 终端代理（CLI 模式）不会误走聊天发送接口", async t => {
+  const f = fixture(t);
+  const orcaPath = path.join(f.root, "bin", "orca.exe");
+  fs.writeFileSync(orcaPath, "synthetic");
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => f.now + 5000, home: f.home, codexHome: f.codexHome,
+    env: { LOCALAPPDATA: f.localAppData, PATH: "" },
+    orcaSessionLookup: () => ({ orcaSessionId: "33333333-3333-4333-8333-333333333333", modality: "terminal" }),
+    executor: async () => { throw new Error("不应执行"); }
+  });
+  t.after(() => manager.dispose());
+  manager.configure(normalizeOptions({
+    ...f.options, autoHandoffMode: "preview", autoHandoffBackend: "orca", autoHandoffOrcaPath: orcaPath
+  }), f.state);
+  const candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "blocked");
+  assert.match(candidate.reason, /Orca 终端代理（CLI 模式）/);
+  assert.match(candidate.reason, /仅支持聊天模式（Chat）/);
+});
+
 test("桌面启动握手：明确启动才报成功，未知退出按可能创建处理，明确失败才抛错", async t => {
   const f = fixture(t);
   const candidate = { id: "candidate-launch", project: f.project, provider: "pirten", model: "gpt-6.3-astra", clientSessionId: SESSION_ID, profile: {
@@ -704,6 +817,10 @@ test("面板仅有一组三档控件，默认预演且危险动作需要二次�
   assert.ok(html.includes("optAutoHandoffProjects"));
   assert.ok(html.includes("optAutoHandoffBackend"));
   assert.ok(html.includes("optAutoHandoffCodexPath"));
+  assert.ok(html.includes("optAutoHandoffOrcaPath"));
+  assert.ok(html.includes('value="orca"'), "设置中应提供 Orca 聊天代理选项");
+  assert.ok(app.includes("Orca CLI 已就绪"));
+  assert.ok(app.includes("autoHandoffOrcaPath"));
   assert.ok(app.includes("requireSecondHandoffClick"));
   assert.ok(app.includes("autoHandoffApproveId"));
   assert.ok(app.includes('+ ":" + candidateId + ":" + Date.now()'), "半自动确认应带点击时间以避免跨运行上下文误判旧确认");

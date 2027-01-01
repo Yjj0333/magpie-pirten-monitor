@@ -70,6 +70,7 @@
       "autoHandoffBackend": "desktop",
       "autoHandoffProjects": [],
       "autoHandoffCodexPath": "",
+      "autoHandoffOrcaPath": "",
       "autoHandoffApproveId": "",
       "autoHandoffResetId": "",
       "autoHandoffSessionLabels": {},

@@ -39,6 +39,7 @@ export const DEFAULT_OPTIONS = Object.freeze({
   autoHandoffBackend: "desktop",
   autoHandoffProjects: [],
   autoHandoffCodexPath: "",
+  autoHandoffOrcaPath: "",
   autoHandoffApproveId: "",
   autoHandoffResetId: "",
   autoHandoffSessionLabels: {},
@@ -102,9 +103,12 @@ export function normalizeOptions(raw = {}) {
     notificationSound: raw.notificationSound !== false,
     autoMergeSubagents: raw.autoMergeSubagents !== false,
     autoHandoffMode: ["preview", "semi", "auto"].includes(autoHandoffMode) ? autoHandoffMode : "preview",
-    autoHandoffBackend: ["terminal", "cli", "windows-terminal"].includes(autoHandoffBackend) ? "terminal" : "desktop",
+    autoHandoffBackend: ["orca", "orca-chat"].includes(autoHandoffBackend)
+      ? "orca"
+      : ["terminal", "cli", "windows-terminal"].includes(autoHandoffBackend) ? "terminal" : "desktop",
     autoHandoffProjects: autoHandoffProjects.map(item => String(item).trim()).filter(Boolean).slice(0, 16),
     autoHandoffCodexPath: typeof raw.autoHandoffCodexPath === "string" ? raw.autoHandoffCodexPath.trim() : "",
+    autoHandoffOrcaPath: typeof raw.autoHandoffOrcaPath === "string" ? raw.autoHandoffOrcaPath.trim() : "",
     autoHandoffApproveId: typeof raw.autoHandoffApproveId === "string" ? raw.autoHandoffApproveId.trim() : "",
     autoHandoffResetId: typeof raw.autoHandoffResetId === "string" ? raw.autoHandoffResetId.trim() : "",
     autoHandoffSessionLabels: normalizeSessionLabels(raw.autoHandoffSessionLabels),
@@ -1701,6 +1705,7 @@ export function buildDashboardViewModel(state, rawOptions = {}, now = Date.now()
       autoHandoffMode: opts.autoHandoffMode,
       autoHandoffProjects: opts.autoHandoffProjects.slice(),
       autoHandoffCodexPath: opts.autoHandoffCodexPath,
+      autoHandoffOrcaPath: opts.autoHandoffOrcaPath,
       pirtenRedactionEnabled: opts.pirtenRedactionEnabled,
       redactProviders: opts.redactProviders.slice()
     },

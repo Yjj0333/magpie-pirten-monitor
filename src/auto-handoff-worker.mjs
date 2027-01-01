@@ -357,13 +357,260 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
   }
 }
 
+export function normalizeOrcaHandoffRequest(raw = {}) {
+  const project = typeof raw.project === "string" && path.isAbsolute(raw.project) ? path.resolve(raw.project) : "";
+  const orcaPath = typeof raw.orcaPath === "string" && path.isAbsolute(raw.orcaPath) ? path.resolve(raw.orcaPath) : "";
+  const statusFile = typeof raw.statusFile === "string" && path.isAbsolute(raw.statusFile) ? path.resolve(raw.statusFile) : "";
+  const oldThreadId = typeof raw.oldThreadId === "string" ? raw.oldThreadId.trim() : "";
+  const orcaSessionId = typeof raw.orcaSessionId === "string" ? raw.orcaSessionId.trim() : "";
+  const prompt = typeof raw.prompt === "string" ? raw.prompt : "";
+  const nudgePrompt = typeof raw.nudgePrompt === "string" ? raw.nudgePrompt : HANDOFF_WRITE_PROMPT;
+  if (!project || !orcaPath || !statusFile) throw new Error("invalid-orca-request-path");
+  if (!UUID_RE.test(oldThreadId)) throw new Error("原会话 ID 无效，无法发送催写指令");
+  if (!UUID_RE.test(orcaSessionId)) throw new Error("Orca 原会话 ID 无效，无法发送催写指令");
+  if (!fs.statSync(project, { throwIfNoEntry: false })?.isDirectory()) throw new Error("invalid-project");
+  if (!fs.statSync(orcaPath, { throwIfNoEntry: false })?.isFile()) throw new Error("orca-cli-missing");
+  if (!prompt || prompt.length > 4000 || /[\0]/.test(prompt)) throw new Error("invalid-prompt");
+  if (!nudgePrompt || nudgePrompt.length > 4000 || /[\0]/.test(nudgePrompt)) throw new Error("invalid-nudge-prompt");
+  return { backend: "orca", project, orcaPath, statusFile, oldThreadId, orcaSessionId, prompt, nudgePrompt };
+}
+
+function parseOrcaJson(text) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return null;
+  try { return JSON.parse(trimmed); } catch { /* 尝试截取首个完整 JSON 块 */ }
+  const first = trimmed.indexOf("{");
+  const last = trimmed.lastIndexOf("}");
+  if (first >= 0 && last > first) {
+    try { return JSON.parse(trimmed.slice(first, last + 1)); } catch { /* 非法输出 */ }
+  }
+  return null;
+}
+
+function runOrcaProcess(executable, args, options = {}) {
+  const spawnImpl = options.spawnImpl || spawn;
+  const timeoutMs = options.timeoutMs || 60_000;
+  return new Promise(resolve => {
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    let timer = null;
+    let child;
+    const finish = payload => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve({ stdout, stderr, ...payload });
+    };
+    try {
+      child = spawnImpl(executable, args, {
+        stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: false, detached: false
+      });
+    } catch (error) {
+      resolve({ code: -1, stdout: "", stderr: "", error, timedOut: false });
+      return;
+    }
+    timer = setTimeout(() => {
+      try { child.kill(); } catch { /* 已退出 */ }
+      finish({ code: -1, timedOut: true, error: new Error("orca-cli-timeout") });
+    }, timeoutMs);
+    timer.unref?.();
+    child.stdout?.on("data", chunk => {
+      stdout += chunk.toString("utf8");
+      if (stdout.length > 4 * 1024 * 1024) {
+        try { child.kill(); } catch { /* 已退出 */ }
+        finish({ code: -1, timedOut: false, error: new Error("orca-output-too-large") });
+      }
+    });
+    child.stderr?.on("data", chunk => { stderr = (stderr + chunk.toString("utf8")).slice(-8000); });
+    child.once("error", error => finish({ code: -1, timedOut: false, error }));
+    child.once("close", code => finish({ code: typeof code === "number" ? code : -1, timedOut: false }));
+  });
+}
+
+async function defaultRunOrcaCli(executable, args, options = {}) {
+  const result = await runOrcaProcess(executable, args, options);
+  return { ...result, json: parseOrcaJson(result.stdout) };
+}
+
+function orcaEnvelopeError(response) {
+  const json = response?.json;
+  if (json?.ok === false) {
+    return cleanError(json.error?.message || json.error?.code || "orca-command-failed");
+  }
+  if (response?.error) return cleanError(response.error);
+  if (response?.timedOut) return "orca-cli-timeout";
+  if (!json) {
+    const detail = String(response?.stderr || response?.stdout || "").trim();
+    return response?.code === 0 ? "" : cleanError(detail.slice(-240) || `orca-cli-exited-${response?.code}`);
+  }
+  return "";
+}
+
+function findFirstString(value, keys, maxNodes = 20000) {
+  const wanted = new Set(keys);
+  const queue = [value];
+  let seen = 0;
+  while (queue.length > 0 && seen < maxNodes) {
+    const current = queue.shift();
+    seen++;
+    if (!current || typeof current !== "object") continue;
+    if (Array.isArray(current)) {
+      for (const item of current) queue.push(item);
+      continue;
+    }
+    for (const key of Object.keys(current)) {
+      const item = current[key];
+      if (wanted.has(key) && typeof item === "string" && item.trim()) return item.trim();
+      if (item && typeof item === "object") queue.push(item);
+    }
+  }
+  return "";
+}
+
+async function waitForOrcaTurn(runCli, orcaPath, requestId, deadline) {
+  let lastOutcome = "";
+  while (Date.now() < deadline) {
+    const seconds = Math.max(1, Math.min(600, Math.ceil((deadline - Date.now()) / 1000)));
+    const response = await runCli(orcaPath, ["agent", "wait", requestId, "--timeout", String(seconds), "--json"], {
+      timeoutMs: (seconds + 20) * 1000
+    });
+    const outcome = findFirstString(response?.json, ["outcome"]) || "";
+    if (/^success$/i.test(outcome)) return;
+    if (/^(?:timed_out|queued|shared)$/i.test(outcome)) {
+      lastOutcome = outcome;
+      await waitWithTimeout(new Promise(resolve => setTimeout(resolve, 1000)), 1500, "wait-delay").catch(() => {});
+      continue;
+    }
+    if (!outcome && response?.code === 2) {
+      lastOutcome = "timed_out";
+      await waitWithTimeout(new Promise(resolve => setTimeout(resolve, 1000)), 1500, "wait-delay").catch(() => {});
+      continue;
+    }
+    if (!outcome && response?.code === 0 && response?.json?.ok !== false) return;
+    const envelopeError = orcaEnvelopeError(response);
+    if (envelopeError) throw new Error(`Orca 等待原会话完成失败：${envelopeError}`);
+    throw new Error(`Orca 原会话催写未正常完成（${outcome || lastOutcome || "unknown"}），未创建新会话`);
+  }
+  throw new Error("原会话催写超时，未创建新会话");
+}
+
+export async function runOrcaHandoff(rawRequest, dependencies = {}) {
+  const request = normalizeOrcaHandoffRequest(rawRequest);
+  const spawnImpl = dependencies.spawnImpl || spawn;
+  const runCli = dependencies.runOrcaCli || ((exe, args, options = {}) =>
+    defaultRunOrcaCli(exe, args, { ...options, spawnImpl }));
+  const now = dependencies.now || (() => Date.now());
+  const handoffFile = path.join(request.project, "HANDOFF.md");
+  const maxTurnMs = dependencies.maxTurnMs || MAX_HANDOFF_TURN_MS;
+  let newSessionId = "";
+  let orcaRequestId = "";
+  let stage = "init";
+  const writeStatus = (status, extra = {}) => {
+    atomicWriteJson(request.statusFile, {
+      status, stage, backend: "orca", oldThreadId: request.oldThreadId,
+      orcaSessionId: request.orcaSessionId, orcaRequestId,
+      threadCreated: Boolean(newSessionId), threadId: newSessionId || "",
+      at: now(), ...extra
+    });
+  };
+
+  try {
+    writeStatus("starting");
+    const baseline = inspectHandoffFile(handoffFile);
+
+    // 第一阶段：通过 Orca 聊天代理发送“催写 HANDOFF.md”，并等待本轮结束。
+    stage = "nudge";
+    const show = await runCli(request.orcaPath, ["agent", "show", request.orcaSessionId, "--json"], { timeoutMs: 30_000 });
+    const showError = orcaEnvelopeError(show);
+    if (showError) throw new Error(`未找到 Orca 原会话：${showError}`);
+    const places = show.json?.result?.places;
+    if (!Array.isArray(places) || places.length === 0) {
+      throw new Error("Orca 原会话当前未在 Orca 中打开，无法自动发送催写");
+    }
+    const place = places.find(item => item && item.kind === "chat") || places[0];
+    if (place?.kind !== "chat") {
+      throw new Error("Orca 原会话不是聊天模式，无法通过 Orca 聊天接口自动催写");
+    }
+    const send = await runCli(request.orcaPath, ["agent", "send", request.orcaSessionId, request.nudgePrompt, "--json"], {
+      timeoutMs: 60_000
+    });
+    const sendError = orcaEnvelopeError(send);
+    if (sendError) throw new Error(`向 Orca 原会话发送催写失败：${sendError}`);
+    orcaRequestId = findFirstString(send.json, ["requestId", "request_id"]) || "";
+    if (!orcaRequestId) throw new Error("Orca 未返回发送请求 ID，未创建新会话");
+    writeStatus("nudge-started", { orcaRequestId });
+    await waitForOrcaTurn(runCli, request.orcaPath, orcaRequestId, Date.now() + maxTurnMs);
+    writeStatus("nudge-completed");
+
+    // 第二阶段前置条件：必须看到本轮催写产生的新 HANDOFF.md，并通过五节/敏感凭据校验。
+    stage = "validate";
+    const after = inspectHandoffFile(handoffFile);
+    if (!after.readable) throw new Error("催写完成后未找到有效的 HANDOFF.md，未创建新会话");
+    const changed = !baseline.readable || after.hash !== baseline.hash || after.mtimeMs > baseline.mtimeMs + 1;
+    if (!changed) throw new Error("催写完成后 HANDOFF.md 没有更新，未创建新会话");
+    const fileCheck = validateHandoffText(after.text);
+    if (!fileCheck.ok) {
+      if (fileCheck.reason === "missing-sections") {
+        throw new Error(`新的 HANDOFF.md 缺少 ${fileCheck.missing.length} 个必需小节，未创建新会话`);
+      }
+      throw new Error("新的 HANDOFF.md 疑似含敏感凭据，未创建新会话");
+    }
+    writeStatus("handoff-validated", { handoffHash: after.hash });
+
+    // 第三阶段：在 Orca 同项目新建聊天代理并提交续接任务。
+    stage = "resume";
+    const launch = await runCli(request.orcaPath, [
+      "agent", "launch", "--agent", "codex",
+      "--worktree", `path:${request.project}`,
+      "--prompt", request.prompt,
+      "--surface", "chat", "--focus", "--json"
+    ], { timeoutMs: 120_000 });
+    const launchError = orcaEnvelopeError(launch);
+    if (launchError) throw new Error(`在 Orca 新建聊天失败：${launchError}`);
+    const result = launch.json?.result || {};
+    const launchInfo = result.launch && typeof result.launch === "object" ? result.launch : result;
+    const outcomeKind = String(launchInfo?.outcome?.kind || result.kind || "");
+    const promptOutcome = String(launchInfo?.prompt?.outcome || result.prompt?.outcome || "");
+    const handle = String(launchInfo?.outcome?.handle || result.agentTerminalHandle || "");
+    const idCandidate = findFirstString(launch.json, ["orcaSessionId", "sessionId"]) || "";
+    const uuidInText = value => String(value || "").match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i)?.[0] || "";
+    const idUuid = uuidInText(idCandidate);
+    const handleUuid = uuidInText(handle);
+    newSessionId = idUuid || handleUuid || (idCandidate || handle).slice(0, 120);
+    if (!newSessionId) throw new Error("Orca 新建聊天后未返回会话标识");
+    if (/^(?:failed|refused|rejected)$/i.test(promptOutcome)) {
+      throw new Error(`Orca 新聊天未接受续接任务（${promptOutcome}）`);
+    }
+    writeStatus("thread-created", { threadId: newSessionId, orcaOutcomeKind: outcomeKind, orcaHandle: handle });
+    // 新建聊天及首轮任务已由 Orca 接受；不阻塞等待新会话完成，避免重复创建。
+    writeStatus("started", {
+      threadId: newSessionId, orcaOutcomeKind: outcomeKind, orcaHandle: handle, promptOutcome
+    });
+    return {
+      ok: true, backend: "orca", oldThreadId: request.oldThreadId,
+      threadId: newSessionId, turnId: "", status: "started"
+    };
+  } catch (error) {
+    writeStatus(newSessionId ? "uncertain" : "failed", {
+      error: cleanError(error), ...(newSessionId ? { threadId: newSessionId } : {})
+    });
+    return {
+      ok: false, backend: "orca", oldThreadId: request.oldThreadId, threadId: newSessionId,
+      turnId: "", uncertain: Boolean(newSessionId), error: cleanError(error)
+    };
+  }
+}
+
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isMain) {
   try {
     const requestFile = process.argv[2];
     if (!requestFile || !path.isAbsolute(requestFile)) throw new Error("request-file-required");
     const rawRequest = JSON.parse(fs.readFileSync(requestFile, "utf8"));
-    const result = await runDesktopHandoff(rawRequest);
+    const result = rawRequest.backend === "orca"
+      ? await runOrcaHandoff(rawRequest)
+      : await runDesktopHandoff(rawRequest);
     process.exitCode = result.ok || result.uncertain ? 0 : 1;
   } catch (error) {
     process.exitCode = 1;

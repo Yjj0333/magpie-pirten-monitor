@@ -2,14 +2,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { evaluateSessionStatus } from "./analyzer.mjs";
 import { findRollout } from "./reconcile.mjs";
 import { inspectHandoffFile, sensitiveCredentialCount } from "./handoff-file.mjs";
 
 export const AUTO_HANDOFF_MODES = Object.freeze(["preview", "semi", "auto"]);
-export const AUTO_HANDOFF_BACKENDS = Object.freeze(["desktop", "terminal"]);
+export const AUTO_HANDOFF_BACKENDS = Object.freeze(["desktop", "orca", "terminal"]);
 export const HANDOFF_WRITE_MESSAGE = "当前会话已达到建议交接条件（约 56 轮、67 次调用或 180K tokens，满足任一即可）。请立即停止开启新的重构或扩展任务，将手头正在进行的最小改动收尾到可编译/可定位状态，并在项目根目录创建或覆盖写入 `HANDOFF.md`，必须完整包含以下 5 节（严禁写入任何真实 API Key、Token 或私钥）：\n\n" +
   "1. **当前总目标与验收标准**（一句话说明最终要做成什么、怎么算通过）\n" +
   "2. **已完成改动清单**（精确列出改过的文件路径、关键函数/符号与改动要点）\n" +
@@ -37,14 +38,16 @@ export function normalizeAutoHandoffMode(value) {
 
 export function normalizeAutoHandoffBackend(value) {
   const backend = String(value || "desktop").trim().toLowerCase();
+  if (["orca", "orca-chat"].includes(backend)) return "orca";
   if (["terminal", "cli", "windows-terminal"].includes(backend)) return "terminal";
   return "desktop";
 }
 
 export function selectAutoHandoffBackend(profile, configured = "desktop") {
+  const backend = normalizeAutoHandoffBackend(configured);
+  if (backend === "orca") return "orca";
   // app-server 后台没有人工审批入口；保持原权限不变，需要交互时回退可见终端。
-  return normalizeAutoHandoffBackend(configured) === "desktop" && profile?.approval === "never"
-    ? "desktop" : "terminal";
+  return backend === "desktop" && profile?.approval === "never" ? "desktop" : "terminal";
 }
 
 export function normalizeAutoHandoffProjects(value) {
@@ -111,6 +114,163 @@ export function findCodexExecutable(options = {}) {
 export function findWindowsTerminalExecutable(env = process.env) {
   if (process.platform !== "win32") return "";
   return existingFile(path.join(env.LOCALAPPDATA || "", "Microsoft", "WindowsApps", "wt.exe"));
+}
+
+let orcaRegistryCache = { key: "", at: 0, value: "" };
+
+function findWindowsOrcaViaRegistry(env) {
+  // 测试与隔离环境通常不提供 APPDATA；没有真实注册表上下文时不做系统级探测。
+  if (process.platform !== "win32" || !env?.APPDATA) return "";
+  const key = [env.APPDATA, env.LOCALAPPDATA || "", env.ProgramFiles || ""].join("|");
+  const now = Date.now();
+  if (orcaRegistryCache.key === key && now - orcaRegistryCache.at < 60_000) return orcaRegistryCache.value;
+  let value = "";
+  const roots = [
+    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+    "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
+  ];
+  for (const root of roots) {
+    let output = "";
+    try {
+      output = execFileSync("reg.exe", ["query", root, "/s", "/f", "Orca.exe", "/d"], {
+        encoding: "utf8", timeout: 1500, windowsHide: true, env: { ...process.env, ...env }
+      });
+    } catch (error) {
+      output = typeof error?.stdout === "string" ? error.stdout : "";
+    }
+    if (!output) continue;
+    const directories = new Set();
+    for (const line of output.split(/\r?\n/)) {
+      const match = line.match(/\b(?:DisplayIcon|UninstallString|QuietUninstallString)\s+REG_(?:EXPAND_)?SZ\s+(.+)$/i);
+      if (!match) continue;
+      const raw = match[1].trim().replace(/^"|"$/g, "").replace(/,\s*-?\d+\s*$/, "").trim();
+      if (!raw || !/Orca(?:\.exe|\s+Uninstall[^\\/]*\.exe)$/i.test(raw)) continue;
+      const installDir = path.dirname(path.resolve(raw));
+      if (installDir) directories.add(installDir);
+    }
+    for (const dir of directories) {
+      const cli = existingFile(path.join(dir, "resources", "bin", "orca.exe"));
+      if (cli) { value = cli; break; }
+    }
+    if (value) break;
+  }
+  orcaRegistryCache = { key, at: now, value };
+  return value;
+}
+
+/** Orca CLI 自动发现：显式配置 > 环境变量 > PATH > 系统安装位置（含 Windows 注册表卸载项）。 */
+export function findOrcaExecutable(options = {}) {
+  const env = options.env || process.env;
+  const home = options.home || os.homedir();
+  const candidates = [];
+  if (options.explicitPath) candidates.push(options.explicitPath);
+  if (env.ORCA_CLI_PATH) candidates.push(env.ORCA_CLI_PATH);
+  const exeName = process.platform === "win32" ? "orca.exe" : "orca";
+  for (const directory of String(env.PATH || "").split(path.delimiter)) {
+    const clean = directory.replaceAll('"', "").trim();
+    if (!clean || !path.isAbsolute(clean)) continue;
+    candidates.push(path.join(clean, exeName));
+    if (process.platform === "win32") candidates.push(path.join(clean, "resources", "bin", "orca.exe"));
+  }
+  if (process.platform === "win32") {
+    const local = env.LOCALAPPDATA || "";
+    const programFiles = env.ProgramFiles || "C:\\Program Files";
+    candidates.push(
+      path.join(local, "Programs", "Orca", "resources", "bin", "orca.exe"),
+      path.join(local, "Programs", "orca", "resources", "bin", "orca.exe"),
+      path.join(programFiles, "Orca", "resources", "bin", "orca.exe")
+    );
+  } else if (process.platform === "darwin") {
+    candidates.push(
+      "/Applications/Orca.app/Contents/Resources/bin/orca",
+      path.join(home, "Applications", "Orca.app", "Contents", "Resources", "bin", "orca")
+    );
+  } else {
+    candidates.push(
+      "/opt/Orca/resources/bin/orca",
+      "/opt/orca/resources/bin/orca",
+      "/usr/local/bin/orca",
+      "/usr/bin/orca"
+    );
+  }
+  for (const candidate of candidates) {
+    const resolved = existingFile(candidate);
+    if (resolved) return resolved;
+  }
+  return options.allowRegistry === false ? "" : findWindowsOrcaViaRegistry(env);
+}
+
+function orcaDataDirectories(options = {}) {
+  if (Array.isArray(options.dataDirs) && options.dataDirs.length > 0) return options.dataDirs;
+  const env = options.env || process.env;
+  const home = options.home || os.homedir();
+  if (process.platform === "win32") {
+    const appData = env.APPDATA || "";
+    return appData ? [path.join(appData, "Orca"), path.join(appData, "orca")] : [];
+  }
+  if (process.platform === "darwin") return [path.join(home, "Library", "Application Support", "Orca")];
+  const configHome = env.XDG_CONFIG_HOME || path.join(home, ".config");
+  return [path.join(configHome, "Orca"), path.join(configHome, "orca")];
+}
+
+let bunDatabaseClass;
+let bunSqliteChecked = false;
+
+function loadBunDatabaseClass() {
+  if (bunSqliteChecked) return bunDatabaseClass;
+  bunSqliteChecked = true;
+  try {
+    const require = createRequire(import.meta.url);
+    bunDatabaseClass = require("bun:sqlite").Database || null;
+  } catch {
+    bunDatabaseClass = null;
+  }
+  return bunDatabaseClass;
+}
+
+/** 只读查询本机 Orca 的会话映射：Codex thread id ↔ Orca 会话，并区分聊天/终端代理。 */
+export function findOrcaSessionLookupForThread(threadId, options = {}) {
+  const id = String(threadId || "").trim();
+  if (!UUID_RE.test(id)) return { orcaSessionId: "", modality: "" };
+  const Database = loadBunDatabaseClass();
+  if (!Database) return { orcaSessionId: "", modality: "" };
+  for (const dir of orcaDataDirectories(options)) {
+    const domainDb = path.join(dir, "agent-session-domain.db");
+    if (existingFile(domainDb)) {
+      let db;
+      try {
+        db = new Database(domainDb, { readonly: true });
+        const row = db.query("SELECT session_id FROM agent_session_records WHERE adopted_native_id = ? LIMIT 1").get(id);
+        if (row && typeof row.session_id === "string" && UUID_RE.test(row.session_id)) {
+          return { orcaSessionId: row.session_id, modality: "chat" };
+        }
+      } catch {
+        // 数据库迁移或暂时不可读时继续尝试终端代理身份库。
+      } finally {
+        try { db?.close(); } catch { /* 已关闭 */ }
+      }
+    }
+    const identitiesDb = path.join(dir, "agent-hooks", "agent-identities.db");
+    if (existingFile(identitiesDb)) {
+      let db;
+      try {
+        db = new Database(identitiesDb, { readonly: true });
+        const row = db.query("SELECT orca_session_id FROM provider_links WHERE provider_session_id = ? AND lower(agent) = 'codex' ORDER BY rowid DESC LIMIT 1").get(id);
+        if (row && typeof row.orca_session_id === "string" && UUID_RE.test(row.orca_session_id)) {
+          return { orcaSessionId: row.orca_session_id, modality: "terminal" };
+        }
+      } catch {
+        // 终端的身份钩子库不存在或尚未生成时视为未匹配。
+      } finally {
+        try { db?.close(); } catch { /* 已关闭 */ }
+      }
+    }
+  }
+  return { orcaSessionId: "", modality: "" };
+}
+
+export function findOrcaSessionIdForThread(threadId, options = {}) {
+  return findOrcaSessionLookupForThread(threadId, options).orcaSessionId;
 }
 
 function readChunk(fd, start, length, buffer = Buffer.alloc(length)) {
@@ -241,8 +401,37 @@ export function buildCodexDesktopHandoffCommand(candidate, dependencies = {}) {
   };
 }
 
+export function buildOrcaHandoffCommand(candidate, dependencies = {}) {
+  const project = safeProject(candidate.project);
+  const orcaPath = existingFile(dependencies.orcaPath);
+  const workerPath = existingFile(dependencies.workerPath || DEFAULT_WORKER_PATH);
+  const rootDir = path.isAbsolute(dependencies.rootDir || "") ? path.resolve(dependencies.rootDir) : "";
+  if (!project || !orcaPath || !workerPath || !rootDir) throw new Error("orca-cli-missing");
+  const profileError = validateProfile(candidate.profile);
+  if (profileError) throw new Error(profileError);
+  if (candidate.profile.approval !== "never") throw new Error("interactive-approval-requires-terminal");
+  const oldThreadId = String(candidate.clientSessionId || candidate.sessionId || "").trim();
+  if (!UUID_RE.test(oldThreadId)) throw new Error("原会话 ID 无效，无法发送催写指令");
+  const orcaSessionId = String(candidate.orcaSessionId || "").trim();
+  if (!UUID_RE.test(orcaSessionId)) throw new Error("未找到该 Codex 会话对应的 Orca 聊天会话");
+  return {
+    backend: "orca",
+    orcaPath,
+    workerPath,
+    rootDir,
+    nodePath: existingFile(dependencies.nodePath || process.execPath) || process.execPath,
+    project,
+    oldThreadId,
+    orcaSessionId,
+    nudgePrompt: HANDOFF_WRITE_MESSAGE,
+    prompt: HANDOFF_RESUME_MESSAGE,
+    candidateId: String(candidate.id || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64)
+  };
+}
+
 export function buildAutoHandoffCommand(candidate, dependencies = {}) {
   const backend = selectAutoHandoffBackend(candidate.profile, dependencies.backend);
+  if (backend === "orca") return buildOrcaHandoffCommand(candidate, dependencies);
   return backend === "desktop"
     ? buildCodexDesktopHandoffCommand(candidate, dependencies)
     : buildWindowsTerminalHandoffCommand(candidate, dependencies);
@@ -255,12 +444,25 @@ async function wait(ms) {
 const DESKTOP_HANDOFF_TIMEOUT_MS = 25 * 60_000;
 
 export async function launchCodexDesktopHandoff(command, spawnImpl = spawn, onProgress = null) {
+  return launchHandoffWorker(command, spawnImpl, onProgress);
+}
+
+async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null) {
   const runId = crypto.randomUUID();
   const runDir = path.join(command.rootDir, "data", "auto-handoff-runs", runId);
   const requestFile = path.join(runDir, "request.json");
   const statusFile = path.join(runDir, "status.json");
   fs.mkdirSync(runDir, { recursive: true });
-  fs.writeFileSync(requestFile, JSON.stringify({
+  const request = command.backend === "orca" ? {
+    backend: "orca",
+    orcaPath: command.orcaPath,
+    project: command.project,
+    oldThreadId: command.oldThreadId,
+    orcaSessionId: command.orcaSessionId,
+    nudgePrompt: command.nudgePrompt,
+    prompt: command.prompt,
+    statusFile
+  } : {
     codexPath: command.codexPath,
     project: command.project,
     oldThreadId: command.oldThreadId,
@@ -273,7 +475,8 @@ export async function launchCodexDesktopHandoff(command, spawnImpl = spawn, onPr
     prompt: command.prompt,
     openDesktop: true,
     statusFile
-  }, null, 2), { encoding: "utf8", mode: 0o600 });
+  };
+  fs.writeFileSync(requestFile, JSON.stringify(request, null, 2), { encoding: "utf8", mode: 0o600 });
 
   let child;
   let spawnError = null;
@@ -292,6 +495,7 @@ export async function launchCodexDesktopHandoff(command, spawnImpl = spawn, onPr
 
   let lastProgress = "";
   const deadline = Date.now() + DESKTOP_HANDOFF_TIMEOUT_MS;
+  const backend = command.backend === "orca" ? "orca" : "desktop";
   while (Date.now() < deadline) {
     let status = null;
     try { status = JSON.parse(fs.readFileSync(statusFile, "utf8")); } catch { /* 等待工作进程写入 */ }
@@ -300,29 +504,30 @@ export async function launchCodexDesktopHandoff(command, spawnImpl = spawn, onPr
       try { onProgress?.(status.status, status); } catch { /* 进度回调失败不影响执行 */ }
     }
     if (status?.status === "started" || status?.status === "completed" || status?.status === "turn-ended") {
-      return { accepted: true, backend: "desktop", threadId: status.threadId || "", statusFile };
+      return { accepted: true, backend, threadId: status.threadId || "", statusFile };
     }
     if (status?.status === "uncertain" || (exited && status?.threadCreated)) {
-      return { accepted: true, backend: "desktop", uncertain: true, threadId: status.threadId || "", statusFile };
+      return { accepted: true, backend, uncertain: true, threadId: status.threadId || "", statusFile };
     }
     if (status?.status === "failed") {
-      throw new Error(String(status.error || "desktop-handoff-failed").slice(0, 240));
+      throw new Error(String(status.error || (backend === "orca" ? "orca-handoff-failed" : "desktop-handoff-failed")).slice(0, 240));
     }
     if (spawnError) throw spawnError;
     if (exited) {
       // 状态文件缺失不代表绝对无副作用；进程一旦启动过，未知退出也按可能创建处理。
-      return { accepted: true, backend: "desktop", uncertain: true, threadId: status?.threadId || "", statusFile };
+      return { accepted: true, backend, uncertain: true, threadId: status?.threadId || "", statusFile };
     }
     await wait(100);
   }
   // 超时不能证明没有创建会话；按不确定成功处理，锁死重试入口。
-  return { accepted: true, backend: "desktop", uncertain: true, statusFile };
+  return { accepted: true, backend, uncertain: true, statusFile };
 }
 
 export function launchAutoHandoff(command, onProgress = null, spawnImpl = spawn) {
-  return command.backend === "desktop"
-    ? launchCodexDesktopHandoff(command, spawnImpl, onProgress)
-    : launchWindowsTerminal(command, spawnImpl);
+  if (command.backend === "desktop" || command.backend === "orca") {
+    return launchHandoffWorker(command, spawnImpl, onProgress);
+  }
+  return launchWindowsTerminal(command, spawnImpl);
 }
 
 export function launchWindowsTerminal(command, spawnImpl = spawn) {
@@ -389,9 +594,15 @@ export function createAutoHandoffManager(config = {}) {
   }
 
   function dependencies() {
+    const env = config.env || process.env;
+    const orcaSessionLookup = typeof config.orcaSessionLookup === "function"
+      ? config.orcaSessionLookup
+      : threadId => findOrcaSessionLookupForThread(threadId, { env, home: config.home, dataDirs: config.orcaDataDirs });
     return {
-      codexPath: findCodexExecutable({ explicitPath: options.autoHandoffCodexPath, home: config.home }),
-      wtPath: findWindowsTerminalExecutable(config.env || process.env),
+      codexPath: findCodexExecutable({ explicitPath: options.autoHandoffCodexPath, home: config.home, env }),
+      wtPath: findWindowsTerminalExecutable(env),
+      orcaPath: findOrcaExecutable({ explicitPath: options.autoHandoffOrcaPath, home: config.home, env }),
+      orcaSessionLookup,
       backend: normalizeAutoHandoffBackend(options.autoHandoffBackend),
       rootDir,
       workerPath: DEFAULT_WORKER_PATH,
@@ -461,6 +672,7 @@ export function createAutoHandoffManager(config = {}) {
     candidate.model = "";
     candidate.profile = null;
     candidate.backend = "";
+    candidate.orcaSessionId = "";
   }
 
   function validateCandidate(entry, candidate, match, fileInfo) {
@@ -506,24 +718,54 @@ export function createAutoHandoffManager(config = {}) {
     const profileError = validateProfile(candidate.profile);
     const deps = dependencies();
     const backend = candidate.backend;
+    const blockedByCredentials = () => {
+      candidate.status = "blocked";
+      candidate.reason = "当前 HANDOFF.md 疑似含敏感凭据，请先清理后再交接";
+      setAction("blocked", "当前 HANDOFF.md 疑似含敏感凭据，未启动任何进程");
+    };
     if (locksCorrupt) {
       candidate.status = "blocked";
       candidate.reason = "交接锁文件损坏，为避免重复启动已停止执行";
     } else if (profileError) {
       candidate.status = "blocked";
       candidate.reason = "无法确认原 Codex 会话的沙箱与审批权限";
+    } else if (backend === "orca") {
+      candidate.orcaSessionId = "";
+      if (candidate.profile?.approval !== "never") {
+        candidate.status = "blocked";
+        candidate.reason = "当前会话需要人工审批，无法自动发送催写指令；请在 Orca 中手动发送催写并生成 HANDOFF.md";
+      } else if (!deps.orcaPath) {
+        candidate.status = "blocked";
+        candidate.reason = "未找到 Orca CLI，请在设置中指定 Orca 安装目录下的 resources\\bin\\orca.exe";
+      } else {
+        const lookup = deps.orcaSessionLookup(candidate.clientSessionId || candidate.sessionId || "");
+        const mapped = typeof lookup === "string" ? lookup : lookup?.orcaSessionId || "";
+        const modality = typeof lookup === "object" && lookup ? lookup.modality || "" : "chat";
+        if (!mapped) {
+          candidate.status = "blocked";
+          candidate.reason = "未在 Orca 中找到这个原会话；请确认该聊天由本机 Orca 打开，且 Orca 数据目录可读";
+        } else if (modality === "terminal") {
+          candidate.status = "blocked";
+          candidate.reason = "该原会话是 Orca 终端代理（CLI 模式），当前 Orca 自动交接仅支持聊天模式（Chat）；请在 Orca 中用 Chat 模式继续，或切换为 Codex 桌面接口";
+        } else if (fileInfo?.readable && sensitiveCredentialCount(fileInfo.text) > 0) {
+          blockedByCredentials();
+        } else {
+          candidate.orcaSessionId = mapped;
+          candidate.status = "ready";
+          candidate.canApprove = options.autoHandoffMode === "semi";
+          candidate.reason = "校验通过：将通过 Orca 先向原聊天会话发送催写 HANDOFF.md 指令，等本轮结束并校验新文件后，再在 Orca 新建聊天会话续接";
+        }
+      }
     } else if (backend !== "desktop") {
       candidate.status = "blocked";
       candidate.reason = candidate.profile?.approval !== "never"
         ? "当前会话需要人工审批，无法自动发送催写指令；请手动复制催写指令并生成 HANDOFF.md"
-        : "当前启动方式为 Windows Terminal，无法自动发送催写指令；请改回桌面接口或手动复制催写指令";
+        : "当前启动方式为 Windows Terminal，无法自动发送催写指令；请改回桌面接口或 Orca 聊天代理，或手动复制催写指令";
     } else if (!deps.codexPath) {
       candidate.status = "blocked";
       candidate.reason = "未找到 Codex，请在设置中指定桌面版随附的 codex.exe";
     } else if (fileInfo?.readable && sensitiveCredentialCount(fileInfo.text) > 0) {
-      candidate.status = "blocked";
-      candidate.reason = "当前 HANDOFF.md 疑似含敏感凭据，请先清理后再交接";
-      setAction("blocked", "当前 HANDOFF.md 疑似含敏感凭据，未启动任何进程");
+      blockedByCredentials();
     } else {
       candidate.status = "ready";
       candidate.canApprove = options.autoHandoffMode === "semi";
@@ -661,11 +903,14 @@ export function createAutoHandoffManager(config = {}) {
       }
       candidate.profile = match.profile;
       const command = buildAutoHandoffCommand(candidate, dependencies());
-      if (command.backend !== "desktop") throw new Error("当前会话需要人工审批或启动方式为终端，无法自动发送催写指令");
+      if (!["desktop", "orca"].includes(command.backend)) {
+        throw new Error("当前会话需要人工审批或启动方式为终端，无法自动发送催写指令");
+      }
       candidate.backend = command.backend;
       locks.sessions[candidate.sessionId] = {
         candidateId: candidate.id, status: "starting", at: clock(), backend: command.backend,
-        oldThreadId: command.oldThreadId
+        oldThreadId: command.oldThreadId,
+        orcaSessionId: command.orcaSessionId || ""
       };
       saveLocks();
       candidate.status = "starting";
@@ -690,18 +935,27 @@ export function createAutoHandoffManager(config = {}) {
       const launchResult = await executor(command, onProgress);
       locks.sessions[candidate.sessionId] = {
         candidateId: candidate.id, status: "launched", at: clock(), backend: command.backend,
-        oldThreadId: command.oldThreadId, newThreadId: launchResult?.threadId || ""
+        oldThreadId: command.oldThreadId, orcaSessionId: command.orcaSessionId || "",
+        newThreadId: launchResult?.threadId || ""
       };
       saveLocks();
       entry.cooldownUntil = clock() + PROJECT_HANDOFF_COOLDOWN_MS;
       candidate.status = "launched";
       candidate.isNew = false;
-      candidate.reason = launchResult?.uncertain
-        ? "交接过程结果不完全明确，已按可能已创建处理并阻止重试；请到 Codex 桌面端核对"
-        : "已先向原会话发送催写并校验新的 HANDOFF.md，再创建新会话发送续接任务，待核对";
+      if (launchResult?.uncertain) {
+        candidate.reason = command.backend === "orca"
+          ? "交接过程结果不完全明确，已按可能已创建处理并阻止重试；请到 Orca 核对新聊天"
+          : "交接过程结果不完全明确，已按可能已创建处理并阻止重试；请到 Codex 桌面端核对";
+      } else if (command.backend === "orca") {
+        candidate.reason = "已通过 Orca 先向原聊天会话发送催写并校验新的 HANDOFF.md，再在 Orca 新建聊天会话发送续接任务，待核对";
+      } else {
+        candidate.reason = "已先向原会话发送催写并校验新的 HANDOFF.md，再创建新会话发送续接任务，待核对";
+      }
       setAction("launched", launchResult?.uncertain
         ? "交接结果不完全明确，已阻止重复发送，请人工核对"
-        : "已先催写 HANDOFF.md 再创建新会话续接，待核对；不会自动重复发送");
+        : command.backend === "orca"
+          ? "已通过 Orca 先催写 HANDOFF.md 再新建聊天续接，待核对；不会自动重复发送"
+          : "已先催写 HANDOFF.md 再创建新会话续接，待核对；不会自动重复发送");
       notify();
       return true;
     } catch (error) {
@@ -709,7 +963,8 @@ export function createAutoHandoffManager(config = {}) {
       if (candidate.sessionId) {
         locks.sessions[candidate.sessionId] = {
           candidateId: candidate.id, status: "failed", at: clock(), backend: candidate.backend,
-          oldThreadId: candidate.clientSessionId || "", error: message
+          oldThreadId: candidate.clientSessionId || "", orcaSessionId: candidate.orcaSessionId || "",
+          error: message
         };
         try { saveLocks(); } catch { /* 保留内存失败状态 */ }
       }
@@ -736,7 +991,8 @@ export function createAutoHandoffManager(config = {}) {
       mode: nextMode,
       backend: normalizeAutoHandoffBackend(options.autoHandoffBackend),
       projects: [...selected.keys()],
-      codexPath: options.autoHandoffCodexPath || ""
+      codexPath: options.autoHandoffCodexPath || "",
+      orcaPath: options.autoHandoffOrcaPath || ""
     });
     for (const [project, entry] of watchers) {
       if (selected.has(project)) continue;
@@ -823,17 +1079,21 @@ export function createAutoHandoffManager(config = {}) {
 
   function getView() {
     const deps = dependencies();
+    const backend = normalizeAutoHandoffBackend(options.autoHandoffBackend);
     return {
       mode: normalizeAutoHandoffMode(options.autoHandoffMode),
-      backend: normalizeAutoHandoffBackend(options.autoHandoffBackend),
+      backend,
       runId,
       dependencies: {
         codexFound: Boolean(deps.codexPath),
         desktopProtocolFound: Boolean(deps.codexPath && existingFile(DEFAULT_WORKER_PATH)),
         terminalFound: Boolean(deps.wtPath),
-        terminalRequired: normalizeAutoHandoffBackend(options.autoHandoffBackend) === "terminal",
+        terminalRequired: backend === "terminal",
+        orcaFound: Boolean(deps.orcaPath),
+        orcaRequired: backend === "orca",
         codexPath: deps.codexPath,
-        terminalPath: deps.wtPath
+        terminalPath: deps.wtPath,
+        orcaPath: deps.orcaPath
       },
       projects: [...watchers.values()].map(entry => {
         const labels = options.autoHandoffSessionLabels && typeof options.autoHandoffSessionLabels === "object"

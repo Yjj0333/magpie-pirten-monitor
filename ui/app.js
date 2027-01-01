@@ -379,15 +379,20 @@
     el("optAutoMergeSubagents").checked = opts.autoMergeSubagents !== false;
     const handoffProjectsInput = el("optAutoHandoffProjects");
     const handoffCodexInput = el("optAutoHandoffCodexPath");
+    const handoffOrcaInput = el("optAutoHandoffOrcaPath");
     const handoffBackendInput = el("optAutoHandoffBackend");
     if (handoffBackendInput && document.activeElement !== handoffBackendInput) {
-      handoffBackendInput.value = opts.autoHandoffBackend === "terminal" ? "terminal" : "desktop";
+      const backendValue = ["terminal", "orca"].includes(opts.autoHandoffBackend) ? opts.autoHandoffBackend : "desktop";
+      handoffBackendInput.value = backendValue;
     }
     if (handoffProjectsInput && document.activeElement !== handoffProjectsInput) {
       handoffProjectsInput.value = (opts.autoHandoffProjects || []).join("\n");
     }
     if (handoffCodexInput && document.activeElement !== handoffCodexInput) {
       handoffCodexInput.value = opts.autoHandoffCodexPath || "";
+    }
+    if (handoffOrcaInput && document.activeElement !== handoffOrcaInput) {
+      handoffOrcaInput.value = opts.autoHandoffOrcaPath || "";
     }
     el("optPirtenRedaction").checked = opts.pirtenRedactionEnabled !== false;
     renderRedactProviderList(opts.redactProviders);
@@ -1139,10 +1144,12 @@
   function autoHandoffSettingsPatch() {
     const projects = (el("optAutoHandoffProjects").value || "").split(/\r?\n/)
       .map(function (item) { return item.trim(); }).filter(Boolean).slice(0, 16);
+    const backendValue = el("optAutoHandoffBackend").value;
     return {
-      autoHandoffBackend: el("optAutoHandoffBackend").value === "terminal" ? "terminal" : "desktop",
+      autoHandoffBackend: ["orca", "terminal"].includes(backendValue) ? backendValue : "desktop",
       autoHandoffProjects: projects,
-      autoHandoffCodexPath: (el("optAutoHandoffCodexPath").value || "").trim()
+      autoHandoffCodexPath: (el("optAutoHandoffCodexPath").value || "").trim(),
+      autoHandoffOrcaPath: (el("optAutoHandoffOrcaPath").value || "").trim()
     };
   }
 
@@ -1188,17 +1195,28 @@
     const deps = handoff.dependencies || {};
     const depsBox = el("autoHandoffDeps");
     depsBox.textContent = "";
-    const configuredBackend = handoff.backend === "terminal" ? "terminal" : "desktop";
+    const configuredBackend = ["terminal", "orca"].includes(handoff.backend) ? handoff.backend : "desktop";
     const needsTerminal = configuredBackend === "terminal" || projects.some(function (p) {
       return listCandidates(p).some(function (c) { return c && c.backend === "terminal"; });
     });
+    const needsOrca = configuredBackend === "orca" || projects.some(function (p) {
+      return listCandidates(p).some(function (c) { return c && c.backend === "orca"; });
+    });
+    const primaryDep = configuredBackend === "orca" || needsOrca
+      ? { ok: deps.orcaFound, text: deps.orcaFound ? "Orca CLI 已就绪" : "未找到 Orca CLI", path: deps.orcaPath }
+      : configuredBackend === "terminal"
+        ? { ok: deps.codexFound, text: deps.codexFound ? "Codex CLI 已找到" : "未找到 Codex CLI", path: deps.codexPath }
+        : { ok: deps.desktopProtocolFound, text: deps.desktopProtocolFound ? "Codex 桌面同协议接口已就绪" : "未找到 Codex 桌面接口", path: deps.codexPath };
     const depItems = [
-      configuredBackend === "desktop"
-        ? { ok: deps.desktopProtocolFound, text: deps.desktopProtocolFound ? "Codex 桌面同协议接口已就绪" : "未找到 Codex 桌面接口", path: deps.codexPath }
-        : { ok: deps.codexFound, text: deps.codexFound ? "Codex CLI 已找到" : "未找到 Codex CLI", path: deps.codexPath },
+      primaryDep,
       needsTerminal
         ? { ok: deps.terminalFound, text: deps.terminalFound ? "Windows Terminal 回退已就绪" : "需要 Windows Terminal，但未找到", path: deps.terminalPath }
-        : { ok: true, text: "无需 Windows Terminal；仅桌面同协议接口可执行两段式交接" },
+        : configuredBackend === "orca" || needsOrca
+          ? { ok: true, text: "通过 Orca CLI 发送催写并在同项目新建聊天续接" }
+          : { ok: true, text: "无需 Windows Terminal；仅桌面同协议接口可执行两段式交接" },
+      ...(needsTerminal && deps.orcaFound
+        ? [{ ok: false, text: "检测到 Orca：可在设置中改用 Orca 聊天代理" }]
+        : []),
       { ok: true, text: "仅限 Pirten 预警会话" },
       { ok: !handoff.locksCorrupt, text: handoff.locksCorrupt ? "防重复锁文件异常，已阻止执行" : "同会话防重复锁已启用" }
     ];
@@ -1609,7 +1627,7 @@
       el("optAutoHandoffProjects").focus();
       if (typeof drawer.scrollIntoView === "function") drawer.scrollIntoView({ behavior: "smooth", block: "start" });
     });
-    for (const inputId of ["optAutoHandoffBackend", "optAutoHandoffProjects", "optAutoHandoffCodexPath"]) {
+    for (const inputId of ["optAutoHandoffBackend", "optAutoHandoffProjects", "optAutoHandoffCodexPath", "optAutoHandoffOrcaPath"]) {
       el(inputId).addEventListener("change", async function () {
         const ok = await persistOptionsAndRender(autoHandoffSettingsPatch());
         handoffLocalNotice = ok ? "自动交接项目与启动配置已保存并重新检查。" : "启动配置保存失败。";
@@ -1639,6 +1657,7 @@
         autoHandoffBackend: "desktop",
         autoHandoffProjects: [],
         autoHandoffCodexPath: "",
+        autoHandoffOrcaPath: "",
         autoHandoffApproveId: "",
         pirtenRedactionEnabled: true,
         redactProviders: ["pirten"]
