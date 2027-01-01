@@ -79,8 +79,10 @@ test("自动发现覆盖 Codex 桌面版 .sandbox-bin 副本，模式始终回�
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test("同项目存在多个会话时优先最近活跃会话，不被更早的预警旧会话干扰", async t => {
+test("未达红线的旧会话不干扰最近活跃会话；旧会话上下文达 220K 则必须交接", async t => {
   const f = fixture(t);
+  f.session.totalCalls = 10;
+  f.session.strictTurns = 58;
   const newerId = "22222222-2222-4222-8222-222222222222";
   const request = recordGatewayRequest(f.state,
     { model: "pirten/gpt-6.3-astra", input: "新会话继续执行" },
@@ -107,15 +109,21 @@ test("同项目存在多个会话时优先最近活跃会话，不被更早的�
   assert.equal(candidate.status, "waiting");
   assert.equal(candidate.waitingKind, "threshold");
   assert.match(candidate.reason, /尚未达到交接预警线/);
-  assert.equal(calls.length, 0);
+  assert.equal(calls.length, 0, "旧会话仅工具条目多但未达请求/上下文红线时，不干扰最新会话");
+
+  f.session.inputTokens = 220000;
+  f.session.tokenSource = "estimated";
+  manager.tick(f.state);
+  await manager.drain();
+  assert.equal(calls.length, 1, "旧会话上下文达到 220K 时必须自动交接，不因非最新/估算值被跳过");
 
   newer.totalCalls = 67;
   newer.strictTurns = 56;
   manager.tick(f.state);
   await manager.drain();
-  assert.equal(manager.getView().projects[0].candidate.status, "launched");
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].oldThreadId, newerId);
+  assert.equal(manager.getView().projects[0].candidate.status, "waiting");
+  assert.equal(calls.length, 1, "同项目刚完成一次交接进入冷却，不并发新建第二个会话");
+  assert.equal(calls[0].oldThreadId, SESSION_ID, "先交接的是上下文达 220K 的旧会话");
 });
 
 test("同项目多个并行会话分别跟踪、可备注区分，并按项目串行交接加冷却", async t => {
@@ -910,17 +918,17 @@ test("仅工具条目达预警但请求尝试很少时不判红不打断（防�
   assert.equal(calls.length, 0, "请求尝试只有 1 次时即使工具条目 61 也绝不打断");
   assert.equal(manager.getView().projects[0].candidate.status, "waiting");
 
-  f.session.inputTokens = 190000;
+  f.session.inputTokens = 219000;
   f.session.tokenSource = "estimated";
   f.session.inFlightCount = 0;
   manager.tick(f.state);
   await manager.drain();
-  assert.equal(calls.length, 0, "纯体积估算的上下文超 180K 也不触发自动打断");
+  assert.equal(calls.length, 0, "上下文 219K 未达 220K 红线不触发自动打断");
 
-  f.session.tokenSource = "usage";
+  f.session.inputTokens = 220000;
   manager.tick(f.state);
   await manager.drain();
-  assert.equal(calls.length, 1, "真实 usage 上下文超 180K 达红线立即打断交接");
+  assert.equal(calls.length, 1, "上下文达到 220K 即达红线必须立即触发交接");
 
   const g = fixture(t);
   g.session.totalCalls = 55;
@@ -1034,4 +1042,99 @@ test("Orca 新会话类型支持跟随原会话或强制聊天 Chat", async t =>
   }, { backend: "orca", orcaPath, rootDir: f.root, nodePath: process.execPath });
   assert.equal(command.modality, "terminal");
   assert.equal(command.orcaTargetSurface, "chat");
+});
+
+test("Magpie 重启/热重载遗留 starting 死锁：worker 已死且 HANDOFF.md 已写好时自动断点接管复用续接，不重复催写不双跑", async t => {
+  const f = fixture(t);
+  const dataDir = path.join(f.root, "data");
+  fs.mkdirSync(dataDir, { recursive: true });
+  const lockAt = Date.now() - 120_000;
+  // 确保 HANDOFF.md mtime 晚于 lock.at（模拟催写后已经写好了 HANDOFF.md）
+  const handoffPath = path.join(f.project, "HANDOFF.md");
+  fs.writeFileSync(handoffPath, HANDOFF, "utf8");
+  const future = new Date(Date.now() + 2000);
+  fs.utimesSync(handoffPath, future, future);
+
+  fs.writeFileSync(path.join(dataDir, "auto-handoff-locks.json"), JSON.stringify({
+    version: 1,
+    sessions: {
+      [SESSION_ID]: { candidateId: "old-cand", status: "starting", at: lockAt, backend: "desktop", oldThreadId: SESSION_ID, ownerToken: "dead-old-instance", ownerPid: 99999998 }
+    }
+  }), "utf8");
+
+  const runDir = path.join(dataDir, "auto-handoff-runs", "run-dead-1");
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.writeFileSync(path.join(runDir, "request.json"), JSON.stringify({ backend: "desktop", oldThreadId: SESSION_ID }), "utf8");
+  fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({ status: "nudge-started", stage: "nudge", oldThreadId: SESSION_ID, threadCreated: false, at: lockAt + 3000 }), "utf8");
+  fs.writeFileSync(path.join(runDir, "worker.json"), JSON.stringify({ pid: 99999999, runId: "run-dead-1", startedAt: lockAt }), "utf8");
+
+  const calls = [];
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => Date.now(), home: f.home, codexHome: f.codexHome,
+    env: { LOCALAPPDATA: f.localAppData, PATH: "" },
+    executor: async command => { calls.push(command); return { accepted: true }; }
+  });
+  t.after(() => manager.dispose());
+  manager.configure({ ...f.options, autoHandoffMode: "auto" }, f.state);
+  await manager.drain();
+
+  assert.equal(calls.length, 1, "重启后孤儿 starting 锁必须自动接管执行一次");
+  assert.equal(calls[0].resumeFromExistingHandoff, true, "HANDOFF.md 已写好时直接复用续接，不重复催写原会话");
+  const savedLock = JSON.parse(fs.readFileSync(path.join(dataDir, "auto-handoff-locks.json"), "utf8")).sessions[SESSION_ID];
+  assert.equal(savedLock.status, "launched", "接管完成后锁更新为 launched");
+
+  manager.tick(f.state);
+  await manager.drain();
+  assert.equal(calls.length, 1, "已 launched 的会话绝不重复新建");
+});
+
+test("重启前 worker 实际已建好续接会话但锁停在 starting：只同步锁为 launched，绝不重复新建", async t => {
+  const f = fixture(t);
+  const dataDir = path.join(f.root, "data");
+  const runDir = path.join(dataDir, "auto-handoff-runs", "run-already-started");
+  fs.mkdirSync(runDir, { recursive: true });
+  const lockAt = Date.now() - 90_000;
+  const newThreadId = "99999999-9999-4999-8999-999999999999";
+  fs.writeFileSync(path.join(dataDir, "auto-handoff-locks.json"), JSON.stringify({
+    version: 1,
+    sessions: {
+      [SESSION_ID]: { candidateId: "old-cand", status: "starting", at: lockAt, backend: "desktop", oldThreadId: SESSION_ID, ownerToken: "dead-old-instance" }
+    }
+  }), "utf8");
+  fs.writeFileSync(path.join(runDir, "request.json"), JSON.stringify({ backend: "desktop", oldThreadId: SESSION_ID }), "utf8");
+  fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({ status: "started", stage: "resume", oldThreadId: SESSION_ID, threadCreated: true, threadId: newThreadId, at: lockAt + 45_000 }), "utf8");
+  fs.writeFileSync(path.join(runDir, "worker.json"), JSON.stringify({ pid: 99999999 }), "utf8");
+
+  const calls = [];
+  const manager = managerFor(f, calls);
+  t.after(() => manager.dispose());
+  manager.configure({ ...f.options, autoHandoffMode: "auto" }, f.state);
+  await manager.drain();
+
+  assert.equal(calls.length, 0, "重启前已创建过续接会话时绝不能重复新建");
+  const savedLock = JSON.parse(fs.readFileSync(path.join(dataDir, "auto-handoff-locks.json"), "utf8")).sessions[SESSION_ID];
+  assert.equal(savedLock.status, "launched");
+  assert.equal(savedLock.newThreadId, newThreadId);
+});
+
+test("本实例正在执行中的 starting 锁保持正常等待，不会被断点接管逻辑误当成孤儿锁重复触发", async t => {
+  const f = fixture(t);
+  const calls = [];
+  let release;
+  const pendingExec = new Promise(resolve => { release = () => resolve({ accepted: true }); });
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => f.now + 5000, home: f.home, codexHome: f.codexHome,
+    env: { LOCALAPPDATA: f.localAppData, PATH: "" },
+    executor: async command => { calls.push(command); await pendingExec; return { accepted: true }; }
+  });
+  t.after(() => manager.dispose());
+  manager.configure({ ...f.options, autoHandoffMode: "auto" }, f.state);
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(calls.length, 1);
+  manager.tick(f.state);
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(calls.length, 1, "本实例锁带 ownerToken，重复扫描不会并发发起第二次交接");
+  release();
+  await manager.drain();
+  assert.equal(calls.length, 1);
 });

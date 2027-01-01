@@ -10,7 +10,7 @@ const CLIENT_VERSION = "1.0.0";
 const REQUEST_TIMEOUT_MS = 45_000;
 const VALID_SANDBOXES = new Set(["read-only", "workspace-write", "danger-full-access"]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const HANDOFF_WRITE_PROMPT = "当前会话已达到建议交接条件（约 56 轮、75 次调用或 180K tokens，满足任一即可）。请立即停止开启新的重构或扩展任务，将手头正在进行的最小改动收尾到可编译/可定位状态，并在项目根目录创建或覆盖写入 `HANDOFF.md`，必须完整包含以下 5 节（严禁写入任何真实 API Key、Token 或私钥）：\n\n" +
+const HANDOFF_WRITE_PROMPT = "当前会话已达到建议交接条件（约 56 轮、75 次调用或 220K tokens，满足任一即可）。请立即停止开启新的重构或扩展任务，将手头正在进行的最小改动收尾到可编译/可定位状态，并在项目根目录创建或覆盖写入 `HANDOFF.md`，必须完整包含以下 5 节（严禁写入任何真实 API Key、Token 或私钥）：\n\n" +
   "1. **当前总目标与验收标准**（一句话说明最终要做成什么、怎么算通过）\n" +
   "2. **已完成改动清单**（精确列出改过的文件路径、关键函数/符号与改动要点）\n" +
   "3. **已运行验证与真实结果**（已执行的命令、通过项、当前仍存在的失败点与原样报错摘要）\n" +
@@ -63,6 +63,7 @@ export function normalizeDesktopHandoffRequest(raw = {}) {
       ? raw.modelProvider : "magpie",
     openDesktop: raw.openDesktop !== false,
     nudgeFirst: raw.nudgeFirst !== false,
+    resumeFromExistingHandoff: Boolean(raw.resumeFromExistingHandoff),
     codexHome: typeof raw.codexHome === "string" ? raw.codexHome.trim() : "",
     sessionTitle: typeof raw.sessionTitle === "string" ? raw.sessionTitle.slice(0, 160) : "",
     totalCalls: Number(raw.totalCalls) || 0
@@ -307,7 +308,29 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
     });
     let client = createAppServerClient(child);
     try {
-      if (request.nudgeFirst === false) {
+      if (request.resumeFromExistingHandoff) {
+        // 断点恢复：原会话已写好 HANDOFF.md，直接复用新建会话，不再恢复/催写/打断原会话。
+        writeStatus("starting", { resumeFromExistingHandoff: true });
+        await client.request("initialize", {
+          clientInfo: { name: CLIENT_NAME, title: "Magpie Pirten Monitor", version: CLIENT_VERSION },
+          capabilities: { experimentalApi: true }
+        });
+        client.notify("initialized", {});
+        stage = "validate";
+        const existing = inspectHandoffFile(handoffFile);
+        const check = existing.readable ? validateHandoffText(existing.text) : { ok: false };
+        if (check.ok) {
+          writeStatus("handoff-validated", { handoffMode: "nudged", handoffHash: existing.hash });
+        } else if (check.reason === "sensitive-credentials") {
+          throw new Error("已有 HANDOFF.md 疑似含敏感凭据");
+        } else {
+          usedFallback = true;
+          const fallback = prepareLocalFallback(request, "断点恢复时 HANDOFF.md 不完整，改用本地最新记录续接");
+          contextFile = fallback.contextFile;
+          resumePrompt = fallback.prompt;
+          writeStatus("handoff-validated", { handoffMode: "fallback", contextFile });
+        }
+      } else if (request.nudgeFirst === false) {
         // 仅显式关闭催写时：直接打断原会话当前回合并用本地记录兜底续接。
         stage = "interrupt";
         try {
@@ -475,6 +498,7 @@ export function normalizeOrcaHandoffRequest(raw = {}) {
     backend: "orca", modality, project, orcaPath, statusFile, oldThreadId, orcaSessionId, prompt, nudgePrompt,
     orcaTargetSurface: raw.orcaTargetSurface === "chat" || raw.orcaTargetSurface === "terminal" ? raw.orcaTargetSurface : "",
     nudgeFirst: raw.nudgeFirst !== false,
+    resumeFromExistingHandoff: Boolean(raw.resumeFromExistingHandoff),
     codexHome: typeof raw.codexHome === "string" ? raw.codexHome.trim() : "",
     sessionTitle: typeof raw.sessionTitle === "string" ? raw.sessionTitle.slice(0, 160) : "",
     totalCalls: Number(raw.totalCalls) || 0
@@ -630,21 +654,36 @@ async function waitForOrcaTerminalTurn(runCli, orcaPath, orcaSessionId, terminal
     throw new Error("Orca 终端代理未开始处理催写指令，未创建新会话");
   }
 
+  let idleUpdatedChecks = 0;
   while (Date.now() < deadline) {
-    const remaining = Math.max(1000, Math.min(600_000, deadline - Date.now()));
+    // 单次 tui-idle 等待最多阻塞 5 秒，避免长阻塞期间看不到 HANDOFF 已写好或进程被重启打断。
+    const remainingBudget = Math.max(1000, deadline - Date.now());
+    const sliceMs = Math.min(5_000, remainingBudget);
     const waitResponse = await runCli(orcaPath, [
       "terminal", "wait", "--terminal", terminalHandle, "--for", "tui-idle",
-      "--timeout-ms", String(remaining), "--json"
-    ], { timeoutMs: remaining + 20_000 });
+      "--timeout-ms", String(sliceMs), "--json"
+    ], { timeoutMs: sliceMs + 20_000 });
     const waitOutcome = findFirstString(waitResponse?.json, ["outcome", "status"]) || "";
-    if (/tim(?:e|ed)[_\s-]?out|timeout/i.test(waitOutcome)) continue;
-    const error = orcaEnvelopeError(waitResponse);
-    if (waitResponse?.timedOut || (error && /tim(?:e|ed)[_\s-]?out|timeout/i.test(error))) continue;
-    if (waitResponse?.code === 2 && !/success|idle/i.test(waitOutcome)) continue;
-    if (error) throw new Error(`等待 Orca 终端代理结束失败：${error}`);
+    const isWaitTimeout = /tim(?:e|ed)[_\s-]?out|timeout/i.test(waitOutcome) || Boolean(waitResponse?.timedOut) || waitResponse?.code === 2;
+    if (!isWaitTimeout) {
+      const error = orcaEnvelopeError(waitResponse);
+      if (error && !/tim(?:e|ed)[_\s-]?out|timeout/i.test(error)) {
+        throw new Error(`等待 Orca 终端代理结束失败：${error}`);
+      }
+    }
     await sleep(300);
     const place = await showTerminalPlace();
-    if (!isWorking(place)) return;
+    if (!isWorking(place)) {
+      if (!isWaitTimeout) return;
+      if (handoffChanged()) {
+        idleUpdatedChecks += 1;
+        if (idleUpdatedChecks >= 2) return;
+      } else {
+        return;
+      }
+    } else {
+      idleUpdatedChecks = 0;
+    }
   }
   throw new Error("原会话催写超时，未创建新会话");
 }
@@ -684,7 +723,7 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
     writeStatus("starting");
     const baseline = inspectHandoffFile(handoffFile);
 
-    if (request.nudgeFirst === false) {
+    if (request.nudgeFirst === false && !request.resumeFromExistingHandoff) {
       // 仅显式关闭催写时：直接打断原会话并用本地最新会话记录续接。
       stage = "interrupt";
       try {
@@ -706,6 +745,18 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
         }
       } catch { /* 原会话可能已关闭或报错退出，继续走本地兜底 */ }
       useLocalFallback("会话达到交接红线，已直接打断原会话并使用本地最新记录续接");
+    } else if (request.resumeFromExistingHandoff) {
+      // 断点恢复：复用原会话已写好的 HANDOFF.md 直接新建续接，不重复催写、不打断原会话。
+      stage = "validate";
+      const existing = inspectHandoffFile(handoffFile);
+      const check = existing.readable ? validateHandoffText(existing.text) : { ok: false };
+      if (check.ok) {
+        writeStatus("handoff-validated", { handoffMode: "nudged", handoffHash: existing.hash });
+      } else if (check.reason === "sensitive-credentials") {
+        throw new Error("已有 HANDOFF.md 疑似含敏感凭据");
+      } else {
+        useLocalFallback("断点恢复时 HANDOFF.md 不完整，改用本地最新记录续接");
+      }
     } else {
       try {
         // 默认催写模式：先让原会话执行“催写 HANDOFF.md”，写完校验后再新建续接（写不出才本地兜底）。

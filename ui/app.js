@@ -371,6 +371,10 @@
     el("optWarnCalls").value = opts.warnCalls;
     el("optWarnTurns").value = opts.warnTurns;
     el("optWarnTokens").value = opts.warnTokens;
+    if (el("optAutoHandoffTriggerCalls")) el("optAutoHandoffTriggerCalls").checked = opts.autoHandoffTriggerCalls !== false;
+    if (el("optAutoHandoffTriggerTokens")) el("optAutoHandoffTriggerTokens").checked = opts.autoHandoffTriggerTokens !== false;
+    if (el("optAutoHandoffTriggerWarnCalls") && document.activeElement !== el("optAutoHandoffTriggerWarnCalls")) el("optAutoHandoffTriggerWarnCalls").value = opts.warnCalls;
+    if (el("optAutoHandoffTriggerWarnTokensK") && document.activeElement !== el("optAutoHandoffTriggerWarnTokensK")) el("optAutoHandoffTriggerWarnTokensK").value = Math.round(opts.warnTokens / 1000);
     el("optMinQualifyRounds").value = opts.minQualifyRounds;
     el("optIdleRescueMinutes").value = opts.idleRescueMinutes;
     el("optDesktopNotifications").checked = opts.desktopNotifications !== false;
@@ -527,7 +531,7 @@
       (session.primaryModel || opts.targetModel);
     left.appendChild(meta);
 
-    if (originPrompt || lastPrompt || lastProgress) {
+    {
       const identityBar = document.createElement("div");
       identityBar.className = "session-identity-bar";
       if (lastPrompt) {
@@ -544,6 +548,12 @@
         progSpan.title = lastProgress;
         identityBar.appendChild(progSpan);
       }
+      const ctxK = (Number(session.inputTokens || 0) / 1000).toFixed(1);
+      const ctxWarnK = Math.round(opts.warnTokens / 1000);
+      const ctxSpan = document.createElement("span");
+      ctxSpan.className = "session-identity-part" + (Number(session.inputTokens || 0) >= opts.warnTokens ? " last-prompt" : "");
+      ctxSpan.textContent = "上下文：" + ctxK + "K/" + ctxWarnK + "K" + (Number(session.inputTokens || 0) >= opts.warnTokens ? "（已达交接线）" : "") + " · 请求 " + session.totalCalls + "/" + opts.warnCalls;
+      identityBar.appendChild(ctxSpan);
       if (originPrompt && originPrompt !== lastPrompt) {
         const originSpan = document.createElement("span");
         originSpan.className = "session-identity-part";
@@ -1275,9 +1285,19 @@
     const projects = (el("optAutoHandoffProjects").value || "").split(/\r?\n/)
       .map(function (item) { return item.trim(); }).filter(Boolean).slice(0, 16);
     const backends = collectHandoffBackends();
+    const rawTokenK = Number(el("optAutoHandoffTriggerWarnTokensK")?.value);
+    const rawCalls = Number(el("optAutoHandoffTriggerWarnCalls")?.value);
+    const warnTokens = rawTokenK >= 50 ? Math.round(rawTokenK * 1000) : (Number(el("optWarnTokens").value) || 220000);
+    const warnCalls = rawCalls >= 20 ? Math.round(rawCalls) : (Number(el("optWarnCalls").value) || 75);
+    el("optWarnTokens").value = warnTokens;
+    el("optWarnCalls").value = warnCalls;
     return {
       autoHandoffBackend: backends[0],
       autoHandoffBackends: backends,
+      autoHandoffTriggerCalls: el("optAutoHandoffTriggerCalls") ? el("optAutoHandoffTriggerCalls").checked : true,
+      autoHandoffTriggerTokens: el("optAutoHandoffTriggerTokens") ? el("optAutoHandoffTriggerTokens").checked : true,
+      warnCalls,
+      warnTokens,
       autoHandoffProjects: projects,
       autoHandoffCodexPath: (el("optAutoHandoffCodexPath").value || "").trim(),
       autoHandoffOrcaPath: (el("optAutoHandoffOrcaPath").value || "").trim(),
@@ -1722,9 +1742,9 @@
         ...monitorProviderSelectionPatch(),
         ...autoHandoffSettingsPatch(),
         targetModel: el("optTargetModel").value.trim() || "gpt-6.3-astra",
-        warnCalls: Number(el("optWarnCalls").value) || 67,
+        warnCalls: Number(el("optWarnCalls").value) || 75,
         warnTurns: Number(el("optWarnTurns").value) || 56,
-        warnTokens: Number(el("optWarnTokens").value) || 180000,
+        warnTokens: Number(el("optWarnTokens").value) || 220000,
         minQualifyRounds: Number(el("optMinQualifyRounds").value) || 15,
         idleRescueMinutes: Number(el("optIdleRescueMinutes").value) || 15,
         desktopNotifications: el("optDesktopNotifications").checked,
@@ -1809,15 +1829,17 @@
         providerId: "pirten",
         monitorProviders: ["pirten"],
         targetModel: "gpt-6.3-astra",
-        warnCalls: 67,
+        warnCalls: 75,
+        autoHandoffTriggerCalls: true,
+        autoHandoffTriggerTokens: true,
         dangerCalls: 88,
         maxCalls: 95,
         warnTurns: 56,
         dangerTurns: 80,
         minUserTurns: 2,
         minQualifyRounds: 15,
-        warnTokens: 180000,
-        dangerTokens: 200000,
+        warnTokens: 220000,
+        dangerTokens: 240000,
         maxTokens: 250000,
         idleRescueMinutes: 15,
         desktopNotifications: true,

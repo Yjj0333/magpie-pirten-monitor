@@ -510,7 +510,7 @@ test("Orca 默认模式（不传 nudgeFirst）：运行中先打断当前回合�
   assert.ok(sends[0].includes("--interrupt") && !sends[0].includes("--text"), "先发中断停止旧回合，不发文字");
   assert.ok(sends[1].includes("--text") && !sends[1].includes("--interrupt"));
   const sentText = sends[1][sends[1].indexOf("--text") + 1];
-  assert.ok(sentText.startsWith("当前会话已达到建议交接条件（约 56 轮、75 次调用或 180K tokens，满足任一即可）"), "催写原文完整发给 CLI");
+  assert.ok(sentText.startsWith("当前会话已达到建议交接条件（约 56 轮、75 次调用或 220K tokens，满足任一即可）"), "催写原文完整发给 CLI");
   assert.ok(sentText.includes("1. **当前总目标与验收标准**") && sentText.includes("写完 `HANDOFF.md` 后请立即停下并告知我开新会话续接"));
 
   const launch = calls.find(args => args[0] === "agent" && args[1] === "launch");

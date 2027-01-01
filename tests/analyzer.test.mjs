@@ -25,7 +25,7 @@ test("交接模板库包含官方要求的 5 小节 HANDOFF.md 结构与标准�
   assert.match(HANDOFF_WRITE_PROMPT, /未完成事项与下一步第一条指令/);
   assert.match(HANDOFF_WRITE_PROMPT, /关键约束与已排雷结论/);
   assert.match(AGENTS_MD_TEMPLATE, /approvals_reviewer = "user"/);
-  assert.match(HANDOFF_WRITE_PROMPT, /56 轮、75 次调用或 180K tokens/);
+  assert.match(HANDOFF_WRITE_PROMPT, /56 轮、75 次调用或 220K tokens/);
   assert.match(AGENTS_MD_TEMPLATE, /80 轮 \/ 95 次调用上限/);
 });
 
@@ -271,7 +271,7 @@ test("上限从紧：503 报错重试、流中断、内部并发子代理全部�
   assert.equal(state.sessions["sess_sub_1"].totalCalls, 2);
 });
 
-test("三线联动预警：总调用达 warnCalls、条目达 56 或上下文达 180K tokens 时触发交接预警并防重复刷屏", () => {
+test("三线联动预警：总调用达 warnCalls、条目达 56 或上下文达 220K tokens 时触发交接预警并防重复刷屏", () => {
   const state = createInitialState(1000);
   const req = recordGatewayRequest(
     state,
@@ -284,7 +284,7 @@ test("三线联动预警：总调用达 warnCalls、条目达 56 或上下文达
     state,
     {
       output: [{ type: "message", role: "assistant", content: "分析完毕" }],
-      usage: { input_tokens: 184_500, output_tokens: 800 }
+      usage: { input_tokens: 224_500, output_tokens: 800 }
     },
     { session: "sess_tok", status: 200 },
     {},
@@ -295,7 +295,7 @@ test("三线联动预警：总调用达 warnCalls、条目达 56 或上下文达
   assert.equal(res.notifications.length, 1);
   assert.match(res.notifications[0].key, /HANDOFF_WARN/);
 
-  // 下一轮仍在 185K（未到 200K danger 线），不应重复弹同一级别通知
+  // 下一轮仍在 225K（未到更高 danger 线），不应重复弹同一级别通知
   const req2 = recordGatewayRequest(
     state,
     { model: "pirten/gpt-6.3-astra", input: "继续小步收尾" },
@@ -307,7 +307,7 @@ test("三线联动预警：总调用达 warnCalls、条目达 56 或上下文达
     state,
     {
       output: [{ type: "message", role: "assistant", content: "已收尾" }],
-      usage: { input_tokens: 186_000, output_tokens: 400 }
+      usage: { input_tokens: 225_500, output_tokens: 400 }
     },
     { session: "sess_tok", status: 200 },
     {},
@@ -317,7 +317,7 @@ test("三线联动预警：总调用达 warnCalls、条目达 56 或上下文达
   assert.equal(req2.notifications.length, 0);
   assert.equal(res2.notifications.length, 0);
 
-  // 冲过 200K danger 线时升级弹出紧急停手警告
+  // 继续冲高超过当前 danger 线时升级弹出紧急停手警告
   const res3Req = recordGatewayRequest(
     state,
     { model: "pirten/gpt-6.3-astra", input: "再查一次日志" },
@@ -329,7 +329,7 @@ test("三线联动预警：总调用达 warnCalls、条目达 56 或上下文达
     state,
     {
       output: [{ type: "message", role: "assistant", content: "日志如下" }],
-      usage: { input_tokens: 205_000, output_tokens: 400 }
+      usage: { input_tokens: 240_000, output_tokens: 400 }
     },
     { session: "sess_tok", status: 200 },
     {},

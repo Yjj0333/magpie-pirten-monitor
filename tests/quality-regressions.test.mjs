@@ -268,7 +268,7 @@ test("从本地 rollout 补齐项目目录、最初真实任务与最近指令�
     const id = "01a2d099-1111-7222-8333-444444444444";
     const dayDir = path.join(tmp, "sessions", "2027", "01", "01");
     fs.mkdirSync(dayDir, { recursive: true });
-    const nudge = "当前会话已达到建议交接条件（约 56 轮、75 次调用或 180K tokens，满足任一即可）。请在 HANDOFF.md 写入 5 节…";
+    const nudge = "当前会话已达到建议交接条件（约 56 轮、75 次调用或 220K tokens，满足任一即可）。请在 HANDOFF.md 写入 5 节…";
     const rows = [
       { type: "session_meta", payload: { id, cwd: "F:\\fanqie-publisher-rust-client" } },
       { type: "response_item", timestamp: new Date(1000).toISOString(), payload: { type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context><cwd>F:\\fanqie-publisher-rust-client</cwd></environment_context>" }] } },
@@ -310,4 +310,73 @@ test("从本地 rollout 补齐项目目录、最初真实任务与最近指令�
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+const HANDOFF_SECTIONS_TEXT = "# 当前总目标与验收标准\n完成交接测试。\n# 已完成改动清单\n已修改测试文件。\n# 已运行验证与真实结果\n测试通过。\n# 未完成事项与下一步第一条指令\n继续下一步。\n# 关键约束与已排雷结论\n不得执行真实终端。\n";
+
+test("上下文达 220K 必交：非最新/未运行/估算值的旧会话一旦达线即纳入候选并自动交接，未达线不打扰，开关可关", async (t) => {
+  const { createAutoHandoffManager } = await import("../src/auto-handoff.mjs");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pirten-handoff-tok220-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const proj = path.join(root, "proj");
+  fs.mkdirSync(proj, { recursive: true });
+  fs.writeFileSync(path.join(proj, "HANDOFF.md"), HANDOFF_SECTIONS_TEXT, "utf8");
+  const codexHome = path.join(root, ".codex");
+  const bin = path.join(root, "bin");
+  fs.mkdirSync(bin, { recursive: true });
+  const codexPath = path.join(bin, "codex.exe");
+  fs.writeFileSync(codexPath, "synthetic");
+  const baseTime = new Date("2027-01-01T10:00:00+08:00").getTime();
+  const olderId = "01a2d001-0000-7000-8000-000000000001";
+  const newerId = "01a2d002-0000-7000-8000-000000000002";
+  const day = path.join(codexHome, "sessions", "2027", "01", "01");
+  fs.mkdirSync(day, { recursive: true });
+  const olderFile = path.join(day, `rollout-2027-01-01T09-50-00-${olderId}.jsonl`);
+  const newerFile = path.join(day, `rollout-2027-01-01T10-00-00-${newerId}.jsonl`);
+  fs.writeFileSync(olderFile, [
+    JSON.stringify({ type: "session_meta", payload: { id: olderId, cwd: proj, timestamp: new Date(baseTime - 600_000).toISOString() } }),
+    JSON.stringify({ type: "turn_context", payload: { cwd: proj, model: "pirten/gpt-6.3-astra", sandbox_policy: { type: "workspace-write" }, approval_policy: "never", effort: "high" } })
+  ].join("\n") + "\n", "utf8");
+  fs.writeFileSync(newerFile, [
+    JSON.stringify({ type: "session_meta", payload: { id: newerId, cwd: proj, timestamp: new Date(baseTime).toISOString() } }),
+    JSON.stringify({ type: "turn_context", payload: { cwd: proj, model: "pirten/gpt-6.3-astra", sandbox_policy: { type: "workspace-write" }, approval_policy: "never", effort: "high" } })
+  ].join("\n") + "\n", "utf8");
+  const olderStat = fs.statSync(olderFile);
+  fs.utimesSync(olderFile, olderStat.atimeMs / 1000 - 60, olderStat.mtimeMs / 1000 - 60);
+
+  const s = createInitialState(baseTime - 700_000);
+  s.sessions[olderId] = { id: olderId, title: "请先阅读 HANDOFF.md", projectPath: proj, originPrompt: "写小说第110章", lastUserPrompt: "继续", totalCalls: 10, strictTurns: 12, inputTokens: 210000, tokenSource: "estimated", countSource: "client_history", userTurns: 2, userTurnCount: 2, conservativeRounds: 20, provider: "pirten", providerId: "pirten", model: "pirten/gpt-6.3-astra", approval: "never", createdAt: baseTime - 650_000, lastActivityAt: baseTime - 600_000, requestTimes: [], alerts: [], notifiedKeys: [] };
+  s.sessions[newerId] = { id: newerId, title: "写第115章", projectPath: proj, originPrompt: "继续写小说第115章", totalCalls: 5, strictTurns: 6, inputTokens: 30000, tokenSource: "usage", countSource: "client_history", userTurns: 1, userTurnCount: 1, conservativeRounds: 10, provider: "pirten", providerId: "pirten", model: "pirten/gpt-6.3-astra", approval: "never", createdAt: baseTime, lastActivityAt: baseTime, requestTimes: [], alerts: [], notifiedKeys: [] };
+
+  const calls = [];
+  const manager = createAutoHandoffManager({
+    rootDir: root, codexHome, codexPath, now: () => baseTime + 2000,
+    env: { PATH: "" }, home: root,
+    executor: async command => { calls.push(command); return { accepted: true }; }
+  });
+  t.after(() => manager.dispose());
+  const baseOpts = { autoHandoffProjects: [proj], autoHandoffBackend: "desktop", autoHandoffCodexPath: codexPath, monitorProviders: ["pirten"], warnCalls: 75, warnTokens: 220000, autoHandoffTriggerCalls: true, autoHandoffTriggerTokens: true };
+  manager.configure({ ...baseOpts, autoHandoffMode: "auto" }, s);
+  await manager.drain();
+  assert.equal(calls.length, 0, "旧窗口上下文 210K 未达 220K 不触发自动交接");
+
+  s.sessions[olderId].inputTokens = 220000;
+  manager.tick(s);
+  await manager.drain();
+  assert.equal(calls.length, 1, "旧窗口上下文达到 220K 即必须触发自动交接");
+  assert.equal(calls[0].oldThreadId, olderId, "交接的是上下文达 220K 的旧窗口");
+
+  // 关闭上下文触发开关：新管理器遇到 225K 旧窗口也不因上下文触发
+  const calls2 = [];
+  const manager2 = createAutoHandoffManager({
+    rootDir: path.join(root, "m2"), codexHome, codexPath, now: () => baseTime + 5000,
+    env: { PATH: "" }, home: root,
+    executor: async command => { calls2.push(command); return { accepted: true }; }
+  });
+  t.after(() => manager2.dispose());
+  const s2 = structuredClone(s);
+  delete s2.sessions[olderId].notifiedKeys;
+  manager2.configure({ ...baseOpts, autoHandoffMode: "auto", autoHandoffTriggerTokens: false }, s2);
+  await manager2.drain();
+  assert.equal(calls2.length, 0, "关闭上下文触发开关后，旧窗口 220K 不因上下文自动交接");
 });

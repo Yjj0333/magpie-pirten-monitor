@@ -52,17 +52,17 @@ test("端到端钩子链路：零请求篡改、重启恢复持久化、通知�
   assert.equal(reqReturn, undefined, "onRequest 必须返回 undefined 保证网关原样透传");
   assert.deepEqual(originalBody, deepCloneBefore, "原始请求 payload 不得发生任何字段改动");
 
-  // 2. 验证 onResponse 达到 182K tokens 时触发桌面弹窗通知并落盘快照
+  // 2. 验证 onResponse 达到 222K tokens 时触发桌面弹窗通知并落盘快照
   fakeNow += 1500;
   const resReturn = await rt1.onResponse(
     {
       output: [{ type: "message", role: "assistant", content: "单测已跑通" }],
-      usage: { input_tokens: 182_400, output_tokens: 520 }
+      usage: { input_tokens: 222_400, output_tokens: 520 }
     },
     ctx
   );
   assert.equal(resReturn, undefined, "onResponse 必须返回 undefined");
-  assert.equal(capturedToasts.length, 1, "达到 180K 交接预警线应触发一次桌面通知");
+  assert.equal(capturedToasts.length, 1, "达到 220K 交接预警线应触发一次桌面通知");
   assert.match(capturedToasts[0].title, /交接预警/);
 
   const statePath = path.join(tempRoot, "data", "state.json");
@@ -83,7 +83,7 @@ test("端到端钩子链路：零请求篡改、重启恢复持久化、通知�
   t.after(() => rt2.dispose());
 
   assert.equal(rt2.state.sessions["sess_e2e_01"].totalCalls, 1);
-  assert.equal(rt2.state.sessions["sess_e2e_01"].inputTokens, 182_400);
+  assert.equal(rt2.state.sessions["sess_e2e_01"].inputTokens, 222_400);
   assert.equal(rt2.state.sessions["sess_e2e_01"].userTurns, 2);
 
   // 4. 在模拟浏览器 VM 沙箱中加载生成的 live-state.js 与 shared-ui.js，验证前端零报错投影

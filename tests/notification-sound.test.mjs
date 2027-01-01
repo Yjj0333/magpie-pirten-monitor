@@ -14,10 +14,10 @@ import { createInitialState, normalizeOptions, buildDashboardViewModel } from ".
 
 const ctx = { session: "sess_notify", provider: "pirten", model: "pirten/gpt-6.3-astra" };
 const body = { model: "pirten/gpt-6.3-astra", input: [{ role: "user", content: "继续处理当前任务" }] };
-// 18.5 万输入 tokens：超过 18 万预警线、但没到 20 万危险线，只触发一条 HANDOFF_WARN
+// 22.5 万输入 tokens：超过 22 万预警线、但没到 24 万危险线，只触发一条 HANDOFF_WARN
 const reply = {
   output: [{ type: "message", role: "assistant", content: "已处理" }],
-  usage: { input_tokens: 185_000, output_tokens: 120 }
+  usage: { input_tokens: 225_000, output_tokens: 120 }
 };
 
 test("提示音选项：默认开启，可显式关闭，并进入前端视图模型", () => {

@@ -1109,6 +1109,25 @@ body {
   font-size: 12px;
 }
 
+.handoff-trigger-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.handoff-trigger-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.trigger-num-input {
+  width: 90px;
+  padding: 4px 7px;
+}
+
 .session-actions {
   display: flex;
   align-items: center;
