@@ -489,7 +489,7 @@ export function normalizeOrcaHandoffRequest(raw = {}) {
   const nudgePrompt = typeof raw.nudgePrompt === "string" ? raw.nudgePrompt : HANDOFF_WRITE_PROMPT;
   if (!project || !orcaPath || !statusFile) throw new Error("invalid-orca-request-path");
   if (!UUID_RE.test(oldThreadId)) throw new Error("原会话 ID 无效，无法发送催写指令");
-  if (!UUID_RE.test(orcaSessionId)) throw new Error("Orca 原会话 ID 无效，无法发送催写指令");
+  if (!raw.resumeFromExistingHandoff && !UUID_RE.test(orcaSessionId)) throw new Error("Orca 原会话 ID 无效，无法发送催写指令");
   if (!fs.statSync(project, { throwIfNoEntry: false })?.isDirectory()) throw new Error("invalid-project");
   if (!fs.statSync(orcaPath, { throwIfNoEntry: false })?.isFile()) throw new Error("orca-cli-missing");
   if (!prompt || prompt.length > 4000 || /[\0]/.test(prompt)) throw new Error("invalid-prompt");

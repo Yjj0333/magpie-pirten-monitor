@@ -1138,3 +1138,66 @@ test("本实例正在执行中的 starting 锁保持正常等待，不会被断�
   await manager.drain();
   assert.equal(calls.length, 1);
 });
+
+test("多选后端时非 Orca 会话被分配给 desktop 后，构建执行命令不会被单值 autoHandoffBackend=orca 带偏", async t => {
+  const f = fixture(t);
+  const calls = [];
+  const manager = managerFor(f, calls);
+  t.after(() => manager.dispose());
+  // 单值 autoHandoffBackend 为 orca（排第一），多选包含 desktop；测试会话不在 Orca 映射库中且 approval=never，多选应分配给 desktop。
+  const opts = normalizeOptions({
+    ...f.options,
+    autoHandoffMode: "auto",
+    autoHandoffBackend: "orca",
+    autoHandoffBackends: ["orca", "desktop"],
+    autoHandoffCodexPath: f.codexPath
+  });
+  manager.configure(opts, f.state);
+  await manager.drain();
+
+  assert.equal(calls.length, 1, "分配给 desktop 的会话必须真正启动 desktop 交接，而不是错误报未找到 Orca 会话");
+  assert.equal(calls[0].backend, "desktop", "buildAutoHandoffCommand 必须优先尊重 candidate.backend 的多选分配结果");
+  assert.equal(calls[0].oldThreadId, SESSION_ID);
+  const lock = JSON.parse(fs.readFileSync(path.join(f.root, "data", "auto-handoff-locks.json"), "utf8")).sessions[SESSION_ID];
+  assert.equal(lock.status, "launched");
+  assert.equal(lock.backend, "desktop");
+});
+
+test("断点接管时原会话不在 Orca 或标签已关闭，只要 HANDOFF.md 已写好也能直接在 Orca 新建干净会话续接", async t => {
+  const f = fixture(t);
+  const fakeOrca = path.join(f.root, "bin", "orca.exe");
+  fs.writeFileSync(fakeOrca, "synthetic");
+  const dataDir = path.join(f.root, "data");
+  fs.mkdirSync(dataDir, { recursive: true });
+  const lockAt = f.now - 120_000;
+  fs.writeFileSync(path.join(dataDir, "auto-handoff-locks.json"), JSON.stringify({
+    version: 1,
+    sessions: {
+      [SESSION_ID]: { candidateId: "stale-orch", status: "starting", at: lockAt, backend: "orca", oldThreadId: SESSION_ID, ownerToken: "crashed-magpie" }
+    }
+  }), "utf8");
+  // HANDOFF.md 在锁时间之后写入且五节齐全，断点恢复应直接复用而不催写、不要求原会话 orcaSessionId
+  fs.writeFileSync(path.join(f.project, "HANDOFF.md"), HANDOFF, "utf8");
+  const handoffMtime = f.now - 60_000;
+  fs.utimesSync(path.join(f.project, "HANDOFF.md"), handoffMtime / 1000, handoffMtime / 1000);
+
+  const calls = [];
+  const manager = managerFor(f, calls);
+  t.after(() => manager.dispose());
+  manager.configure({
+    ...f.options,
+    autoHandoffMode: "auto",
+    autoHandoffBackend: "orca",
+    autoHandoffBackends: ["orca"],
+    autoHandoffOrcaPath: fakeOrca,
+    autoHandoffOrcaSurface: "terminal"
+  }, f.state);
+  await manager.drain();
+
+  assert.equal(calls.length, 1, "原会话不在 Orca 但 HANDOFF 已写好的断点锁应被接管续接");
+  assert.equal(calls[0].backend, "orca");
+  assert.equal(calls[0].resumeFromExistingHandoff, true);
+  assert.equal(calls[0].orcaTargetSurface, "terminal");
+  const lock = JSON.parse(fs.readFileSync(path.join(dataDir, "auto-handoff-locks.json"), "utf8")).sessions[SESSION_ID];
+  assert.equal(lock.status, "launched");
+});

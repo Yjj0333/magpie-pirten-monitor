@@ -488,8 +488,8 @@ export function buildOrcaHandoffCommand(candidate, dependencies = {}) {
   const oldThreadId = String(candidate.clientSessionId || candidate.sessionId || "").trim();
   if (!UUID_RE.test(oldThreadId)) throw new Error("原会话 ID 无效，无法发送催写指令");
   const orcaSessionId = String(candidate.orcaSessionId || "").trim();
-  if (!UUID_RE.test(orcaSessionId)) throw new Error("未找到该 Codex 会话对应的 Orca 会话");
-  const modality = candidate.orcaModality === "terminal" ? "terminal" : "chat";
+  if (!candidate.resumeFromExistingHandoff && !UUID_RE.test(orcaSessionId)) throw new Error("未找到该 Codex 会话对应的 Orca 会话");
+  const modality = candidate.orcaModality === "terminal" ? "terminal" : candidate.orcaModality === "chat" ? "chat" : (candidate.resumeFromExistingHandoff ? "terminal" : "chat");
   const orcaTargetSurface = ["chat", "terminal"].includes(candidate.orcaTargetSurface)
     ? candidate.orcaTargetSurface : modality;
   return {
@@ -513,7 +513,10 @@ export function buildOrcaHandoffCommand(candidate, dependencies = {}) {
 }
 
 export function buildAutoHandoffCommand(candidate, dependencies = {}) {
-  const backend = selectAutoHandoffBackend(candidate.profile, dependencies.backend);
+  // 优先使用 validateCandidate 已分配的后端（多选时按会话归属分配给 orca/desktop，单值字段只是兜底默认）。
+  const backend = ["desktop", "orca", "terminal"].includes(candidate?.backend)
+    ? candidate.backend
+    : selectAutoHandoffBackend(candidate.profile, dependencies.backend);
   if (backend === "orca") return buildOrcaHandoffCommand(candidate, dependencies);
   return backend === "desktop"
     ? buildCodexDesktopHandoffCommand(candidate, dependencies)
@@ -796,7 +799,7 @@ export function createAutoHandoffManager(config = {}) {
       if (!deadConfirmed) return "foreign-alive";
     }
 
-    // 3) 安全接管：本次交接开始后已写好合格 HANDOFF.md 的，直接复用 HANDOFF 新建续接；未写好的走正常催写/兜底
+    // 3) 安全接管：先释放孤儿锁并走一遍正常 validateCandidate 补齐 orcaSessionId/backend 映射，再执行续接
     const handoffFile = path.join(entry.project, "HANDOFF.md");
     const info = inspectHandoffFile(handoffFile);
     const handoffReady = Boolean(info.readable && info.mtimeMs >= Number(previousLock.at || 0) - 10_000 && validateHandoffText(info.text).ok);
@@ -807,17 +810,35 @@ export function createAutoHandoffManager(config = {}) {
     try { saveLocks(); } catch { /* 忽略 */ }
     entry.cooldownUntil = 0;
     candidate.resumeFromExistingHandoff = handoffReady;
-    candidate.status = "ready";
-    candidate.canApprove = mode === "semi";
+
+    const match = findProjectMatches(entry.project).active.find(item => item.session.id === sessionId) || null;
+    validateCandidate(entry, candidate, match, info);
+
+    // 若 HANDOFF.md 已写好，但原窗口不在 Orca / 标签已关闭导致或目标被 block，只要权限配置可用，
+    // 断点恢复可直接在 Orca 新建干净续接会话读取 HANDOFF.md（不需要原会话在线或映射存在）。
+    if (handoffReady && candidate.status === "blocked" && match && !validateProfile(candidate.profile)) {
+      const prefSurface = String(options.autoHandoffOrcaSurface || "auto");
+      candidate.backend = "orca";
+      candidate.orcaSessionId = "";
+      candidate.orcaModality = "terminal";
+      candidate.orcaTargetSurface = ["chat", "terminal"].includes(prefSurface) ? prefSurface : "terminal";
+      candidate.status = "ready";
+      candidate.canApprove = mode === "semi";
+    }
+
     const handoffNote = handoffReady
       ? "原会话 HANDOFF.md 已写好，断点接管直接复用新建续接（不重复催写、不重复打断）"
       : "正在重新催写原会话并续接（写不出则本地兜底）";
-    candidate.reason = `检测到上次重启/中断遗留的交接锁，${handoffNote}`;
-    setAction("starting", `正在断点恢复未完成交接：${handoffNote}`);
+    candidate.reason = `断点恢复：${handoffNote}`;
 
-    if (mode === "preview" || mode === "semi") {
+    if (candidate.status !== "ready" || (mode === "preview" || mode === "semi")) {
       recoveringSessions.delete(sessionId);
-      candidate.reason += mode === "semi" ? "（半自动模式，请点击开始交接确认执行）" : "（当前仅预演，不会自动执行）";
+      if (candidate.status === "ready") {
+        candidate.canApprove = mode === "semi";
+        candidate.reason = `断点恢复：${handoffNote}` + (mode === "semi" ? "（半自动模式，请点击开始交接确认执行）" : "（当前仅预演，不会自动执行）");
+      } else {
+        candidate.reason = `检测到上次重启中断的交接，当前暂无法自动接管：${candidate.reason || "不满足交接条件"}`;
+      }
       notify();
       return "handled";
     }
