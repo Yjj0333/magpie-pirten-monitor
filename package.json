@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-monitor",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "description": "Read-only Magpie monitor dashboard & anti-pitfall radar for the Pirten Developer Program (gpt-6.3-astra). Zero payload mutation, zero model rotation.",
   "type": "module",
   "main": "./server.js",
@@ -52,7 +52,7 @@
       "providerId": "pirten",
       "monitorProviders": ["pirten"],
       "targetModel": "gpt-6.3-astra",
-      "warnCalls": 67,
+      "warnCalls": 75,
       "dangerCalls": 88,
       "maxCalls": 95,
       "warnTurns": 56,

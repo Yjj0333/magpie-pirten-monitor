@@ -222,7 +222,7 @@ test("超过 95 次硬上限的高预警值会被钳制，且不会落在紧急�
   assert.equal(projected.activeSessions[0].status.isDangerLimit, false);
 
   const legacyProjection = uiModel(raw, { warnCalls: 78, warnTurns: 78, dangerTurns: 85, maxCalls: 100 });
-  assert.equal(legacyProjection.options.warnCalls, 67);
+  assert.equal(legacyProjection.options.warnCalls, 75);
   assert.equal(legacyProjection.options.warnTurns, 56);
   assert.equal(legacyProjection.options.dangerTurns, 80);
   assert.equal(legacyProjection.options.maxCalls, 95);

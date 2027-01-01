@@ -11,7 +11,7 @@ import crypto from "node:crypto";
 import { previewPirtenRedaction, normalizeRedactProviders } from "../pirten.redaction.middleware.mjs";
 
 export const SESSION_LIMITS = Object.freeze({
-  warnCalls: 67,
+  warnCalls: 75,
   maxCalls: 95,
   warnTurns: 56,
   maxTurns: 80
@@ -867,6 +867,9 @@ export function sanitizeWindowTitle(rawPrompt = "", maxChars = 30) {
     return "未命名会话";
   }
   let text = rawPrompt
+    .trim()
+    .replace(/^(?:\*\*|\*|__|`|#+\s*)+/, "")
+    .replace(/(?:\*\*|\*|__|`)+$/, "")
     // 抹除 PEM 块
     .replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/g, "[私钥已脱敏]")
     // 抹除常见 Key / Token
@@ -874,6 +877,9 @@ export function sanitizeWindowTitle(rawPrompt = "", maxChars = 30) {
     .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "***")
     // 抹除邮箱
     .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "[邮箱]")
+    // 抹除 Bearer Token 与常见键值凭证
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{4,}/gi, "[凭证已脱敏]")
+    .replace(/\b(?:Authorization|api[_-]?key|access[_-]?token|token|password|passwd|secret)\s*[:=]\s*[^\s,;"'）)]+/gi, "[凭证已脱敏]")
     // 抹除带用户名的本地绝对路径 (Windows & Unix)
     .replace(/[A-Za-z]:\\Users\\[^\\\s"']+(?:\\[^\\\s"']*)+/gi, "[本地路径]")
     .replace(/\/(?:Users|home)\/[^/\s"']+(?:\/[^/\s"']*)+/g, "[本地路径]")
@@ -892,12 +898,47 @@ export function sanitizeWindowTitle(rawPrompt = "", maxChars = 30) {
  */
 export function isHandoffContinuationPrompt(prompt = "") {
   if (typeof prompt !== "string" || !prompt.trim()) return false;
-  const trimmed = prompt.trim();
+  const trimmed = prompt.trim().replace(/^[*_`#\s]+/, "");
   return (
-    /阅读\s*`?HANDOFF\.md`?/i.test(trimmed) ||
-    /read\s+`?HANDOFF\.md`?\s+(?:and\s+)?continue/i.test(trimmed) ||
-    /^`?HANDOFF\.md`?\s*继续/.test(trimmed)
+    /^(?:请)?(?:先)?(?:完整)?(?:阅读|读一下|读取|查看|参考)[^\n。]{0,24}?HANDOFF\.md/i.test(trimmed) ||
+    /^read\s+(?:the\s+)?`?HANDOFF\.md`?\b/i.test(trimmed) ||
+    /^`?HANDOFF\.md`?\s*继续/.test(trimmed) ||
+    /^请立即接手原会话未完成的任务/.test(trimmed)
   );
+}
+
+/**
+ * 判断一条用户消息是否是“真实任务指令”（排除交接续接句、催写指令、compact 命令等模板句）。
+ * 用于给每张会话卡提取可区分的人话摘要，避免所有续接窗口标题都一模一样。
+ */
+export function isTaskUserPrompt(prompt = "") {
+  if (typeof prompt !== "string" || !prompt.trim()) return false;
+  const trimmed = prompt.trim();
+  if (isHandoffContinuationPrompt(trimmed)) return false;
+  if (/^当前会话已达到建议交接条件/.test(trimmed) && trimmed.includes("HANDOFF.md")) return false;
+  if (/^\/compact(?:\s|$)/i.test(trimmed)) return false;
+  if (/^<[^>]+>[\s\S]*<\/[^>]+>$/.test(trimmed) && !/[一-龥]/.test(trimmed)) return false;
+  return trimmed.length >= 2;
+}
+
+/**
+ * 用户指令摘要专用脱敏：先走与请求预览完全一致的 previewPirtenRedaction 规则，再截断并做二次兜底。
+ * 任何写入 state.json 或前端快照的用户文本片段都必须经过此函数，绝不落盘原始凭证。
+ */
+export function buildRedactedSummary(rawText = "", maxChars = 120) {
+  if (typeof rawText !== "string" || !rawText.trim()) return "";
+  let value = stripCodexSyntheticEnvelopes(rawText);
+  for (let round = 0; round < 3; round++) {
+    try {
+      const result = previewPirtenRedaction({ input: value }, { includeBodies: true });
+      const next = typeof result?.afterBody?.input === "string" ? result.afterBody.input : value;
+      if (next === value) break;
+      value = next;
+    } catch {
+      break;
+    }
+  }
+  return sanitizeWindowTitle(value, maxChars);
 }
 
 /**
@@ -993,6 +1034,9 @@ function createSessionRecord(id, parsed, route, now, isHandoff) {
     routeSource: route.routeSource || "unknown",
     primaryModel: route.bareModel || "gpt-6.3-astra",
     isHandoffContinuation: isHandoff,
+    originPrompt: isTaskUserPrompt(parsed.firstHumanPrompt) ? buildRedactedSummary(parsed.firstHumanPrompt, 120) : "",
+    lastUserPrompt: isTaskUserPrompt(parsed.latestHumanPrompt || parsed.firstHumanPrompt) ? buildRedactedSummary(parsed.latestHumanPrompt || parsed.firstHumanPrompt, 120) : "",
+    projectPath: "",
     promptFingerprint: isHandoff ? { exactHash: "", shingles: [] } : buildPromptFingerprint(parsed.firstHumanPrompt),
 
     // 请求尝试预算：含正常请求、重试、中断与已关联子代理。
@@ -1251,6 +1295,22 @@ export function recordGatewayRequest(state, body = {}, ctx = {}, rawOptions = {}
     if (!parsed.isIncremental && parsed.firstHumanPrompt) {
       session.title = sanitizeWindowTitle(parsed.firstHumanPrompt);
       session.kind = classifySessionKind(parsed.firstHumanPrompt);
+      session.isHandoffContinuation = isHandoffContinuationPrompt(parsed.firstHumanPrompt);
+    }
+    // 提取真实任务与最近真实指令，供卡片区分同项目/多代 HANDOFF 会话
+    if (isTaskUserPrompt(parsed.latestHumanPrompt)) {
+      session.lastUserPrompt = buildRedactedSummary(parsed.latestHumanPrompt, 120);
+    }
+    if (!session.originPrompt && isTaskUserPrompt(parsed.firstHumanPrompt)) {
+      session.originPrompt = buildRedactedSummary(parsed.firstHumanPrompt, 120);
+    }
+    if (!session.projectPath && parsed.fullScannableText) {
+      const cwdMatch = /<cwd>([^<>\r\n]{3,300})<\/cwd>/i.exec(parsed.fullScannableText.slice(0, 20000));
+      if (cwdMatch) session.projectPath = cwdMatch[1].trim().replace(/[\\/]+$/, "");
+    }
+    if (session.isHandoffContinuation && Array.isArray(session.alerts)) {
+      const hasDup = session.alerts.some(a => a && a.code === "DUPLICATE_PROMPT");
+      if (hasDup) session.alerts = session.alerts.filter(a => !(a && a.code === "DUPLICATE_PROMPT"));
     }
 
     if (parsed.compactionEvidence) {
@@ -1425,6 +1485,22 @@ export function recordGatewayResponse(
   session.inFlightCount = Math.max(0, session.inFlightCount - 1);
 
   const parsedReply = parseResponsePayload(reply, ctx);
+  if (!parsedReply.isError) {
+    const resObj = reply?.response ?? reply ?? {};
+    let assistantRaw = "";
+    if (Array.isArray(resObj.output)) {
+      for (const item of resObj.output) {
+        if (!item || UNFINISHED_STATUSES.has(item.status)) continue;
+        if (item.type === "message" || item.role === "assistant") {
+          const t = extractContentText(item.content).trim();
+          if (t) assistantRaw = t;
+        }
+      }
+    } else if (Array.isArray(resObj.choices) && resObj.choices[0]?.message) {
+      assistantRaw = extractContentText(resObj.choices[0].message.content).trim();
+    }
+    if (assistantRaw) session.lastProgress = buildRedactedSummary(assistantRaw, 140);
+  }
 
   if (parsedReply.isError) {
     session.retryOrErrorCalls += 1;
@@ -1659,6 +1735,13 @@ export function buildDashboardViewModel(state, rawOptions = {}, now = Date.now()
         shortId: session.shortId,
         clientSessionId: session.clientSessionId || session.id,
         title: session.title,
+        projectPath: session.projectPath || "",
+        projectName: session.projectPath
+          ? String(session.projectPath).split(/[\\/]+/).filter(Boolean).pop() || ""
+          : "",
+        originPrompt: session.originPrompt ? buildRedactedSummary(session.originPrompt, 120) : "",
+        lastUserPrompt: session.lastUserPrompt ? buildRedactedSummary(session.lastUserPrompt, 120) : "",
+        lastProgress: session.lastProgress ? buildRedactedSummary(session.lastProgress, 140) : "",
         kind: session.kind || classifySessionKind(session.title),
         countSource: session.countSource || "unverified",
         mixedProviderHistory: Boolean(session.mixedProviderHistory),

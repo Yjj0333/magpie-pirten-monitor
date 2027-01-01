@@ -6,6 +6,7 @@
  * - 任何内部异常全部就地吞掉降级，确保对 Codex -> Magpie -> Pirten 主链路零干扰
  */
 
+import os from "node:os";
 import path from "node:path";
 import {
   normalizeOptions,
@@ -14,6 +15,7 @@ import {
   recordRedactionPreview,
   applyUserOptionMutations
 } from "./src/analyzer.mjs";
+import { syncSessionIdentityFromRollouts } from "./src/reconcile.mjs";
 import {
   PLUGIN_ROOT,
   loadPersistedState,
@@ -43,6 +45,8 @@ export function createPirtenHooksRuntime(config = {}) {
   const recentRequestPreviews = [];
   let previewSeq = 0;
   let thresholdKeysRearmed = false;
+  let identitySyncedOnce = false;
+  const resolvedCodexHome = config.codexHome || path.join(config.home || os.homedir(), ".codex");
   const autoHandoff = config.autoHandoffManager || createAutoHandoffManager({
     rootDir,
     now: clock,
@@ -56,6 +60,10 @@ export function createPirtenHooksRuntime(config = {}) {
   });
 
   function writeSnapshot(opts, now) {
+    try {
+      syncSessionIdentityFromRollouts(state, resolvedCodexHome, now, { force: !identitySyncedOnce });
+      identitySyncedOnce = true;
+    } catch { /* 补齐会话识别信息失败绝不影响快照写入 */ }
     return persistStateAndSnapshot(state, opts, rootDir, now, {
       lastRequest: recentRequestPreviews[0] || null,
       recentRequests: recentRequestPreviews,

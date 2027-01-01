@@ -180,7 +180,15 @@ export function persistStateAndSnapshot(state, options = {}, customRoot = PLUGIN
     createdAt: state.createdAt ?? now,
     updatedAt: now,
     globalAlerts: state.globalAlerts ?? [],
-    sessions: state.sessions ?? {},
+    sessions: Object.fromEntries(Object.entries(state.sessions ?? {}).map(([key, session]) => {
+      const copy = { ...session };
+      // 会话识别摘要与项目路径仅在内存与已脱敏前端快照中使用，不落盘 state.json；重启后自动从本地 rollout 重读。
+      delete copy.originPrompt;
+      delete copy.lastUserPrompt;
+      delete copy.lastProgress;
+      delete copy.projectPath;
+      return [key, copy];
+    })),
     rawToRoot: state.rawToRoot ?? {},
     redaction: normalizeRedactionState(state.redaction)
   };

@@ -25,13 +25,13 @@ test("交接模板库包含官方要求的 5 小节 HANDOFF.md 结构与标准�
   assert.match(HANDOFF_WRITE_PROMPT, /未完成事项与下一步第一条指令/);
   assert.match(HANDOFF_WRITE_PROMPT, /关键约束与已排雷结论/);
   assert.match(AGENTS_MD_TEMPLATE, /approvals_reviewer = "user"/);
-  assert.match(HANDOFF_WRITE_PROMPT, /56 轮、67 次调用或 180K tokens/);
+  assert.match(HANDOFF_WRITE_PROMPT, /56 轮、75 次调用或 180K tokens/);
   assert.match(AGENTS_MD_TEMPLATE, /80 轮 \/ 95 次调用上限/);
 });
 
-test("新公告阈值：56 轮 / 67 次预警，80 轮 / 95 次硬上限，旧默认配置自动迁移", () => {
+test("新公告阈值：56 轮 / 75 次预警，80 轮 / 95 次硬上限，旧默认配置自动迁移", () => {
   const defaults = normalizeOptions({});
-  assert.equal(defaults.warnCalls, 67);
+  assert.equal(defaults.warnCalls, 75);
   assert.equal(defaults.maxCalls, 95);
   assert.equal(defaults.warnTurns, 56);
   assert.equal(defaults.dangerTurns, 80);
@@ -39,7 +39,7 @@ test("新公告阈值：56 轮 / 67 次预警，80 轮 / 95 次硬上限，旧�
   assert.equal(defaults.maxTokens, 250000);
 
   const legacy = normalizeOptions({ warnCalls: 78, warnTurns: 78, dangerTurns: 85, maxCalls: 100 });
-  assert.equal(legacy.warnCalls, 67);
+  assert.equal(legacy.warnCalls, 75);
   assert.equal(legacy.warnTurns, 56);
   assert.equal(legacy.dangerTurns, 80);
   assert.equal(legacy.maxCalls, 95);
@@ -51,7 +51,7 @@ test("新公告阈值：56 轮 / 67 次预警，80 轮 / 95 次硬上限，旧�
   assert.equal(custom.maxCalls, 90);
 });
 
-test("第 56 个条目或第 67 次调用即建议交接，第 80 个条目进入硬上限危险态", () => {
+test("第 56 个条目或第 75 次调用即建议交接，第 80 个条目进入硬上限危险态", () => {
   const state = createInitialState(1000);
   recordGatewayRequest(state, { model: "pirten/gpt-6.3-astra", input: "验证新交接阈值" }, { session: "new-limits" }, {}, 1000);
   const session = state.sessions["new-limits"];
@@ -65,10 +65,13 @@ test("第 56 个条目或第 67 次调用即建议交接，第 80 个条目进�
   assert.match(status.handoffReasons.join("；"), /助手与工具条目 56/);
 
   session.strictTurns = 55;
-  session.totalCalls = 67;
+  session.totalCalls = 74;
+  status = evaluateSessionStatus(session, {}, 2000);
+  assert.equal(status.isWarnHandoff, false, "74 次请求且工具条目未达线时不判交接预警");
+  session.totalCalls = 75;
   status = evaluateSessionStatus(session, {}, 2000);
   assert.equal(status.isWarnHandoff, true);
-  assert.match(status.handoffReasons.join("；"), /请求尝试 67\/95/);
+  assert.match(status.handoffReasons.join("；"), /请求尝试 75\/95/);
 
   session.strictTurns = 80;
   session.totalCalls = 66;
@@ -268,7 +271,7 @@ test("上限从紧：503 报错重试、流中断、内部并发子代理全部�
   assert.equal(state.sessions["sess_sub_1"].totalCalls, 2);
 });
 
-test("三线联动预警：总调用达 67、条目达 56 或上下文达 180K tokens 时触发交接预警并防重复刷屏", () => {
+test("三线联动预警：总调用达 warnCalls、条目达 56 或上下文达 180K tokens 时触发交接预警并防重复刷屏", () => {
   const state = createInitialState(1000);
   const req = recordGatewayRequest(
     state,

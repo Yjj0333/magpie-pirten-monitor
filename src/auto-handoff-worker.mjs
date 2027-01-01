@@ -10,7 +10,7 @@ const CLIENT_VERSION = "1.0.0";
 const REQUEST_TIMEOUT_MS = 45_000;
 const VALID_SANDBOXES = new Set(["read-only", "workspace-write", "danger-full-access"]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const HANDOFF_WRITE_PROMPT = "当前会话已达到建议交接条件（约 56 轮、67 次调用或 180K tokens，满足任一即可）。请立即停止开启新的重构或扩展任务，将手头正在进行的最小改动收尾到可编译/可定位状态，并在项目根目录创建或覆盖写入 `HANDOFF.md`，必须完整包含以下 5 节（严禁写入任何真实 API Key、Token 或私钥）：\n\n" +
+const HANDOFF_WRITE_PROMPT = "当前会话已达到建议交接条件（约 56 轮、75 次调用或 180K tokens，满足任一即可）。请立即停止开启新的重构或扩展任务，将手头正在进行的最小改动收尾到可编译/可定位状态，并在项目根目录创建或覆盖写入 `HANDOFF.md`，必须完整包含以下 5 节（严禁写入任何真实 API Key、Token 或私钥）：\n\n" +
   "1. **当前总目标与验收标准**（一句话说明最终要做成什么、怎么算通过）\n" +
   "2. **已完成改动清单**（精确列出改过的文件路径、关键函数/符号与改动要点）\n" +
   "3. **已运行验证与真实结果**（已执行的命令、通过项、当前仍存在的失败点与原样报错摘要）\n" +

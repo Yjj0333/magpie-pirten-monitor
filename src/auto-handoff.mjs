@@ -11,7 +11,7 @@ import { inspectHandoffFile, sensitiveCredentialCount } from "./handoff-file.mjs
 
 export const AUTO_HANDOFF_MODES = Object.freeze(["preview", "semi", "auto"]);
 export const AUTO_HANDOFF_BACKENDS = Object.freeze(["desktop", "orca", "terminal"]);
-export const HANDOFF_WRITE_MESSAGE = "当前会话已达到建议交接条件（约 56 轮、67 次调用或 180K tokens，满足任一即可）。请立即停止开启新的重构或扩展任务，将手头正在进行的最小改动收尾到可编译/可定位状态，并在项目根目录创建或覆盖写入 `HANDOFF.md`，必须完整包含以下 5 节（严禁写入任何真实 API Key、Token 或私钥）：\n\n" +
+export const HANDOFF_WRITE_MESSAGE = "当前会话已达到建议交接条件（约 56 轮、75 次调用或 180K tokens，满足任一即可）。请立即停止开启新的重构或扩展任务，将手头正在进行的最小改动收尾到可编译/可定位状态，并在项目根目录创建或覆盖写入 `HANDOFF.md`，必须完整包含以下 5 节（严禁写入任何真实 API Key、Token 或私钥）：\n\n" +
   "1. **当前总目标与验收标准**（一句话说明最终要做成什么、怎么算通过）\n" +
   "2. **已完成改动清单**（精确列出改过的文件路径、关键函数/符号与改动要点）\n" +
   "3. **已运行验证与真实结果**（已执行的命令、通过项、当前仍存在的失败点与原样报错摘要）\n" +
@@ -746,7 +746,7 @@ export function createAutoHandoffManager(config = {}) {
     if (!match) return false;
     const s = match.session || match;
     const totalCalls = Number(s.totalCalls || 0);
-    const warnCalls = Math.max(1, Number(opts.warnCalls || 67));
+    const warnCalls = Math.max(1, Number(opts.warnCalls || 75));
     const inputTokens = Number(s.inputTokens || 0);
     const warnTokens = Number(opts.warnTokens || 180000);
     const tokenSource = String(s.tokenSource || "");
@@ -1167,7 +1167,7 @@ export function createAutoHandoffManager(config = {}) {
       codexPath: options.autoHandoffCodexPath || "",
       orcaPath: options.autoHandoffOrcaPath || "",
       orcaSurface: options.autoHandoffOrcaSurface || "auto",
-      warnCalls: Number(options.warnCalls) || 67,
+      warnCalls: Number(options.warnCalls) || 75,
       warnTokens: Number(options.warnTokens) || 180000
     });
     for (const [project, entry] of watchers) {
@@ -1289,12 +1289,20 @@ export function createAutoHandoffManager(config = {}) {
       projects: [...watchers.values()].map(entry => {
         const labels = options.autoHandoffSessionLabels && typeof options.autoHandoffSessionLabels === "object"
           ? options.autoHandoffSessionLabels : {};
-        const candidates = [...(entry.candidates?.values() || [])].map(candidate => ({
+        const candidates = [...(entry.candidates?.values() || [])].map(candidate => {
+          const live = candidate.sessionId && state?.sessions ? (state.sessions[candidate.sessionId] || null) : null;
+          const threadId = live ? (live.clientSessionId || live.id || candidate.sessionId) : (candidate.sessionId || "");
+          const labelByThread = threadId && typeof labels[threadId] === "string" ? labels[threadId] : "";
+          return {
           id: candidate.id,
+          threadId,
           session: shortId(candidate.sessionId),
           sessionShortId: shortId(candidate.sessionId),
           sessionTitle: candidate.sessionTitle || "",
-          alias: typeof labels[candidate.id] === "string" ? labels[candidate.id] : "",
+          originPrompt: (live && live.originPrompt) || "",
+          lastUserPrompt: (live && live.lastUserPrompt) || "",
+          lastProgress: (live && live.lastProgress) || "",
+          alias: labelByThread || (typeof labels[candidate.id] === "string" ? labels[candidate.id] : ""),
           createdAt: candidate.sessionCreatedAt || 0,
           lastActivityAt: candidate.lastActivityAt || 0,
           totalCalls: candidate.totalCalls || 0,
@@ -1319,7 +1327,8 @@ export function createAutoHandoffManager(config = {}) {
           isNew: candidate.isNew === true,
           mtime: candidate.mtime,
           updatedAt: candidate.observedAt
-        }));
+          };
+        });
         return {
           project: entry.project,
           watching: Boolean(entry.watch),

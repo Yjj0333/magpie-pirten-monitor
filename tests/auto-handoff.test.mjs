@@ -889,7 +889,7 @@ test("面板仅有一组三档控件，默认预演且危险动作需要二次�
   assert.equal(pkg.main, "./server.js");
   assert.equal(pkg.magpie.options.autoHandoffMode, "preview");
   assert.equal(pkg.magpie.options.autoHandoffBackend, "desktop");
-  assert.equal(pkg.magpie.options.warnCalls, 67);
+  assert.equal(pkg.magpie.options.warnCalls, 75);
   assert.equal(pkg.magpie.options.warnTurns, 56);
   assert.equal(pkg.magpie.options.maxCalls, 95);
 });

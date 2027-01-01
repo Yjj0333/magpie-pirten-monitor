@@ -33,7 +33,7 @@
     providerId: "pirten",
     monitorProviders: ["pirten"],
     targetModel: "gpt-6.3-astra",
-    warnCalls: 67,
+    warnCalls: 75,
     dangerCalls: 88,
     maxCalls: 95,
     warnTurns: 56,

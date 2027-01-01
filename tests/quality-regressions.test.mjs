@@ -6,10 +6,10 @@ import path from "node:path";
 import vm from "node:vm";
 import {
   createInitialState, parseRequestPayload, parseResponsePayload, recordGatewayRequest,
-  recordGatewayResponse, evaluateSessionStatus, buildDashboardViewModel
+  recordGatewayResponse, evaluateSessionStatus, buildDashboardViewModel, isHandoffContinuationPrompt
 } from "../src/analyzer.mjs";
 import { createPirtenHooksRuntime } from "../pirten.hooks.mjs";
-import { reconcileCodexSessions } from "../src/reconcile.mjs";
+import { reconcileCodexSessions, extractRolloutIdentity, syncSessionIdentityFromRollouts } from "../src/reconcile.mjs";
 import { loadPersistedState, persistStateAndSnapshot } from "../src/store.mjs";
 
 const model = "pirten/gpt-6.3-astra";
@@ -242,4 +242,72 @@ test("前端投影与后端状态一致，归档后台任务不会进入用户�
   assert.equal(archived.backgroundSessions.length, 0);
   assert.equal(archived.activeSessions.length, 1);
   assert.equal(archived.archivedSessions.length, 1);
+});
+
+test("HANDOFF 续接变体（带前缀/星号/项目根目录）均识别为交接句，不再误报重复派发相同题目", () => {
+  const variants = [
+    "请先阅读项目根目录的 HANDOFF.md，核对当前代码与进度后，直接从「下一步」继续完成剩余任务。",
+    "**阅读 HANDOFF.md 继续执行**",
+    "`阅读 HANDOFF.md 继续执行`",
+    "请立即接手原会话未完成的任务（交接上下文摘要文件：...）"
+  ];
+  for (const text of variants) assert.equal(isHandoffContinuationPrompt(text), true, text);
+
+  const state = createInitialState(1000);
+  recordGatewayRequest(state, { model, input: variants[0] }, { session: "01a2d001-0000-7000-8000-000000000001" }, {}, 1000);
+  recordGatewayRequest(state, { model, input: variants[0] }, { session: "01a2d002-0000-7000-8000-000000000002" }, {}, 2000);
+  for (const s of Object.values(state.sessions)) {
+    assert.equal(s.isHandoffContinuation, true);
+    assert.equal(s.alerts.some(a => a.code === "DUPLICATE_PROMPT"), false, "续接会话不应带重复派发告警");
+  }
+});
+
+test("从本地 rollout 补齐项目目录、最初真实任务与最近指令，并清除存量误报告警", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pirten-identity-"));
+  try {
+    const id = "01a2d099-1111-7222-8333-444444444444";
+    const dayDir = path.join(tmp, "sessions", "2027", "01", "01");
+    fs.mkdirSync(dayDir, { recursive: true });
+    const nudge = "当前会话已达到建议交接条件（约 56 轮、75 次调用或 180K tokens，满足任一即可）。请在 HANDOFF.md 写入 5 节…";
+    const rows = [
+      { type: "session_meta", payload: { id, cwd: "F:\\fanqie-publisher-rust-client" } },
+      { type: "response_item", timestamp: new Date(1000).toISOString(), payload: { type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context><cwd>F:\\fanqie-publisher-rust-client</cwd></environment_context>" }] } },
+      { type: "response_item", timestamp: new Date(2000).toISOString(), payload: { type: "message", role: "user", content: [{ type: "input_text", text: "**阅读 HANDOFF.md 继续执行**" }] } },
+      { type: "response_item", timestamp: new Date(3000).toISOString(), payload: { type: "message", role: "user", content: [{ type: "input_text", text: "先修剩余两个 P0 问题并补齐回归测试" }] } },
+      { type: "response_item", timestamp: new Date(4000).toISOString(), payload: { type: "message", role: "user", content: [{ type: "input_text", text: nudge }] } },
+      { type: "response_item", timestamp: new Date(5000).toISOString(), payload: { type: "message", role: "user", content: [{ type: "input_text", text: "启动 Chromium/Edge 跑完那 6 项本地测试" }] } }
+    ];
+    fs.writeFileSync(path.join(dayDir, `rollout-2027-01-01T10-00-00-${id}.jsonl`), rows.map(r => JSON.stringify(r)).join("\n") + "\n");
+
+    const identity = extractRolloutIdentity(rows);
+    assert.equal(identity.projectPath, "F:\\fanqie-publisher-rust-client");
+    assert.equal(identity.originPrompt, "先修剩余两个 P0 问题并补齐回归测试");
+    assert.equal(identity.lastUserPrompt, "启动 Chromium/Edge 跑完那 6 项本地测试");
+
+    const baseTime = new Date("2027-01-01T10:00:00+08:00").getTime();
+    const state = createInitialState(baseTime);
+    state.sessions[id] = {
+      id, clientSessionId: id, shortId: id.slice(-8), title: "请先阅读项目根目录的 HANDOFF.md…",
+      kind: "conversation", provider: "pirten", isHandoffContinuation: true, totalCalls: 54,
+      countSource: "request_history", userTurns: 3, conservativeRounds: 20, strictTurns: 40, inputTokens: 50000,
+      createdAt: baseTime, lastActivityAt: baseTime + 4000, alerts: [{ code: "DUPLICATE_PROMPT", level: "warn", title: "疑似重复派发相同题目" }],
+      subagents: {}
+    };
+    const changed = syncSessionIdentityFromRollouts(state, tmp, baseTime + 10000, { force: true });
+    assert.ok(changed > 0);
+    const session = state.sessions[id];
+    assert.equal(session.projectPath, "F:\\fanqie-publisher-rust-client");
+    assert.equal(session.originPrompt, "先修剩余两个 P0 问题并补齐回归测试");
+    assert.equal(session.lastUserPrompt, "启动 Chromium/Edge 跑完那 6 项本地测试");
+    assert.equal(session.alerts.some(a => a.code === "DUPLICATE_PROMPT"), false);
+    assert.equal(session.totalCalls, 54, "只补识别信息，绝不修改请求计数");
+
+    const vm = buildDashboardViewModel(state, {}, baseTime + 10000);
+    const item = vm.sessions.find(s => s.id === id);
+    assert.equal(item.projectName, "fanqie-publisher-rust-client");
+    assert.equal(item.lastUserPrompt, "启动 Chromium/Edge 跑完那 6 项本地测试");
+    assert.equal(item.status.hasRisk, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

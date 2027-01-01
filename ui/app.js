@@ -461,8 +461,40 @@
 
     const h3 = document.createElement("h3");
     h3.className = "session-title";
-    h3.textContent = session.title || "未命名会话";
+    const labelsMap = userOptions.autoHandoffSessionLabels && typeof userOptions.autoHandoffSessionLabels === "object"
+      ? userOptions.autoHandoffSessionLabels : {};
+    const threadId = session.clientSessionId || session.id;
+    const alias = String(labelsMap[threadId] || labelsMap[session.id] || "").replace(/[\r\n\t]+/g, " ").trim();
+    const projectName = String(session.projectName || "").trim();
+    const lastPrompt = String(session.lastUserPrompt || "").replace(/\s+/g, " ").trim();
+    const lastProgress = String(session.lastProgress || "").replace(/\s+/g, " ").trim();
+    const originPrompt = String(session.originPrompt || "").replace(/\s+/g, " ").trim();
+    const rawTitle = String(session.title || "未命名会话").replace(/\s+/g, " ").trim();
+    const promptForTitle = lastPrompt || (lastProgress ? lastProgress.slice(0, 36) + (lastProgress.length > 36 ? "…" : "") : "") || originPrompt || rawTitle;
+    const labelOf = (s) => {
+      const a = String(labelsMap[s.clientSessionId || s.id] || "").trim();
+      const p = s.projectName ? "[" + s.projectName + "] " : "";
+      const prog = s.lastProgress ? String(s.lastProgress).slice(0, 32) : "";
+      return a || (p + (s.lastUserPrompt || prog || s.title || "未命名会话"));
+    };
+    h3.textContent = alias || ((projectName ? "[" + projectName + "] " : "") + promptForTitle);
+    h3.title = [
+      alias ? "备注名：" + alias : "",
+      session.projectPath ? "项目目录：" + session.projectPath : "",
+      originPrompt ? "本窗最初指令：" + originPrompt : "",
+      lastPrompt ? "最近真实指令：" + lastPrompt : "",
+      lastProgress ? "当前进展：" + lastProgress : "",
+      "首句原文：" + rawTitle
+    ].filter(Boolean).join("\n");
     titleWrap.appendChild(h3);
+
+    if (projectName) {
+      const projPill = document.createElement("span");
+      projPill.className = "readonly-tag session-project-tag";
+      projPill.textContent = projectName;
+      if (session.projectPath) projPill.title = session.projectPath;
+      titleWrap.appendChild(projPill);
+    }
 
     const idPill = document.createElement("span");
     idPill.className = "session-id-pill";
@@ -495,6 +527,67 @@
       (session.primaryModel || opts.targetModel);
     left.appendChild(meta);
 
+    if (originPrompt || lastPrompt || lastProgress) {
+      const identityBar = document.createElement("div");
+      identityBar.className = "session-identity-bar";
+      if (lastPrompt) {
+        const lastSpan = document.createElement("span");
+        lastSpan.className = "session-identity-part last-prompt";
+        lastSpan.textContent = "最近指令：" + (lastPrompt.length > 48 ? lastPrompt.slice(0, 48) + "…" : lastPrompt);
+        lastSpan.title = lastPrompt;
+        identityBar.appendChild(lastSpan);
+      }
+      if (lastProgress) {
+        const progSpan = document.createElement("span");
+        progSpan.className = "session-identity-part last-prompt";
+        progSpan.textContent = "当前进展：" + (lastProgress.length > 64 ? lastProgress.slice(0, 64) + "…" : lastProgress);
+        progSpan.title = lastProgress;
+        identityBar.appendChild(progSpan);
+      }
+      if (originPrompt && originPrompt !== lastPrompt) {
+        const originSpan = document.createElement("span");
+        originSpan.className = "session-identity-part";
+        originSpan.textContent = "本窗任务：" + (originPrompt.length > 36 ? originPrompt.slice(0, 36) + "…" : originPrompt);
+        originSpan.title = originPrompt;
+        identityBar.appendChild(originSpan);
+      }
+      left.appendChild(identityBar);
+    }
+
+    const aliasRow = document.createElement("div");
+    aliasRow.className = "session-alias-row";
+    const aliasLabel = document.createElement("span");
+    aliasLabel.className = "session-alias-label";
+    aliasLabel.textContent = "备注名：";
+    const aliasInput = document.createElement("input");
+    aliasInput.type = "text";
+    aliasInput.className = "field-input session-alias-input";
+    aliasInput.maxLength = 40;
+    aliasInput.placeholder = "给这个窗口起个名字区分（回车保存）";
+    aliasInput.value = alias;
+    aliasInput.setAttribute("aria-label", "会话 " + (session.shortId || session.id.slice(-8)) + " 备注名");
+    aliasInput.addEventListener("keydown", function (event) {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        aliasInput.blur();
+      }
+    });
+    aliasInput.addEventListener("change", async function () {
+      const value = String(aliasInput.value || "").replace(/[\r\n\t]+/g, " ").trim().slice(0, 40);
+      if (value === alias) return;
+      const nextLabels = Object.assign({}, userOptions.autoHandoffSessionLabels || {});
+      if (value) nextLabels[threadId] = value;
+      else delete nextLabels[threadId];
+      aliasInput.disabled = true;
+      const ok = await persistOptionsAndRender({ autoHandoffSessionLabels: nextLabels });
+      aliasInput.disabled = false;
+      el("copyToast").textContent = ok ? (value ? "备注名已保存，自动交接面板同步显示。" : "已清除备注名。") : "备注名保存失败，请检查 Magpie 连接。";
+      el("copyToast").classList.remove("hidden");
+    });
+    aliasRow.appendChild(aliasLabel);
+    aliasRow.appendChild(aliasInput);
+    left.appendChild(aliasRow);
+
     const actions = document.createElement("div");
     actions.className = "session-actions";
 
@@ -522,7 +615,8 @@
       for (const parent of otherParents) {
         const option = document.createElement("option");
         option.value = parent.id;
-        option.textContent = "#" + parent.shortId + " " + parent.title;
+        const pLabel = labelOf(parent);
+        option.textContent = "#" + parent.shortId + " " + (pLabel.length > 40 ? pLabel.slice(0, 40) + "…" : pLabel);
         parentSelect.appendChild(option);
       }
       const mergeBtn = document.createElement("button");
@@ -1308,10 +1402,10 @@
         candidateRow.className = "auto-handoff-candidate-row";
         const main = document.createElement("div");
         main.className = "auto-handoff-candidate-main";
-        const alias = String(aliasMap[candidate.id] || candidate.alias || "").replace(/[\r\n\t]+/g, " ").trim();
-        const rawTitle = String(candidate.sessionTitle || "").replace(/[`*]+/g, "").replace(/\s+/g, " ").trim();
-        const genericTitle = !rawTitle || /^阅读\s*HANDOFF\.md\s*继续执行$/i.test(rawTitle) || rawTitle === "未命名会话";
-        const displayTitle = alias || (genericTitle ? "未命名会话" : (rawTitle.length > 28 ? rawTitle.slice(0, 28) + "…" : rawTitle));
+        const alias = String((candidate.threadId && aliasMap[candidate.threadId]) || aliasMap[candidate.id] || candidate.alias || "").replace(/[\r\n\t]+/g, " ").trim();
+        const rawTitle = String(candidate.lastUserPrompt || candidate.lastProgress || candidate.sessionTitle || "").replace(/[`*]+/g, "").replace(/\s+/g, " ").trim();
+        const genericTitle = !rawTitle || /阅读[^\n。]{0,20}HANDOFF\.md/i.test(rawTitle) || rawTitle === "未命名会话";
+        const displayTitle = alias || (genericTitle ? "未命名会话" : (rawTitle.length > 32 ? rawTitle.slice(0, 32) + "…" : rawTitle));
         const titleLine = document.createElement("div");
         titleLine.className = "auto-handoff-candidate-title";
         const titleName = document.createElement("strong");
@@ -1362,8 +1456,12 @@
             if (handoffActionSaving) return;
             const value = String(aliasInput.value || "").replace(/[\r\n\t]+/g, " ").trim().slice(0, 40);
             const nextLabels = Object.assign({}, userOptions.autoHandoffSessionLabels || {});
-            if (value) nextLabels[candidate.id] = value;
-            else delete nextLabels[candidate.id];
+            const labelKey = candidate.threadId || candidate.id;
+            if (value) nextLabels[labelKey] = value;
+            else {
+              delete nextLabels[labelKey];
+              delete nextLabels[candidate.id];
+            }
             handoffActionSaving = true;
             aliasInput.disabled = true;
             const ok = await persistOptionsAndRender({ autoHandoffSessionLabels: nextLabels });
@@ -1782,12 +1880,22 @@
     }
   });
 
+  function isEditingTextField() {
+    const active = document.activeElement;
+    if (!active || !active.tagName) return false;
+    if (active.tagName === "TEXTAREA") return true;
+    if (active.tagName !== "INPUT") return false;
+    return ["", "text", "search", "url"].includes(String(active.type || "").toLowerCase());
+  }
+
   UI.startSnapshotPolling(function (freshData) {
     const unchanged = rawSnapshot && freshData && rawSnapshot.generatedAt === freshData.generatedAt;
     rawSnapshot = freshData;
-    if (unchanged && currentViewModel && typeof freshData.generatedAt === "number") {
-      // 快照内容未更新时只刷新同步时间，避免每 2.5 秒重绘整个面板造成卡顿。
-      el("syncTimeLabel").textContent = "实时同步 · " + UI.formatRelativeTime(freshData.generatedAt);
+    if (unchanged || isEditingTextField()) {
+      // 快照未更新或用户正在输入备注/路径时只刷新同步时间，避免定时重绘清空输入框焦点
+      if (currentViewModel && freshData && typeof freshData.generatedAt === "number") {
+        el("syncTimeLabel").textContent = "实时同步 · " + UI.formatRelativeTime(freshData.generatedAt);
+      }
       return;
     }
     renderDashboard();
