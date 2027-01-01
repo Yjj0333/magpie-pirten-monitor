@@ -268,6 +268,20 @@ test("预演期间出现的文件在切换全自动时成为旧基线，不补�
   assert.equal(calls.length, 1);
 });
 
+test("交接说明里的 pass=false 布尔标记不会被误判为敏感凭据", async t => {
+  const f = fixture(t);
+  fs.writeFileSync(path.join(f.project, "HANDOFF.md"), HANDOFF + "预检 pass=false，隔离目录整组 audit-upload 未通过。\n");
+  const calls = [];
+  const manager = managerFor(f, calls);
+  t.after(() => manager.dispose());
+  manager.configure({ ...f.options, autoHandoffMode: "semi" }, f.state);
+  const candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "ready", JSON.stringify(candidate));
+  assert.equal(candidate.canApprove, true);
+  assert.doesNotMatch(candidate.reason, /敏感凭据/);
+  assert.equal(calls.length, 0);
+});
+
 test("敏感交接文件、缺少五节或无项目白名单均不会执行", async t => {
   const f = fixture(t);
   const calls = [];

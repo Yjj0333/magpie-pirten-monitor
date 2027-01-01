@@ -150,7 +150,11 @@ function sanitizePirtenBody(body, mode = "redacted") {
     return mark(kind);
   }
   function shouldPreserveValue(value) {
-    return !value || /^(?:\[(?:REDACTED|HIDDEN)_|\$|process\.env\.|os\.environ|<|\*+$)/.test(value) || MAGPIE_NATIVE_MARKER_ONLY.test(value);
+    if (!value) return true;
+    const trimmed = String(value).trim();
+    // Boolean/null flags such as "pass=false" or "password: null" are not secrets.
+    if (/^(?:true|false|null|undefined|none)$/i.test(trimmed)) return true;
+    return /^(?:\[(?:REDACTED|HIDDEN)_|\$|process\.env\.|os\.environ|<|\*+$)/.test(trimmed) || MAGPIE_NATIVE_MARKER_ONLY.test(trimmed);
   }
   function maskSecretValue(value, kind) {
     if (typeof value !== "string" || shouldPreserveValue(value.trim())) return value;
@@ -262,7 +266,7 @@ function sanitizePirtenBody(body, mode = "redacted") {
         return "<" + tag + attrs + ">" + maskOrPreserve(value, kind) + "</" + tag + ">";
       })
       // Generic assignments are candidates only; the callback masks them when the key is credential-like.
-      .replace(/(\b[A-Za-z_][A-Za-z0-9_.-]{0,80}["']?[ \t]*[:=][ \t]*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|(\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}|[^\s,;"'&}\]]+))/g, (match, prefix, double, single, plain) => maskAssignedValue(match, prefix, double, single, plain))
+      .replace(/(\b[A-Za-z_][A-Za-z0-9_.-]{0,80}["']?[ \t]*[:=][ \t]*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|(\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}|[^\s,;，；。、"'&}\]]+))/g, (match, prefix, double, single, plain) => maskAssignedValue(match, prefix, double, single, plain))
       // Common Chinese login/credential labels, including full-width colons.
       .replace(/((?:密码|口令|验证码|访问令牌|令牌|密钥|私钥|凭证|凭据|会话(?:ID|编号)?)["']?[ \t]*[:：=][ \t]*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;，；"'&}\]]+))/gi, (match, prefix, double, single, plain) => maskAssignedValue(match, prefix, double, single, plain))
       // .netrc / .authinfo style: a line beginning with "password" followed by whitespace.

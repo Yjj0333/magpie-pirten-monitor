@@ -29,6 +29,19 @@ test("仅对 pirten 发前脱敏：清理凭据并保持原始请求不变", () 
   assert.deepEqual(body, original);
 });
 
+test("布尔与空值标记不当作密码，真实密码仍然脱敏", () => {
+  assert.equal(previewPirtenRedaction({ input: "预检 pass=false，隔离目录整组 audit-upload 未通过。" }).total, 0);
+  assert.equal(previewPirtenRedaction({ input: "password=false\npassword: null\npin=true" }).total, 0);
+  const real = previewPirtenRedaction({ input: "password=real-secret-value\n预检 pass=false，说明。" });
+  assert.equal(real.total, 1);
+  assert.equal(real.counts.PASSWORD, 1);
+  const redacted = onProvider({ input: [{ role: "user", content: "预检 pass=false，密码=real-secret-value。" }] }, ctx());
+  const text = JSON.stringify(redacted);
+  assert.match(text, /pass=false/);
+  assert.match(text, /\[REDACTED_PASSWORD\]/);
+  assert.doesNotMatch(text, /real-secret-value/);
+});
+
 test("无敏感内容或选择关闭时原样放行", () => {
   const clean = { model: "pirten/gpt-6.3-astra", input: [{ role: "user", content: "hello" }] };
   assert.equal(onProvider(clean, ctx()), undefined);
