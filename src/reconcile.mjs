@@ -8,7 +8,7 @@ import {
   buildPromptFingerprint
 } from "./analyzer.mjs";
 
-function findRollout(session, codexHome) {
+export function findRollout(session, codexHome) {
   const days = new Set();
   for (const timestamp of [session.createdAt, session.lastActivityAt]) {
     const date = new Date(timestamp);

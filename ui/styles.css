@@ -1296,6 +1296,77 @@ body {
   pointer-events: none;
 }
 
+/* 三档自动交接：折叠状态栏 + 单一模式入口 */
+.auto-handoff-panel {
+  margin-top: 10px;
+  border: 1px solid var(--border-line);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+.auto-handoff-summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 14px;
+  cursor: pointer;
+  list-style-position: inside;
+}
+.auto-handoff-title { font-size: 14px; font-weight: 700; color: var(--ink-primary); }
+.auto-handoff-summary-text { flex: 1; min-width: 0; font-size: 12.5px; color: var(--ink-secondary); }
+.auto-handoff-summary-tag {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font: 600 10px/1.5 var(--font-mono);
+  letter-spacing: .04em;
+}
+.auto-handoff-summary-tag[data-mode="semi"] { color: var(--amber-ink); background: var(--amber-bg); }
+.auto-handoff-summary-tag[data-mode="auto"] { color: var(--red-ink); background: var(--red-bg); }
+.auto-handoff-body { padding: 0 14px 13px; border-top: 1px solid var(--border-line); }
+.auto-handoff-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 12px; }
+.auto-handoff-modes { display: inline-flex; padding: 3px; gap: 3px; border-radius: 7px; background: var(--bg-subtle); }
+.handoff-mode-btn {
+  border: 0;
+  border-radius: 5px;
+  padding: 6px 13px;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.handoff-mode-btn[aria-pressed="true"] { background: var(--bg-surface); color: var(--ink-primary); box-shadow: 0 1px 3px rgba(0,0,0,.1); font-weight: 700; }
+.handoff-mode-btn.needs-confirm { background: var(--amber-bg); color: var(--amber-ink); }
+.auto-handoff-help { margin: 9px 0; color: var(--ink-secondary); font-size: 12.5px; line-height: 1.6; }
+.auto-handoff-deps { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 9px; }
+.handoff-dep { padding: 3px 8px; border-radius: 5px; background: var(--bg-subtle); color: var(--ink-secondary); font-size: 11.5px; }
+.handoff-dep.ok { color: var(--green-ink); background: var(--green-bg); }
+.handoff-dep.missing { color: var(--red-ink); background: var(--red-bg); }
+.auto-handoff-project-list { display: grid; gap: 7px; }
+.auto-handoff-project {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 11px;
+  border: 1px solid var(--border-line);
+  border-radius: 6px;
+  background: var(--bg-canvas);
+}
+.auto-handoff-project-name { font-size: 12.5px; font-weight: 700; color: var(--ink-primary); overflow-wrap: anywhere; }
+.auto-handoff-project-meta { margin-top: 3px; color: var(--ink-secondary); font-size: 11.5px; line-height: 1.5; }
+.auto-handoff-project-side { display: flex; align-items: center; gap: 8px; }
+.handoff-candidate-status { font-size: 12px; font-weight: 700; color: var(--ink-secondary); white-space: nowrap; }
+.handoff-candidate-status.ready { color: var(--green-ink); }
+.handoff-candidate-status.blocked, .handoff-candidate-status.failed { color: var(--red-ink); }
+.handoff-candidate-status.launched { color: var(--amber-ink); }
+.auto-handoff-last-action { margin-top: 9px; padding: 8px 10px; border-radius: 6px; background: var(--amber-bg); color: var(--amber-ink); font-size: 12px; }
+.auto-handoff-empty { padding: 9px 0; color: var(--ink-secondary); font-size: 12.5px; }
+.handoff-settings { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border-line); }
+.handoff-settings-note { grid-column: 1 / -1; margin: 0; }
+.handoff-projects-input { resize: vertical; min-height: 68px; font-family: var(--font-mono); }
+
 .hidden {
   display: none !important;
 }
@@ -1307,4 +1378,8 @@ body {
   .metrics-row {
     grid-template-columns: 1fr;
   }
+  .handoff-settings { grid-template-columns: 1fr; }
+  .auto-handoff-project { grid-template-columns: 1fr; }
+  .auto-handoff-project-side { justify-content: space-between; }
+  .auto-handoff-toolbar { align-items: flex-start; flex-direction: column; }
 }

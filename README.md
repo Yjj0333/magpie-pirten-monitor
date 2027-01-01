@@ -19,20 +19,21 @@ Pirten 开发者计划的 Magpie 本地监控插件，适用于 Codex CLI / Desk
 - 可选「发前敏感凭据脱敏」：在请求发往所选供应商前，只对其请求副本清理常见 API Key、Token、数据库密码、PEM/PGP 私钥、认证头与误复制的 `pirten_ref:` 引用（保留 Magpie 原生占位符与长整型数字）。登录与存储凭据也在同一套规则内：识别 `snake_case`、`kebab-case`、驼峰及常见中文密码/令牌键名，覆盖 Cookie / Set-Cookie、Session、PIN / 常见验证码字段、`curl -u/--user`、HTTP(S)/Git 等 URL 内嵌密码、浏览器 localStorage / sessionStorage 调用、Cookie 导出与密码库 `{name,value}` / `{key,value}` 记录、按表头识别的密码 CSV 导出，以及 `.env`、`.netrc`、`.npmrc`、Docker/Kubernetes、AWS、服务账号嵌套 JSON 和简单 XML 中的敏感值。用户名、账号名、邮箱、URL 和普通非敏感设置保留，便于面板核对。默认只匹配 `pirten` 供应商（不随 `providerId` 设置变动）；面板会通过 Magpie 的 `providers:list` 权限读取供应商列表，你可以逐个勾选要对哪些供应商脱敏（`redactProviders`，可多选，也可全部取消）。供应商多选列表只保留在主面板「发前脱敏状态」条内（「脱敏供应商」一行），勾选自动保存；设置抽屉仅保留脱敏总开关，不再重复显示同一组供应商列表。未勾选的供应商请求原样透传。不折叠历史、不改写会话 ID / 请求头、不注入提醒；`/compact` 与含 `compaction` 项的请求原样透传；**不设置也不修改 `max_output_tokens`**。
 - 仪表盘「发前脱敏状态」条：显示当前脱敏开关状态、脱敏针对的供应商、最近一次请求（标注来自哪个供应商）是否命中脱敏及命中分类/处数，以及累计与今日的检查次数、脱敏次数；同一状态条内还有一行「脱敏供应商」复选框和「重新读取供应商」按钮。「阈值与提醒设置」抽屉位于顶栏正下方，点击按钮即可在当前视口内展开（不会藏在请求面板下方）。脱敏预演在钩子侧用与中间件同一套规则计算（只统计，不修改请求）。
 - 「脱敏差异对比」面板：**只列出命中脱敏的请求**（未发现敏感凭据的请求只更新状态条统计，不占用历史额度）。默认采用紧凑差异模式：只显示有变化的段落及脱敏点附近上下文，未变化的 system / developer / 工具内容全部隐藏并显示隐藏数量，不再用整页重复内容和内部滚动条淹没红标；左右分别为「原始请求（敏感值已隐藏）」与「脱敏后（实际发出）」，占位符以红底标出。每条可「展开完整段落」，顶部「查看完整请求」可切回逐段完整模式，完整模式仍支持全部展开 / 收起。右上角下拉条可在最近 15 条命中请求之间切换。快照始终保存完整文本、不截断条目；共享去重字符串池总字符预算 90 万，超出时丢弃最旧请求并始终保留最新一条。预览只存在覆盖写的 `ui/live-state.js`，**不写入 `data/state.json`**，关闭脱敏或未勾选供应商时不生成，重启后清空；两份视图都不含明文凭据。
+- 「自动交接」折叠状态栏：提供**仅预演 / 半自动 / 全自动**三档，默认仅预演。只监听用户明确填写的项目绝对路径白名单，复用 56 条目 / 67 次调用等本地交接预警和五小节 HANDOFF 体系；自动发现 PATH、Codex Desktop 及 `.codex` 内的原生 CLI，经 Windows Terminal **新标签页**启动，不模拟当前终端按键，也不改写请求或会话 ID。详见下方「三档自动交接」。
 
 ## 安装
 
 要求 [Magpie](https://usemagpie.ai) `>= 0.1.1273`，推荐 `0.1.3086+`。
 
 ```powershell
-git clone https://github.com/Noah3021/magpie-pirten-monitor.git
+git clone https://github.com/Yjj0333/magpie-pirten-monitor.git
 magpie plugin add ./magpie-pirten-monitor
 ```
 
 也可直接安装仓库：
 
 ```powershell
-magpie plugin add github:Noah3021/magpie-pirten-monitor
+magpie plugin add github:Yjj0333/magpie-pirten-monitor
 ```
 
 安装后在侧边栏打开“Pirten 监控台”，或进入 Pirten 供应商详情查看摘要。
@@ -54,10 +55,26 @@ magpie plugin add github:Noah3021/magpie-pirten-monitor
 | `desktopNotifications` | `true` | 系统桌面提醒（Windows 原生 Toast，失败回退托盘气泡） |
 | `notificationSound` | `true` | 提醒时同时播放系统提示音两声；提示音先于弹窗播放，弹窗被系统「专注助手 / 勿扰」拦截时也能听到 |
 | `autoMergeSubagents` | `true` | 根据明确父会话 ID 自动归并 |
+| `autoHandoffMode` | `preview` | `preview` 仅预演、`semi` 半自动、`auto` 全自动；非法值回退到仅预演。主面板只有这一组三档控件，切换自动保存，全自动需二次点击确认 |
+| `autoHandoffProjects` | `[]` | 允许扫描 `HANDOFF.md` 的项目绝对路径白名单数组；设置抽屉中每行一个，留空表示不监听任何项目 |
+| `autoHandoffCodexPath` | 空 | 可选原生 `codex.exe` 绝对路径；留空依次检查显式配置、环境/PATH、`.codex` 副本和 Codex Desktop 常见路径 |
+| `autoHandoffApproveId` | 空 | 半自动一次性候选确认 ID，由面板二次确认后写入并被后端消费；不建议手工填写 |
 | `pirtenRedactionEnabled` | `true` | 发前请求副本敏感凭据脱敏总开关；面板勾选后自动保存，无需再点保存 |
 | `redactProviders` | `["pirten"]` | 要对哪些供应商做发前脱敏（供应商 id 数组）。主面板「发前脱敏状态」条的唯一「脱敏供应商」多选列表通过 `providers:list` 权限读取 Magpie 供应商列表并自动保存；设置抽屉只保留总开关。留空数组表示不脱敏任何供应商 |
 
 用户消息数量无法证明交流有效性。应在同一会话内完成实际开发和验证，并给出真实的测试或验收反馈。
+
+## 三档自动交接
+
+1. 在主面板展开「自动交接」，点击「项目与 CLI 设置」。每行填写一个需要监听的项目**绝对路径**；白名单为空时不会读取任何项目的 `HANDOFF.md`。Codex CLI 路径通常留空即可，自动发现覆盖 PATH、`.codex/.sandbox-bin`、`.codex/plugins/.plugin-appserver` 和 Codex Desktop 常见安装目录。
+2. 在原项目按工具条指令写好五小节 `HANDOFF.md`。候选必须匹配同项目、无待响应请求、属于监控范围的 Codex 会话，并达到本地 56 条目 / 67 次调用等交接预警线；同项目多个近期会话无法区分时会阻止执行。
+3. 选择模式：
+   - **仅预演（默认）**：只显示 CLI、Windows Terminal、候选文件、原会话和权限检查结果，绝不启动进程。
+   - **半自动**：已有或新出现的合格候选都可手动交接。点击「打开新标签页」后还需在 6 秒内再次点击确认；每个旧会话最多请求启动一次，不自动重试。
+   - **全自动**：需要二次点击确认开启。开启时建立文件基线，只处理此后新写入或内容发生变化的合格候选；启用前的旧文件不补跑，每个旧会话最多一次。
+4. 启动命令使用参数数组和 `shell: false` 调用 `wt.exe -w 0 new-tab`，在原项目目录启动原生 `codex.exe`，续接首句为「阅读 HANDOFF.md 继续执行」。继承原会话的模型、工作目录、推理强度、沙箱与审批策略；支持的沙箱为 `read-only` / `workspace-write` / `danger-full-access`，审批为 `never` / `on-request`，无法确认时阻止执行。
+
+`data/auto-handoff-locks.json` 只保存原会话、候选哈希、状态和时间，用于防重复；快照只含项目路径、依赖诊断、会话短标识与权限摘要，不保存 HANDOFF 正文。交接文件还会复用敏感凭据规则做拦截，疑似含密钥时不启动。**「已请求打开」只表示已请求 Windows Terminal 打开新标签页，仍需用户核对新标签页是否出现、是否读取 HANDOFF 及任务是否真正续跑。**
 
 ## 本地数据
 
@@ -97,7 +114,7 @@ node scripts/repair-provider-scope.mjs pirten
 npm test
 ```
 
-测试覆盖计数、后台任务分区、明确父子关联、响应绑定、交接预警、历史校正、持久化和前端投影。钩子测试使用临时目录，不写入正在使用的统计文件。
+测试覆盖计数、后台任务分区、明确父子关联、响应绑定、交接预警、历史校正、持久化和前端投影。自动交接专项测试使用临时目录、合成 Codex rollout 与内存假执行器，覆盖预演零执行、半自动一次性确认、全自动新文件基线、同会话防重复、敏感文件拦截、权限参数继承和 options 快照；**不会打开真实 Windows Terminal，也不会发送真实续接消息**。钩子测试使用临时目录，不写入正在使用的统计文件。
 
 ## 局限
 
@@ -105,6 +122,7 @@ npm test
 - 后台记忆按已知任务特征识别。隐藏卡片或归并本地统计不改变已经发送到上游的 session ID。
 - 没有匹配客户端记录的旧计数显示为待校正，后续完整请求可以重新校准；无法恢复未保存的原始对话。
 - 待响应数量表示尚未收到完成回调的请求，不代表客户端当前仍在执行。
+- 自动交接只支持 Windows Terminal 新标签页，不操作当前 Codex 标签页；插件无法仅凭进程启动证明新会话已读取文件或续跑成功，因此始终显示「待核对」。
 - 脱敏基于明确的凭据键名、头部、存储结构和常见 Token 格式，不是通用个人信息识别器，也无法解析浏览器 SQLite 等任意二进制密码库。没有可识别键名或格式的自定义密文不保证命中；不要把插件当作公开分享敏感数据前的唯一审计手段。
 
 ## License

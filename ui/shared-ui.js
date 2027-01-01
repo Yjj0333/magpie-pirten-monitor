@@ -47,6 +47,10 @@
     desktopNotifications: true,
     notificationSound: true,
     autoMergeSubagents: true,
+    autoHandoffMode: "preview",
+    autoHandoffProjects: [],
+    autoHandoffCodexPath: "",
+    autoHandoffApproveId: "",
     pirtenRedactionEnabled: true,
     redactProviders: ["pirten"],
     archivedSessions: [],
@@ -97,6 +101,13 @@
     opts.providerId = String(opts.providerId || "pirten").trim().toLowerCase() || "pirten";
     opts.monitorProviders = normalizeMonitorList(opts.monitorProviders, opts.providerId);
     opts.redactProviders = normalizeRedactList(opts.redactProviders);
+    const handoffMode = String(opts.autoHandoffMode || "preview").trim().toLowerCase();
+    opts.autoHandoffMode = ["preview", "semi", "auto"].includes(handoffMode) ? handoffMode : "preview";
+    const handoffProjects = Array.isArray(opts.autoHandoffProjects) ? opts.autoHandoffProjects :
+      typeof opts.autoHandoffProjects === "string" ? opts.autoHandoffProjects.split(/\r?\n/) : [];
+    opts.autoHandoffProjects = handoffProjects.map(item => String(item).trim()).filter(Boolean).slice(0, 16);
+    opts.autoHandoffCodexPath = typeof opts.autoHandoffCodexPath === "string" ? opts.autoHandoffCodexPath.trim() : "";
+    opts.autoHandoffApproveId = typeof opts.autoHandoffApproveId === "string" ? opts.autoHandoffApproveId.trim() : "";
     opts.maxCalls = Math.min(opts.maxCalls, 95);
     opts.warnCalls = Math.min(opts.warnCalls, opts.maxCalls);
     opts.dangerCalls = Math.min(opts.maxCalls, Math.max(opts.dangerCalls, opts.warnCalls));
@@ -311,6 +322,11 @@ function evaluateSessionStatus(session, options = {}, now = Date.now()) {
       generatedAt: rawVm && rawVm.generatedAt || now,
       options: opts,
       redaction: redaction,
+      autoHandoff: Object.assign({
+        mode: opts.autoHandoffMode,
+        dependencies: { codexFound: false, terminalFound: false, codexPath: "", terminalPath: "" },
+        projects: [], lastAction: null, locksCorrupt: false
+      }, rawVm && rawVm.autoHandoff || {}, { mode: opts.autoHandoffMode }),
       lastRequest: resolvedLastRequest,
       recentRequests: recentRequests,
       sessions: sourceList,

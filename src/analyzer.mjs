@@ -35,6 +35,10 @@ export const DEFAULT_OPTIONS = Object.freeze({
   desktopNotifications: true,
   notificationSound: true,
   autoMergeSubagents: true,
+  autoHandoffMode: "preview",
+  autoHandoffProjects: [],
+  autoHandoffCodexPath: "",
+  autoHandoffApproveId: "",
   pirtenRedactionEnabled: true,
   redactProviders: ["pirten"]
 });
@@ -59,6 +63,10 @@ export function normalizeOptions(raw = {}) {
     const parsed = Number(val);
     return Number.isFinite(parsed) && parsed >= min ? parsed : fallback;
   };
+  const autoHandoffMode = String(raw.autoHandoffMode || "preview").trim().toLowerCase();
+  const autoHandoffProjects = Array.isArray(raw.autoHandoffProjects)
+    ? raw.autoHandoffProjects
+    : typeof raw.autoHandoffProjects === "string" ? raw.autoHandoffProjects.split(/\r?\n/) : [];
   const opts = {
     providerId: String(raw.providerId ?? DEFAULT_OPTIONS.providerId).trim().toLowerCase() || "pirten",
     monitorProviders: normalizeMonitorProviders(raw.monitorProviders, raw.providerId ?? DEFAULT_OPTIONS.providerId),
@@ -78,6 +86,10 @@ export function normalizeOptions(raw = {}) {
     desktopNotifications: raw.desktopNotifications !== false,
     notificationSound: raw.notificationSound !== false,
     autoMergeSubagents: raw.autoMergeSubagents !== false,
+    autoHandoffMode: ["preview", "semi", "auto"].includes(autoHandoffMode) ? autoHandoffMode : "preview",
+    autoHandoffProjects: autoHandoffProjects.map(item => String(item).trim()).filter(Boolean).slice(0, 16),
+    autoHandoffCodexPath: typeof raw.autoHandoffCodexPath === "string" ? raw.autoHandoffCodexPath.trim() : "",
+    autoHandoffApproveId: typeof raw.autoHandoffApproveId === "string" ? raw.autoHandoffApproveId.trim() : "",
     pirtenRedactionEnabled: raw.pirtenRedactionEnabled !== false,
     redactProviders: normalizeRedactProviders(raw.redactProviders),
     archivedSessions: Array.isArray(raw.archivedSessions) ? raw.archivedSessions.map(String) : [],
@@ -1640,6 +1652,9 @@ export function buildDashboardViewModel(state, rawOptions = {}, now = Date.now()
       desktopNotifications: opts.desktopNotifications,
       notificationSound: opts.notificationSound,
       autoMergeSubagents: opts.autoMergeSubagents,
+      autoHandoffMode: opts.autoHandoffMode,
+      autoHandoffProjects: opts.autoHandoffProjects.slice(),
+      autoHandoffCodexPath: opts.autoHandoffCodexPath,
       pirtenRedactionEnabled: opts.pirtenRedactionEnabled,
       redactProviders: opts.redactProviders.slice()
     },

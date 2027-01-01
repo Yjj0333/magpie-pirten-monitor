@@ -21,6 +21,10 @@
   // 哪些条目被用户展开过（key = requestId|index），跨轮询保留
   const expandedRequestItems = new Set();
   let currentRequestItemNodes = [];
+  let pendingHandoffConfirmation = "";
+  let handoffConfirmationTimer = null;
+  let handoffActionSaving = false;
+  let handoffLocalNotice = "";
 
   function el(id) {
     return document.getElementById(id);
@@ -53,8 +57,10 @@
     renderDashboard();
     try {
       await UI.savePluginOptions(userOptions);
+      return true;
     } catch {
       // ignore offline preview error
+      return false;
     }
   }
 
@@ -369,6 +375,14 @@
     const soundBox = el("optNotificationSound");
     if (soundBox) soundBox.checked = opts.notificationSound !== false;
     el("optAutoMergeSubagents").checked = opts.autoMergeSubagents !== false;
+    const handoffProjectsInput = el("optAutoHandoffProjects");
+    const handoffCodexInput = el("optAutoHandoffCodexPath");
+    if (handoffProjectsInput && document.activeElement !== handoffProjectsInput) {
+      handoffProjectsInput.value = (opts.autoHandoffProjects || []).join("\n");
+    }
+    if (handoffCodexInput && document.activeElement !== handoffCodexInput) {
+      handoffCodexInput.value = opts.autoHandoffCodexPath || "";
+    }
     el("optPirtenRedaction").checked = opts.pirtenRedactionEnabled !== false;
     renderRedactProviderList(opts.redactProviders);
     setRedactProviderInputsDisabled(opts.pirtenRedactionEnabled === false);
@@ -1188,6 +1202,199 @@
     }
   }
 
+  function clearHandoffConfirmation() {
+    pendingHandoffConfirmation = "";
+    if (handoffConfirmationTimer) clearTimeout(handoffConfirmationTimer);
+    handoffConfirmationTimer = null;
+  }
+
+  function requireSecondHandoffClick(key) {
+    if (pendingHandoffConfirmation === key) {
+      clearHandoffConfirmation();
+      return true;
+    }
+    clearHandoffConfirmation();
+    pendingHandoffConfirmation = key;
+    handoffConfirmationTimer = setTimeout(function () {
+      pendingHandoffConfirmation = "";
+      handoffConfirmationTimer = null;
+      if (currentViewModel) renderAutoHandoff(currentViewModel);
+    }, 6000);
+    return false;
+  }
+
+  function autoHandoffSettingsPatch() {
+    const projects = (el("optAutoHandoffProjects").value || "").split(/\r?\n/)
+      .map(function (item) { return item.trim(); }).filter(Boolean).slice(0, 16);
+    return {
+      autoHandoffProjects: projects,
+      autoHandoffCodexPath: (el("optAutoHandoffCodexPath").value || "").trim()
+    };
+  }
+
+  function renderAutoHandoff(vm) {
+    if (!el("autoHandoffPanel")) return;
+    const handoff = vm.autoHandoff || {};
+    const mode = vm.options.autoHandoffMode || "preview";
+    const modeLabels = { preview: "仅预演", semi: "半自动", auto: "全自动" };
+    const projects = Array.isArray(handoff.projects) ? handoff.projects : [];
+    const readyCount = projects.filter(function (p) { return p.candidate && p.candidate.status === "ready"; }).length;
+    el("autoHandoffSummary").textContent = projects.length === 0
+      ? modeLabels[mode] + " · 未配置项目白名单"
+      : modeLabels[mode] + " · " + readyCount + " 个可交接候选 / " + projects.length + " 个白名单项目";
+    const summaryTag = el("autoHandoffSummaryTag");
+    summaryTag.textContent = mode.toUpperCase();
+    summaryTag.setAttribute("data-mode", mode);
+
+    el("autoHandoffModes").querySelectorAll("[data-handoff-mode]").forEach(function (button) {
+      const buttonMode = button.getAttribute("data-handoff-mode");
+      const selected = buttonMode === mode;
+      button.setAttribute("aria-pressed", selected ? "true" : "false");
+      button.disabled = handoffActionSaving;
+      const confirming = pendingHandoffConfirmation === "mode:auto" && buttonMode === "auto";
+      button.classList.toggle("needs-confirm", confirming);
+      button.textContent = confirming ? "确认全自动" : modeLabels[buttonMode];
+    });
+    const help = {
+      preview: "只检查和展示计划，绝不启动新会话。已有 HANDOFF 也只用于预演或半自动确认。",
+      semi: "识别候选后，每个候选都需要二次点击确认；同一旧会话最多请求打开一次。",
+      auto: "仅处理启用后新写入或内容发生变化的合格 HANDOFF；不会补跑旧文件，同一旧会话最多一次。"
+    };
+    el("autoHandoffModeHelp").textContent = pendingHandoffConfirmation === "mode:auto"
+      ? "再次点击“确认全自动”才会保存。执行前仍会校验项目、会话、五小节、敏感凭据和原会话权限。"
+      : help[mode];
+
+    const deps = handoff.dependencies || {};
+    const depsBox = el("autoHandoffDeps");
+    depsBox.textContent = "";
+    [
+      { ok: deps.codexFound, text: deps.codexFound ? "Codex CLI 已找到" : "未找到 Codex CLI", path: deps.codexPath },
+      { ok: deps.terminalFound, text: deps.terminalFound ? "Windows Terminal 已找到" : "未找到 Windows Terminal", path: deps.terminalPath },
+      { ok: true, text: "仅限 Pirten 预警会话" },
+      { ok: !handoff.locksCorrupt, text: handoff.locksCorrupt ? "防重复锁文件异常，已阻止执行" : "同会话防重复锁已启用" }
+    ].forEach(function (item) {
+      const chip = document.createElement("span");
+      chip.className = "handoff-dep " + (item.ok ? "ok" : "missing");
+      chip.textContent = item.text;
+      if (item.path) chip.title = item.path;
+      depsBox.appendChild(chip);
+    });
+
+    const list = el("autoHandoffProjects");
+    list.textContent = "";
+    if (projects.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "auto-handoff-empty";
+      empty.textContent = "尚未监听项目。点击“项目与 CLI 设置”，每行填写一个项目绝对路径；留空时不会扫描任何 HANDOFF。";
+      list.appendChild(empty);
+    }
+    const statusLabels = { none: "等待文件", waiting: "未达预警", ready: "可以交接", starting: "正在请求打开", launching: "正在请求打开", launched: "已请求打开", failed: "启动失败", blocked: "已阻止" };
+    for (const project of projects) {
+      const candidate = project.candidate;
+      const row = document.createElement("div");
+      row.className = "auto-handoff-project";
+      const main = document.createElement("div");
+      const name = document.createElement("div");
+      name.className = "auto-handoff-project-name";
+      name.textContent = project.project;
+      name.title = project.project;
+      main.appendChild(name);
+      const meta = document.createElement("div");
+      meta.className = "auto-handoff-project-meta";
+      const bits = [];
+      if (!candidate) bits.push("暂无候选");
+      if (candidate && candidate.sessionShortId) bits.push("原会话 #" + candidate.sessionShortId);
+      if (candidate && candidate.profile) bits.push(candidate.profile.sandbox + " / " + candidate.profile.approval);
+      bits.push(candidate && candidate.reason ? candidate.reason : project.lastError || "检查项目 HANDOFF.md 与监控预警中");
+      meta.textContent = bits.join(" · ");
+      main.appendChild(meta);
+      row.appendChild(main);
+      const side = document.createElement("div");
+      side.className = "auto-handoff-project-side";
+      const status = document.createElement("span");
+      const statusName = candidate ? candidate.status : "none";
+      status.className = "handoff-candidate-status " + statusName;
+      status.textContent = statusLabels[statusName] || statusName;
+      side.appendChild(status);
+      if (candidate && candidate.canApprove && mode === "semi" && candidate.status === "ready") {
+        const approve = document.createElement("button");
+        approve.type = "button";
+        approve.className = "btn btn-small btn-primary";
+        approve.setAttribute("data-approve-handoff", candidate.id);
+        const confirming = pendingHandoffConfirmation === "approve:" + candidate.id;
+        approve.textContent = confirming ? "再次确认打开" : "打开新标签页";
+        approve.disabled = handoffActionSaving;
+        side.appendChild(approve);
+      }
+      row.appendChild(side);
+      list.appendChild(row);
+    }
+
+    const notices = [];
+    if (handoffLocalNotice) notices.push(handoffLocalNotice);
+    if (handoff.lastAction && handoff.lastAction.message) notices.push(handoff.lastAction.message);
+    const actionBox = el("autoHandoffLastAction");
+    actionBox.textContent = notices.join(" ");
+    actionBox.classList.toggle("hidden", notices.length === 0);
+
+    // 后端已消费一次性确认；终态后清掉面板里的批准 ID，避免配置中长期残留。
+    if (userOptions.autoHandoffApproveId && !handoffActionSaving) {
+      const rawApproval = String(userOptions.autoHandoffApproveId);
+      const sep = rawApproval.indexOf(":");
+      const approvalRun = sep > 0 ? rawApproval.slice(0, sep) : "";
+      const approvalCandidate = sep > 0 ? rawApproval.slice(sep + 1) : "";
+      const staleRun = approvalRun !== String(handoff.runId || "");
+      const approved = projects.map(function (p) { return p.candidate; }).find(function (c) {
+        return c && c.id === approvalCandidate && (c.status === "launched" || c.status === "failed");
+      });
+      if (staleRun || approved) {
+        userOptions = Object.assign({}, userOptions, { autoHandoffApproveId: "" });
+        Promise.resolve(UI.savePluginOptions(userOptions)).catch(function () {});
+      }
+    }
+  }
+
+  async function setAutoHandoffMode(mode) {
+    if (!['preview', 'semi', 'auto'].includes(mode) || handoffActionSaving) return;
+    if (mode === "auto" && (currentViewModel && currentViewModel.options.autoHandoffMode) !== "auto") {
+      if (!requireSecondHandoffClick("mode:auto")) {
+        handoffLocalNotice = "请再次点击“确认全自动”；6 秒内未确认则取消。";
+        renderAutoHandoff(currentViewModel);
+        return;
+      }
+    } else {
+      clearHandoffConfirmation();
+    }
+    handoffActionSaving = true;
+    handoffLocalNotice = "";
+    renderAutoHandoff(currentViewModel);
+    const ok = await persistOptionsAndRender({ autoHandoffMode: mode, autoHandoffApproveId: "" });
+    handoffActionSaving = false;
+    handoffLocalNotice = ok
+      ? (mode === "auto" ? "全自动已保存：只响应此后新变化的合格 HANDOFF，不补跑旧文件。" : mode === "semi" ? "半自动已保存：仍需逐个候选二次确认。" : "已回到仅预演：不会启动新会话。")
+      : "模式保存失败，未提交新的执行配置。";
+    renderAutoHandoff(currentViewModel);
+  }
+
+  async function approveAutoHandoff(candidateId) {
+    if (handoffActionSaving || !currentViewModel) return;
+    const candidate = (currentViewModel.autoHandoff.projects || []).map(function (p) { return p.candidate; })
+      .find(function (c) { return c && c.id === candidateId && c.canApprove && c.status === "ready"; });
+    if (!candidate) return;
+    if (!requireSecondHandoffClick("approve:" + candidateId)) {
+      handoffLocalNotice = "请再次点击“再次确认打开”；只会请求打开一次，6 秒内未确认则取消。";
+      renderAutoHandoff(currentViewModel);
+      return;
+    }
+    handoffActionSaving = true;
+    handoffLocalNotice = "";
+    renderAutoHandoff(currentViewModel);
+    const ok = await persistOptionsAndRender({ autoHandoffMode: "semi", autoHandoffApproveId: String((currentViewModel.autoHandoff || {}).runId || "") + ":" + candidateId });
+    handoffActionSaving = false;
+    handoffLocalNotice = ok ? "一次性确认已提交，等待本机返回打开状态；这不表示任务已经续跑成功。" : "确认保存失败，未提交执行请求。";
+    renderAutoHandoff(currentViewModel);
+  }
+
   function renderDashboard() {
     const vm = UI.projectViewModelWithOptions(rawSnapshot, userOptions);
     currentViewModel = vm;
@@ -1208,6 +1415,7 @@
 
     renderBanners(vm);
     renderRedactionStatus(vm);
+    renderAutoHandoff(vm);
     renderRequestPreview(vm);
 
     const activeContainer = el("activeSessionList");
@@ -1313,6 +1521,7 @@
     el("btnSaveSettings").addEventListener("click", async function () {
       await persistOptionsAndRender({
         ...monitorProviderSelectionPatch(),
+        ...autoHandoffSettingsPatch(),
         targetModel: el("optTargetModel").value.trim() || "gpt-6.3-astra",
         warnCalls: Number(el("optWarnCalls").value) || 67,
         warnTurns: Number(el("optWarnTurns").value) || 56,
@@ -1349,6 +1558,29 @@
       }
     }
 
+    el("autoHandoffModes").addEventListener("click", function (event) {
+      const button = event.target.closest("[data-handoff-mode]");
+      if (button) setAutoHandoffMode(button.getAttribute("data-handoff-mode"));
+    });
+    el("autoHandoffProjects").addEventListener("click", function (event) {
+      const button = event.target.closest("[data-approve-handoff]");
+      if (button) approveAutoHandoff(button.getAttribute("data-approve-handoff"));
+    });
+    el("btnAutoHandoffSettings").addEventListener("click", function () {
+      const drawer = el("settingsDrawer");
+      populateSettingsForm(UI.projectViewModelWithOptions(rawSnapshot, userOptions).options);
+      drawer.classList.remove("hidden");
+      el("optAutoHandoffProjects").focus();
+      if (typeof drawer.scrollIntoView === "function") drawer.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+    for (const inputId of ["optAutoHandoffProjects", "optAutoHandoffCodexPath"]) {
+      el(inputId).addEventListener("change", async function () {
+        const ok = await persistOptionsAndRender(autoHandoffSettingsPatch());
+        handoffLocalNotice = ok ? "自动交接项目与 CLI 配置已保存并重新检查。" : "路径配置保存失败。";
+        renderAutoHandoff(currentViewModel);
+      });
+    }
+
     el("btnResetSettings").addEventListener("click", async function () {
       const resetPatch = {
         providerId: "pirten",
@@ -1367,6 +1599,10 @@
         idleRescueMinutes: 15,
         desktopNotifications: true,
         autoMergeSubagents: true,
+        autoHandoffMode: "preview",
+        autoHandoffProjects: [],
+        autoHandoffCodexPath: "",
+        autoHandoffApproveId: "",
         pirtenRedactionEnabled: true,
         redactProviders: ["pirten"]
       };

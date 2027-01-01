@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Pirten 开发者计划监控台</title>
-    <link rel="stylesheet" href="./styles.css?v=20270101f" />
+    <link rel="stylesheet" href="./styles.css?v=20270101g" />
   </head>
   <body>
     <main class="page-shell">
@@ -62,6 +62,17 @@
             <span class="field-label">未达本地计数条件的闲置提醒（分钟）</span>
             <input type="number" id="optIdleRescueMinutes" class="field-input" min="1" max="240" />
           </label>
+        </div>
+        <div class="handoff-settings" aria-label="自动交接项目配置">
+          <label class="field-group">
+            <span class="field-label">自动交接项目白名单（每行一个绝对路径，留空则不监听）</span>
+            <textarea id="optAutoHandoffProjects" class="field-input handoff-projects-input" rows="3" placeholder="D:\Projects\my-project"></textarea>
+          </label>
+          <label class="field-group">
+            <span class="field-label">Codex CLI 路径（可留空，自动识别 PATH、桌面版及 .codex 副本）</span>
+            <input type="text" id="optAutoHandoffCodexPath" class="field-input" placeholder="自动识别 codex.exe" />
+          </label>
+          <p class="session-meta handoff-settings-note">路径修改后自动保存。执行只发生在本机 Windows Terminal 新标签页；不改写请求体、会话 ID 或请求头。</p>
         </div>
         <div class="checkbox-row">
           <label>
@@ -144,6 +155,28 @@
         </div>
       </section>
 
+      <details class="auto-handoff-panel" id="autoHandoffPanel">
+        <summary class="auto-handoff-summary">
+          <span class="auto-handoff-title">自动交接</span>
+          <span class="auto-handoff-summary-text" id="autoHandoffSummary">仅预演 · 读取本机依赖与项目状态中…</span>
+          <span class="auto-handoff-summary-tag" id="autoHandoffSummaryTag">PREVIEW</span>
+        </summary>
+        <div class="auto-handoff-body">
+          <div class="auto-handoff-toolbar">
+            <div class="auto-handoff-modes" id="autoHandoffModes" role="group" aria-label="自动交接模式">
+              <button type="button" class="handoff-mode-btn" data-handoff-mode="preview" aria-pressed="true">仅预演</button>
+              <button type="button" class="handoff-mode-btn" data-handoff-mode="semi" aria-pressed="false">半自动</button>
+              <button type="button" class="handoff-mode-btn" data-handoff-mode="auto" aria-pressed="false">全自动</button>
+            </div>
+            <button type="button" class="btn btn-small" id="btnAutoHandoffSettings">项目与 CLI 设置</button>
+          </div>
+          <p class="auto-handoff-help" id="autoHandoffModeHelp">只检查和展示计划，绝不启动新会话。</p>
+          <div class="auto-handoff-deps" id="autoHandoffDeps"></div>
+          <div class="auto-handoff-project-list" id="autoHandoffProjects"></div>
+          <div class="auto-handoff-last-action hidden" id="autoHandoffLastAction" role="status"></div>
+        </div>
+      </details>
+
       <section class="request-panel" id="requestPanel" aria-label="请求数据对比">
         <div class="request-panel-head">
           <div class="request-panel-title-wrap">
@@ -207,7 +240,7 @@
 
     <script src="_magpie/bridge.js"></script>
     <script src="./live-state.js"></script>
-    <script src="./shared-ui.js?v=20270101f"></script>
-    <script src="./app.js?v=20270101f"></script>
+    <script src="./shared-ui.js?v=20270101g"></script>
+    <script src="./app.js?v=20270101g"></script>
   </body>
 </html>

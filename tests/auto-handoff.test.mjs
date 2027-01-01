@@ -1,0 +1,259 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  createInitialState, recordGatewayRequest, recordGatewayResponse, normalizeOptions
+} from "../src/analyzer.mjs";
+import {
+  createAutoHandoffManager, findCodexExecutable, buildWindowsTerminalHandoffCommand,
+  normalizeAutoHandoffMode, HANDOFF_RESUME_MESSAGE
+} from "../src/auto-handoff.mjs";
+import { createPirtenHooksRuntime } from "../pirten.hooks.mjs";
+
+const HANDOFF = `# 当前总目标与验收标准\n完成交接测试。\n# 已完成改动清单\n已修改测试文件。\n# 已运行验证与真实结果\n测试通过。\n# 未完成事项与下一步第一条指令\n继续下一步。\n# 关键约束与已排雷结论\n不得执行真实终端。\n`;
+
+function fixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pirten-auto-handoff-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const project = path.join(root, "project");
+  const home = path.join(root, "home");
+  const codexHome = path.join(home, ".codex");
+  const localAppData = path.join(root, "Local");
+  const bin = path.join(root, "bin");
+  const codexPath = path.join(bin, "codex.exe");
+  const wtPath = path.join(localAppData, "Microsoft", "WindowsApps", "wt.exe");
+  fs.mkdirSync(project, { recursive: true });
+  fs.mkdirSync(bin, { recursive: true });
+  fs.mkdirSync(path.dirname(wtPath), { recursive: true });
+  fs.writeFileSync(codexPath, "synthetic");
+  fs.writeFileSync(wtPath, "synthetic");
+  fs.writeFileSync(path.join(project, "HANDOFF.md"), HANDOFF);
+
+  const now = new Date(2027, 0, 1, 12, 0, 0).getTime();
+  const state = createInitialState(now);
+  const request = recordGatewayRequest(state,
+    { model: "pirten/gpt-6.3-astra", input: "完成自动交接隔离测试" },
+    { session: "session-1", provider: "pirten" }, {}, now);
+  recordGatewayResponse(state, { output: [{ type: "message", role: "assistant", content: "已写好交接文件" }] },
+    { session: "session-1", provider: "pirten", status: 200 }, {}, now + 1000, request.requestId);
+  const session = state.sessions["session-1"];
+  session.totalCalls = 67;
+  session.strictTurns = 56;
+  session.countSource = "client_history";
+  const day = path.join(codexHome, "sessions", "2027", "01", "01");
+  fs.mkdirSync(day, { recursive: true });
+  fs.writeFileSync(path.join(day, "rollout-test-session-1.jsonl"), [
+    JSON.stringify({ type: "session_meta", payload: { id: "session-1", cwd: project } }),
+    JSON.stringify({ type: "turn_context", payload: { cwd: project, model: "pirten/gpt-6.3-astra", sandbox_policy: { type: "workspace-write" }, approval_policy: "never", effort: "high" } })
+  ].join("\n"));
+  const options = normalizeOptions({
+    autoHandoffMode: "preview", autoHandoffProjects: [project], autoHandoffCodexPath: codexPath,
+    monitorProviders: ["pirten"], warnCalls: 67, warnTurns: 56
+  });
+  return { root, project, home, codexHome, localAppData, codexPath, wtPath, now, state, session, options };
+}
+
+function managerFor(f, calls) {
+  return createAutoHandoffManager({
+    rootDir: f.root, now: () => f.now + 5000, home: f.home, codexHome: f.codexHome,
+    env: { LOCALAPPDATA: f.localAppData, PATH: "" },
+    executor: async command => { calls.push(command); return { accepted: true }; }
+  });
+}
+
+test("自动发现覆盖 Codex 桌面版 .sandbox-bin 副本，模式始终回退到仅预演", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pirten-codex-detect-"));
+  const home = path.join(root, "home");
+  const cli = path.join(home, ".codex", ".sandbox-bin", "codex.exe");
+  fs.mkdirSync(path.dirname(cli), { recursive: true });
+  fs.writeFileSync(cli, "synthetic");
+  assert.equal(findCodexExecutable({ home, env: { PATH: "" } }), cli);
+  assert.equal(normalizeAutoHandoffMode("semi"), "semi");
+  assert.equal(normalizeAutoHandoffMode("full-send-everything"), "preview");
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("仅预演不执行；半自动确认后执行一次且重复确认不重复启动", async t => {
+  const f = fixture(t);
+  const calls = [];
+  const manager = managerFor(f, calls);
+  t.after(() => manager.dispose());
+  manager.configure(f.options, f.state);
+  await manager.drain();
+  let candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "ready");
+  assert.equal(candidate.canApprove, false);
+  assert.equal(calls.length, 0, "仅预演绝不启动进程");
+
+  manager.configure({ ...f.options, autoHandoffMode: "semi" }, f.state);
+  candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.canApprove, true);
+  const runId = manager.getView().runId;
+  assert.ok(runId);
+  manager.configure({ ...f.options, autoHandoffMode: "semi", autoHandoffApproveId: `${runId}:${candidate.id}` }, f.state);
+  await manager.drain();
+  assert.equal(calls.length, 1, JSON.stringify(manager.getView()));
+  assert.equal(manager.getView().projects[0].candidate.status, "launched");
+  manager.configure({ ...f.options, autoHandoffMode: "semi", autoHandoffApproveId: `${runId}:${candidate.id}` }, f.state);
+  await manager.drain();
+  assert.equal(calls.length, 1, JSON.stringify(manager.getView()));
+  assert.ok(fs.existsSync(path.join(f.root, "data", "auto-handoff-locks.json")));
+});
+
+test("重启后遗留的半自动确认自动失效，必须在新运行中重新确认", async t => {
+  const f = fixture(t);
+  const firstCalls = [];
+  const first = managerFor(f, firstCalls);
+  first.configure({ ...f.options, autoHandoffMode: "semi" }, f.state);
+  const candidate = first.getView().projects[0].candidate;
+  const staleApproval = `${first.getView().runId}:${candidate.id}`;
+  first.dispose();
+
+  const calls = [];
+  const second = managerFor(f, calls);
+  t.after(() => second.dispose());
+  second.configure({ ...f.options, autoHandoffMode: "semi", autoHandoffApproveId: staleApproval }, f.state);
+  await second.drain();
+  assert.equal(calls.length, 0, "旧运行确认不能触发执行");
+  assert.equal(second.getView().projects[0].candidate.status, "ready");
+  assert.notEqual(second.getView().runId, first.getView().runId);
+
+  const freshApproval = `${second.getView().runId}:${candidate.id}`;
+  second.configure({ ...f.options, autoHandoffMode: "semi", autoHandoffApproveId: freshApproval }, f.state);
+  await second.drain();
+  assert.equal(calls.length, 1, "当前运行中确认后只执行一次");
+});
+
+test("全自动不补跑启用前旧文件，只执行新内容并保留原会话权限参数", async t => {
+  const f = fixture(t);
+  const calls = [];
+  const manager = managerFor(f, calls);
+  t.after(() => manager.dispose());
+  manager.configure({ ...f.options, autoHandoffMode: "auto" }, f.state);
+  await manager.drain();
+  assert.equal(manager.getView().projects[0].candidate.isNew, false);
+  assert.equal(calls.length, 0, "旧 HANDOFF 不得自动补跑");
+
+  fs.writeFileSync(path.join(f.project, "HANDOFF.md"), HANDOFF + "新的验证记录。\n");
+  manager.tick(f.state);
+  await manager.drain();
+  assert.equal(calls.length, 1, JSON.stringify(manager.getView()));
+  const command = calls[0];
+  assert.equal(command.executable, f.wtPath);
+  assert.ok(command.args.includes(f.codexPath));
+  assert.ok(command.args.includes("workspace-write"));
+  assert.ok(command.args.includes("never"));
+  assert.ok(command.args.includes("model_reasoning_effort=high"));
+  assert.equal(command.args.at(-1), HANDOFF_RESUME_MESSAGE);
+  fs.writeFileSync(path.join(f.project, "HANDOFF.md"), HANDOFF + "第三次写入也不应重复打开。\n");
+  manager.tick(f.state);
+  await manager.drain();
+  assert.equal(calls.length, 1, "同一旧会话即使再次改写 HANDOFF 也不能重复启动");
+});
+
+test("文件不变也会随原会话达到预警而更新候选，执行前状态变化会取消", async t => {
+  const f = fixture(t);
+  f.session.totalCalls = 1;
+  f.session.strictTurns = 1;
+  const calls = [];
+  const manager = managerFor(f, calls);
+  t.after(() => manager.dispose());
+  manager.configure({ ...f.options, autoHandoffMode: "semi" }, f.state);
+  assert.equal(manager.getView().projects[0].candidate.status, "waiting");
+  f.session.totalCalls = 67;
+  f.session.strictTurns = 56;
+  manager.tick(f.state);
+  const candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "ready");
+  assert.ok(candidate.profile);
+  f.session.inFlightCount = 1;
+  manager.configure({ ...f.options, autoHandoffMode: "semi", autoHandoffApproveId: `${manager.getView().runId}:${candidate.id}` }, f.state);
+  await manager.drain();
+  assert.equal(calls.length, 0);
+  assert.equal(manager.getView().projects[0].candidate.status, "waiting");
+});
+
+test("预演期间出现的文件在切换全自动时成为旧基线，不补跑", async t => {
+  const f = fixture(t);
+  const calls = [];
+  const manager = managerFor(f, calls);
+  t.after(() => manager.dispose());
+  manager.configure(f.options, f.state);
+  fs.writeFileSync(path.join(f.project, "HANDOFF.md"), HANDOFF + "预演期间新增。\n");
+  manager.tick(f.state);
+  await manager.drain();
+  assert.equal(manager.getView().projects[0].candidate.isNew, true);
+  assert.equal(calls.length, 0);
+  manager.configure({ ...f.options, autoHandoffMode: "auto" }, f.state);
+  manager.tick(f.state);
+  await manager.drain();
+  assert.equal(calls.length, 0);
+  fs.writeFileSync(path.join(f.project, "HANDOFF.md"), HANDOFF + "全自动启用后新增。\n");
+  manager.tick(f.state);
+  await manager.drain();
+  assert.equal(calls.length, 1);
+});
+
+test("敏感交接文件、缺少五节或无项目白名单均不会执行", async t => {
+  const f = fixture(t);
+  const calls = [];
+  const manager = managerFor(f, calls);
+  t.after(() => manager.dispose());
+  manager.configure({ ...f.options, autoHandoffProjects: [], autoHandoffMode: "auto" }, f.state);
+  assert.equal(manager.getView().projects.length, 0);
+  fs.writeFileSync(path.join(f.project, "HANDOFF.md"), HANDOFF + "password=do-not-send-this\n");
+  manager.configure({ ...f.options, autoHandoffMode: "auto" }, f.state);
+  await manager.drain();
+  assert.equal(manager.getView().projects[0].candidate.status, "blocked");
+  assert.match(manager.getView().projects[0].candidate.reason, /敏感凭据/);
+  assert.equal(calls.length, 0);
+});
+
+test("命令构建拒绝缺失权限上下文，且参数不经过 shell", t => {
+  const f = fixture(t);
+  const base = { project: f.project, provider: "pirten", model: "gpt-6.3-astra", profile: {
+    model: "pirten/gpt-6.3-astra", cwd: f.project, sandbox: "workspace-write", approval: "never", effort: "high"
+  } };
+  const command = buildWindowsTerminalHandoffCommand(base, { codexPath: f.codexPath, wtPath: f.wtPath });
+  assert.equal(command.args.includes(";"), false);
+  assert.throws(() => buildWindowsTerminalHandoffCommand({ ...base, profile: { ...base.profile, approval: "unknown" } },
+    { codexPath: f.codexPath, wtPath: f.wtPath }), /unsupported-profile/);
+});
+
+test("运行时 options 通道即时写快照，持久化统计不包含 HANDOFF 正文", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pirten-handoff-runtime-"));
+  const home = path.join(root, "home");
+  const runtime = createPirtenHooksRuntime({ rootDir: root, home, clock: () => Date.now() });
+  t.after(() => {
+    runtime.dispose();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  runtime.updateOptions({ autoHandoffMode: "preview", autoHandoffProjects: [], autoHandoffCodexPath: "" });
+  const snapshotSource = fs.readFileSync(path.join(root, "ui", "live-state.js"), "utf8");
+  const snapshot = JSON.parse(snapshotSource.slice(snapshotSource.indexOf("=") + 1).split(";\n")[0]);
+  assert.equal(snapshot.autoHandoff.mode, "preview");
+  assert.deepEqual(snapshot.autoHandoff.projects, []);
+  assert.ok(snapshot.autoHandoff.dependencies);
+  const persisted = fs.readFileSync(path.join(root, "data", "state.json"), "utf8");
+  assert.equal(persisted.includes("autoHandoff"), false);
+  assert.equal(persisted.includes(HANDOFF), false);
+});
+
+test("面板仅有一组三档控件，默认预演且危险动作需要二次确认", () => {
+  const root = path.resolve(".");
+  const html = fs.readFileSync(path.join(root, "ui", "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(root, "ui", "app.js"), "utf8");
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+  assert.equal((html.match(/data-handoff-mode=/g) || []).length, 3);
+  assert.ok(html.includes("optAutoHandoffProjects"));
+  assert.ok(html.includes("optAutoHandoffCodexPath"));
+  assert.ok(app.includes("requireSecondHandoffClick"));
+  assert.ok(app.includes("autoHandoffApproveId"));
+  assert.equal(pkg.main, "./server.js");
+  assert.equal(pkg.magpie.options.autoHandoffMode, "preview");
+  assert.equal(pkg.magpie.options.warnCalls, 67);
+  assert.equal(pkg.magpie.options.warnTurns, 56);
+  assert.equal(pkg.magpie.options.maxCalls, 95);
+});

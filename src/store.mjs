@@ -164,6 +164,13 @@ export function persistStateAndSnapshot(state, options = {}, customRoot = PLUGIN
   viewModel.lastRequest = packed.requests[0] || null;
   viewModel.recentRequests = packed.requests;
   viewModel.requestStrings = packed.strings;
+  viewModel.autoHandoff = extras.autoHandoff || {
+    mode: "preview",
+    dependencies: { codexFound: false, terminalFound: false, codexPath: "", terminalPath: "" },
+    projects: [],
+    lastAction: null,
+    locksCorrupt: false
+  };
 
   // 1. 写入后端持久化状态（不包含临时 inFlightRequests 明细以减小体积）
   const persistPayload = {

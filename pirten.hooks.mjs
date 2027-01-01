@@ -20,6 +20,7 @@ import {
   persistStateAndSnapshot
 } from "./src/store.mjs";
 import { dispatchDesktopNotifications } from "./src/notifier.mjs";
+import { createAutoHandoffManager } from "./src/auto-handoff.mjs";
 
 export const REQUEST_PREVIEW_HISTORY_LIMIT = 15;
 // 这些提醒键在插件宿主每次启动后允许对「仍未归档且仍超线」的会话再提醒一次，
@@ -34,7 +35,7 @@ export function createPirtenHooksRuntime(config = {}) {
   const rearmThresholdNotifications = config.rearmThresholdNotifications !== false;
   const notifyLogFile = config.notifyLogFile === false ? "" : path.join(rootDir, "data", "notify.log");
 
-  let latestOptions = normalizeOptions(config.initialOptions || {});
+  let latestOptions = normalizeOptions(Object.assign({}, config.initialOptions || {}, { autoHandoffApproveId: "" }));
   const state = loadPersistedState(rootDir, clock());
   const ctxRequestMap = new WeakMap();
   // 最近若干次「命中脱敏」的请求可视化预览（仅存内存、只写进 ui/live-state.js 快照，不写 state.json）
@@ -42,11 +43,23 @@ export function createPirtenHooksRuntime(config = {}) {
   const recentRequestPreviews = [];
   let previewSeq = 0;
   let thresholdKeysRearmed = false;
+  const autoHandoff = config.autoHandoffManager || createAutoHandoffManager({
+    rootDir,
+    now: clock,
+    home: config.home,
+    codexHome: config.codexHome,
+    env: config.env,
+    executor: config.handoffExecutor,
+    onChange: () => {
+      try { writeSnapshot(latestOptions, clock()); } catch { /* 自动交接状态写快照失败不影响网关 */ }
+    }
+  });
 
   function writeSnapshot(opts, now) {
     return persistStateAndSnapshot(state, opts, rootDir, now, {
       lastRequest: recentRequestPreviews[0] || null,
-      recentRequests: recentRequestPreviews
+      recentRequests: recentRequestPreviews,
+      autoHandoff: autoHandoff.getView()
     });
   }
 
@@ -65,6 +78,9 @@ export function createPirtenHooksRuntime(config = {}) {
     }
   }
 
+  // 启动时先应用保存的自动交接配置；preview 模式只诊断和监听，不执行任何进程。
+  autoHandoff.configure(latestOptions, state);
+
   // 启动时立即生成一份最新前端快照，确保刚打开 Magpie 面板就有初始状态可读
   try {
     writeSnapshot(latestOptions, clock());
@@ -77,6 +93,7 @@ export function createPirtenHooksRuntime(config = {}) {
   if (!disableBackgroundTick) {
     idleTimer = setInterval(() => {
       try {
+        autoHandoff.tick(state);
         if (Object.keys(state.sessions || {}).length > 0) {
           writeSnapshot(latestOptions, clock());
         }
@@ -87,10 +104,12 @@ export function createPirtenHooksRuntime(config = {}) {
     idleTimer.unref?.();
   }
 
-  function syncOptionsFromCtx(ctx) {
+  function syncOptionsFromCtx(ctx, allowApproval = false) {
     if (ctx && ctx.options && typeof ctx.options === "object") {
       latestOptions = normalizeOptions(ctx.options);
+      if (!allowApproval) latestOptions.autoHandoffApproveId = "";
       applyUserOptionMutations(state, latestOptions, clock());
+      autoHandoff.configure(latestOptions, state);
     }
     return latestOptions;
   }
@@ -156,7 +175,14 @@ export function createPirtenHooksRuntime(config = {}) {
     return undefined;
   }
 
+  function updateOptions(rawOptions = {}, allowApproval = true) {
+    const opts = syncOptionsFromCtx({ options: rawOptions }, allowApproval);
+    writeSnapshot(opts, clock());
+    return autoHandoff.getView();
+  }
+
   function dispose() {
+    autoHandoff.dispose();
     if (idleTimer) {
       clearInterval(idleTimer);
       idleTimer = null;
@@ -167,6 +193,8 @@ export function createPirtenHooksRuntime(config = {}) {
     state,
     onRequest,
     onResponse,
+    updateOptions,
+    autoHandoff,
     dispose
   };
 }
@@ -182,6 +210,10 @@ function getDefaultRuntime() {
 // 在非 node --test 环境下（即真实被 Magpie Bun 插件宿主加载时），预初始化以立即生成初始快照
 if (!process.env.NODE_TEST_CONTEXT && !process.execArgv.includes("--test") && !process.argv.includes("--test")) {
   getDefaultRuntime();
+}
+
+export async function updatePirtenMonitorOptions(options = {}, { allowApproval = true } = {}) {
+  return getDefaultRuntime().updateOptions(options, allowApproval);
 }
 
 export async function onRequest(body, ctx) {
