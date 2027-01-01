@@ -24,8 +24,9 @@ const MAX_PROFILE_BYTES = 256_000;
 const PROJECT_HANDOFF_COOLDOWN_MS = 60_000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HANDOFF_PROGRESS = Object.freeze({
-  "starting": "正在准备交接（直接打断原会话并读取本地最新记录）",
-  "nudge-started": "已向原会话发送催写 HANDOFF.md 指令，等待本轮完成",
+  "starting": "正在准备交接（先让原会话执行催写并写好 HANDOFF.md）",
+  "interrupt-before-nudge": "原会话本轮仍在运行，已先打断当前回合，准备发送催写 HANDOFF.md 指令",
+  "nudge-started": "已向原会话发送催写 HANDOFF.md 指令，等待本轮完成（写完 HANDOFF.md 后停下）",
   "nudge-completed": "原会话已完成催写，正在校验新的 HANDOFF.md",
   "handoff-validated": "交接上下文已就绪，正在创建新会话",
   "thread-created": "新会话已创建，正在发送续接任务"
@@ -531,7 +532,7 @@ async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null
     orcaTargetSurface: command.orcaTargetSurface || command.modality || "chat",
     nudgePrompt: command.nudgePrompt,
     prompt: command.prompt,
-    nudgeFirst: command.nudgeFirst === true,
+    nudgeFirst: command.nudgeFirst !== false,
     codexHome: command.codexHome || "",
     sessionTitle: command.sessionTitle || "",
     totalCalls: Number(command.totalCalls) || 0,
@@ -547,7 +548,7 @@ async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null
     effort: command.effort,
     nudgePrompt: command.nudgePrompt,
     prompt: command.prompt,
-    nudgeFirst: command.nudgeFirst === true,
+    nudgeFirst: command.nudgeFirst !== false,
     codexHome: command.codexHome || "",
     sessionTitle: command.sessionTitle || "",
     totalCalls: Number(command.totalCalls) || 0,
@@ -850,10 +851,10 @@ export function createAutoHandoffManager(config = {}) {
           const prefSurface = String(options.autoHandoffOrcaSurface || "auto");
           candidate.orcaTargetSurface = ["chat", "terminal"].includes(prefSurface) ? prefSurface : candidate.orcaModality;
           const targetLabel = candidate.orcaTargetSurface === "terminal" ? "终端代理（CLI）" : "聊天（Chat）";
-          const actionPhrase = candidate.orcaModality === "terminal" ? "一旦变红立即打断原终端代理" : "一旦变红立即接管并打断原会话";
+          const actionPhrase = candidate.orcaModality === "terminal" ? "一旦变红打断原终端代理当前回合（空闲则直接）并发送" : "一旦变红立即接管原会话并发送";
           candidate.status = "ready";
           candidate.canApprove = options.autoHandoffMode === "semi";
-          candidate.reason = `校验通过：${actionPhrase}（不等本轮完成），用本地最新会话记录续接，在 Orca 新建${targetLabel}（优先响应你最后的真实指令）`;
+          candidate.reason = `校验通过：${actionPhrase}催写指令，让它写好并校验 5 节 HANDOFF.md 后在 Orca 新建${targetLabel}续接（若原会话已无法写入则自动用本地最新记录兜底）`;
         }
       }
     } else if (backend !== "desktop") {
@@ -997,6 +998,7 @@ export function createAutoHandoffManager(config = {}) {
       }
       candidate.profile = match.profile;
       const command = buildAutoHandoffCommand(candidate, dependencies());
+      command.nudgeFirst = options.autoHandoffNudgeFirst !== false;
       if (!["desktop", "orca"].includes(command.backend)) {
         throw new Error("当前会话需要人工审批或启动方式为终端，无法自动发送催写指令");
       }
@@ -1018,7 +1020,7 @@ export function createAutoHandoffManager(config = {}) {
         other.canApprove = false;
         other.reason = "同项目另一会话正在交接，完成后会重新评估";
       }
-      setAction("starting", "正在直接打断原会话并准备本地最新交接上下文，随后立即创建新会话");
+      setAction("starting", "正在向原会话发送催写并等待生成 HANDOFF.md（若原会话已无法写入将自动用本地记录兜底续接）");
       notify();
       const onProgress = (stage) => {
         const message = HANDOFF_PROGRESS[stage];

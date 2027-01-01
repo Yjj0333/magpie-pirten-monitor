@@ -842,7 +842,7 @@ test("两段式交接进度会实时反映在候选状态中，完成后才标�
   await manager.drain();
   const done = manager.getView().projects[0].candidate;
   assert.equal(done.status, "launched");
-  assert.match(done.reason, /本地最新记录/);
+  assert.match(done.reason, /已先向原会话发送催写并校验新的 HANDOFF\.md/);
   assert.equal(calls[0].nudgePrompt, HANDOFF_WRITE_MESSAGE);
   assert.equal(calls[0].prompt, HANDOFF_RESUME_MESSAGE);
 });

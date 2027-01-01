@@ -18,7 +18,7 @@ const HANDOFF_WRITE_PROMPT = "当前会话已达到建议交接条件（约 56 �
   "5. **关键约束与已排雷结论**（明确不能碰的边界、已经试过但行不通的方案）\n\n" +
   "写完 `HANDOFF.md` 后请立即停下并告知我开新会话续接，不要再继续执行后续步骤。";
 const HANDOFF_RESUME_PROMPT = "请先阅读项目根目录的 HANDOFF.md，核对当前代码与进度后，直接从「下一步」继续完成剩余任务。仅执行原任务授权范围内的工作，遇到需要用户确认的操作请停下说明。";
-const MAX_HANDOFF_TURN_MS = 20 * 60_000;
+const MAX_HANDOFF_TURN_MS = 8 * 60_000;
 
 function atomicWriteJson(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -62,7 +62,7 @@ export function normalizeDesktopHandoffRequest(raw = {}) {
     modelProvider: typeof raw.modelProvider === "string" && /^[A-Za-z0-9_.-]+$/.test(raw.modelProvider)
       ? raw.modelProvider : "magpie",
     openDesktop: raw.openDesktop !== false,
-    nudgeFirst: raw.nudgeFirst === true,
+    nudgeFirst: raw.nudgeFirst !== false,
     codexHome: typeof raw.codexHome === "string" ? raw.codexHome.trim() : "",
     sessionTitle: typeof raw.sessionTitle === "string" ? raw.sessionTitle.slice(0, 160) : "",
     totalCalls: Number(raw.totalCalls) || 0
@@ -307,8 +307,8 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
     });
     let client = createAppServerClient(child);
     try {
-      if (!request.nudgeFirst) {
-        // 默认模式：变红后直接打断原会话当前回合，不等它完成也不让它再写 HANDOFF，立即用本地记录续接。
+      if (request.nudgeFirst === false) {
+        // 仅显式关闭催写时：直接打断原会话当前回合并用本地记录兜底续接。
         stage = "interrupt";
         try {
           await client.request("initialize", {
@@ -353,7 +353,7 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
         });
         client.notify("initialized", {});
 
-        // 可选催写模式：恢复原会话并自动发送“催写 HANDOFF.md”指令。
+        // 默认模式：恢复原会话并发送“催写 HANDOFF.md”指令，写好后再新建会话。
         stage = "nudge";
         writeStatus("starting");
         try {
@@ -474,7 +474,7 @@ export function normalizeOrcaHandoffRequest(raw = {}) {
   return {
     backend: "orca", modality, project, orcaPath, statusFile, oldThreadId, orcaSessionId, prompt, nudgePrompt,
     orcaTargetSurface: raw.orcaTargetSurface === "chat" || raw.orcaTargetSurface === "terminal" ? raw.orcaTargetSurface : "",
-    nudgeFirst: raw.nudgeFirst === true,
+    nudgeFirst: raw.nudgeFirst !== false,
     codexHome: typeof raw.codexHome === "string" ? raw.codexHome.trim() : "",
     sessionTitle: typeof raw.sessionTitle === "string" ? raw.sessionTitle.slice(0, 160) : "",
     totalCalls: Number(raw.totalCalls) || 0
@@ -684,8 +684,8 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
     writeStatus("starting");
     const baseline = inspectHandoffFile(handoffFile);
 
-    if (!request.nudgeFirst) {
-      // 默认模式：变红后直接打断原会话，不等它完成，直接用本地最新会话记录续接。
+    if (request.nudgeFirst === false) {
+      // 仅显式关闭催写时：直接打断原会话并用本地最新会话记录续接。
       stage = "interrupt";
       try {
         const show = await runCli(request.orcaPath, ["agent", "show", request.orcaSessionId, "--json"], { timeoutMs: 15_000 });
@@ -708,7 +708,7 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
       useLocalFallback("会话达到交接红线，已直接打断原会话并使用本地最新记录续接");
     } else {
       try {
-        // 可选催写模式：通过 Orca 聊天代理或终端代理发送“催写 HANDOFF.md”，并等待本轮结束。
+        // 默认催写模式：先让原会话执行“催写 HANDOFF.md”，写完校验后再新建续接（写不出才本地兜底）。
         stage = "nudge";
         const show = await runCli(request.orcaPath, ["agent", "show", request.orcaSessionId, "--json"], { timeoutMs: 30_000 });
         const showError = orcaEnvelopeError(show);
@@ -724,12 +724,27 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
           if (!/^term_[A-Za-z0-9-]+$/i.test(terminalHandle)) {
             throw new Error("未找到 Orca 终端代理的终端句柄");
           }
+          // 变红时若本轮还在跑：先打断一次当前回合让它回到提示符（不连发中断避免退出 CLI），再发送催写指令。
+          const wasBusy = /^(?:working|running|busy|starting)$/i.test(String(place.state || ""));
+          if (wasBusy) {
+            stage = "interrupt-before-nudge";
+            await runCli(request.orcaPath, [
+              "terminal", "send", "--terminal", terminalHandle, "--interrupt", "--json"
+            ], { timeoutMs: 15_000 }).catch(() => null);
+            await runCli(request.orcaPath, [
+              "terminal", "wait", "--terminal", terminalHandle, "--for", "tui-idle", "--timeout-ms", "20000", "--json"
+            ], { timeoutMs: 25_000 }).catch(() => null);
+            await new Promise(resolve => setTimeout(resolve, 800));
+          }
+          stage = "nudge";
           const terminalSend = await runCli(request.orcaPath, [
             "terminal", "send", "--terminal", terminalHandle,
             "--text", request.nudgePrompt, "--enter", "--wait-submit", "30", "--json"
           ], { timeoutMs: 90_000 });
           const sendError = orcaEnvelopeError(terminalSend);
-          if (sendError) throw new Error(`向 Orca 终端代理发送催写失败：${sendError}`);
+          if (sendError && !/tim(?:e|ed)[_\s-]?out|timeout/i.test(sendError)) {
+            throw new Error(`向 Orca 终端代理发送催写失败：${sendError}`);
+          }
           writeStatus("nudge-started", { orcaTerminalHandle: terminalHandle });
           await waitForOrcaTerminalTurn(
             runCli, request.orcaPath, request.orcaSessionId, terminalHandle,

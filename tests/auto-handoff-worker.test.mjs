@@ -458,7 +458,68 @@ test("Orca 终端代理两段式交接：terminal send/wait 催写并校验 HAND
   assert.equal(launchArgs[launchArgs.indexOf("--prompt") + 1], HANDOFF_RESUME_MESSAGE);
 });
 
-test("Orca 默认模式：终端代理即使正在运行也直接 --interrupt 打断并用本地上下文新建终端代理，绝不催写", async t => {
+test("Orca 默认模式（不传 nudgeFirst）：运行中先打断当前回合一次，再发送完整催写原文，校验 HANDOFF.md 后新建续接", async t => {
+  const f = orcaFixture(t);
+  const terminalHandle = "term_88888888-8888-4888-8888-888888888888";
+  const calls = [];
+  let interrupted = false;
+  let nudgeSent = false;
+  let handoffWritten = false;
+  const runOrcaCli = async (_exe, args) => {
+    calls.push(args);
+    const command = `${args[0]} ${args[1]}`;
+    if (command === "agent show") {
+      const state = handoffWritten ? "done" : (nudgeSent ? "working" : (interrupted ? "done" : "working"));
+      return { code: 0, json: { ok: true, result: { places: [{ kind: "terminal", state, terminalHandle }] } } };
+    }
+    if (command === "terminal send") {
+      if (args.includes("--interrupt")) {
+        interrupted = true;
+        return { code: 0, json: { ok: true, result: { stage: "interrupt_sent" } } };
+      }
+      assert.equal(nudgeSent, false, "催写只发一次");
+      assert.ok(interrupted, "必须先打断正在运行的当前回合再发催写");
+      nudgeSent = true;
+      return { code: 0, json: { ok: true, result: { stage: "submitted" } } };
+    }
+    if (command === "terminal wait") {
+      if (args.includes("tui-idle") && nudgeSent) {
+        // 模拟原会话执行催写完成后覆盖写入 5 节 HANDOFF.md 并停下
+        handoffWritten = true;
+        fs.writeFileSync(path.join(f.project, "HANDOFF.md"), FRESH_HANDOFF);
+        return { code: 0, json: { ok: true, result: { status: "tui-idle" } } };
+      }
+      return { code: 0, json: { ok: true, result: { status: "tui-idle" } } };
+    }
+    if (command === "agent launch") {
+      return {
+        code: 0,
+        json: { ok: true, result: { launch: { outcome: { kind: "terminal", handle: "term_99999999-9999-4999-8999-999999999999" }, prompt: { outcome: "journaled" } } } }
+      };
+    }
+    throw new Error("不应调用：" + command);
+  };
+  const raw = { ...f.request, modality: "terminal" };
+  delete raw.nudgeFirst; // 不传 nudgeFirst，验证默认就是催写优先
+  const result = await runOrcaHandoff(raw, { runOrcaCli });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.handoffMode, "nudged", "默认必须先走催写成功路径，而不是直接兜底");
+
+  const sends = calls.filter(args => args[0] === "terminal" && args[1] === "send");
+  assert.equal(sends.length, 2, "一次中断 + 一次催写");
+  assert.ok(sends[0].includes("--interrupt") && !sends[0].includes("--text"), "先发中断停止旧回合，不发文字");
+  assert.ok(sends[1].includes("--text") && !sends[1].includes("--interrupt"));
+  const sentText = sends[1][sends[1].indexOf("--text") + 1];
+  assert.ok(sentText.startsWith("当前会话已达到建议交接条件（约 56 轮、67 次调用或 180K tokens，满足任一即可）"), "催写原文完整发给 CLI");
+  assert.ok(sentText.includes("1. **当前总目标与验收标准**") && sentText.includes("写完 `HANDOFF.md` 后请立即停下并告知我开新会话续接"));
+
+  const launch = calls.find(args => args[0] === "agent" && args[1] === "launch");
+  const launchPrompt = launch[launch.indexOf("--prompt") + 1];
+  assert.equal(launchPrompt, f.request.prompt, "写好 HANDOFF.md 后新会话收到读 HANDOFF.md 续接指令");
+  assert.equal(launch[launch.indexOf("--surface") + 1], "terminal");
+});
+
+test("Orca 默认模式（nudgeFirst:false 显式指定）：纯直接打断用本地上下文新建终端代理，不催写", async t => {
   const f = orcaFixture(t);
   const terminalHandle = "term_66666666-6666-4666-8666-666666666666";
   const calls = [];
