@@ -437,9 +437,8 @@ export function createAutoHandoffManager(config = {}) {
       return { ...running[0], running: true };
     }
     matches.sort((a, b) => (b.session.lastActivityAt || 0) - (a.session.lastActivityAt || 0));
-    if (matches.length > 1 && (matches[0].session.lastActivityAt || 0) - (matches[1].session.lastActivityAt || 0) < 300_000) {
-      return { ambiguous: true };
-    }
+    // 同项目有多个空闲会话时以最近活跃的为准：自动交接刚产生的新会话通常会紧邻旧会话，
+    // 旧会话可能刚好达到预警线，不能因此把当前新会话误判为“无法区分”而整项阻止。
     if (matches.length > 0) return matches[0];
     if (archived.length > 0) return { archivedOnly: true, count: archived.length };
     return null;

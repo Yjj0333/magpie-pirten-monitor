@@ -78,6 +78,45 @@ test("自动发现覆盖 Codex 桌面版 .sandbox-bin 副本，模式始终回�
   fs.rmSync(root, { recursive: true, force: true });
 });
 
+test("同项目存在多个会话时优先最近活跃会话，不被更早的预警旧会话干扰", async t => {
+  const f = fixture(t);
+  const newerId = "22222222-2222-4222-8222-222222222222";
+  const request = recordGatewayRequest(f.state,
+    { model: "pirten/gpt-6.3-astra", input: "新会话继续执行" },
+    { session: newerId, provider: "pirten" }, {}, f.now + 4000);
+  recordGatewayResponse(f.state, { output: [{ type: "message", role: "assistant", content: "继续处理中" }] },
+    { session: newerId, provider: "pirten", status: 200 }, {}, f.now + 4500, request.requestId);
+  const newer = f.state.sessions[newerId];
+  newer.totalCalls = 20;
+  newer.strictTurns = 10;
+  newer.countSource = "client_history";
+  const day = path.join(f.codexHome, "sessions", "2027", "01", "01");
+  fs.writeFileSync(path.join(day, `rollout-test-${newerId}.jsonl`), [
+    JSON.stringify({ type: "session_meta", payload: { id: newerId, cwd: f.project } }),
+    JSON.stringify({ type: "turn_context", payload: { cwd: f.project, model: "pirten/gpt-6.3-astra", sandbox_policy: { type: "workspace-write" }, approval_policy: "never", effort: "high" } })
+  ].join("\n"));
+
+  const calls = [];
+  const manager = managerFor(f, calls);
+  t.after(() => manager.dispose());
+  manager.configure({ ...f.options, autoHandoffMode: "auto" }, f.state);
+  await manager.drain();
+  const candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.sessionShortId, "222222…2222", "应选中最近的会话而不是更早达到预警的旧会话");
+  assert.equal(candidate.status, "waiting");
+  assert.equal(candidate.waitingKind, "threshold");
+  assert.match(candidate.reason, /尚未达到交接预警线/);
+  assert.equal(calls.length, 0);
+
+  newer.totalCalls = 67;
+  newer.strictTurns = 56;
+  manager.tick(f.state);
+  await manager.drain();
+  assert.equal(manager.getView().projects[0].candidate.status, "launched");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].oldThreadId, newerId);
+});
+
 test("仅预演不执行；半自动确认后执行一次且重复确认不重复启动", async t => {
   const f = fixture(t);
   const calls = [];
