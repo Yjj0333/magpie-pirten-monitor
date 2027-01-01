@@ -11,10 +11,10 @@ import crypto from "node:crypto";
 import { previewPirtenRedaction, normalizeRedactProviders } from "../pirten.redaction.middleware.mjs";
 
 export const SESSION_LIMITS = Object.freeze({
-  warnCalls: 75,
-  maxCalls: 95,
-  warnTurns: 56,
-  maxTurns: 80
+  warnCalls: 70,
+  maxCalls: 100,
+  warnTurns: 70,
+  maxTurns: 100
 });
 
 export const DEFAULT_OPTIONS = Object.freeze({
@@ -22,10 +22,11 @@ export const DEFAULT_OPTIONS = Object.freeze({
   monitorProviders: ["pirten"],
   targetModel: "gpt-6.3-astra",
   warnCalls: SESSION_LIMITS.warnCalls,
-  dangerCalls: 88,
+  dangerCalls: 95,
   maxCalls: SESSION_LIMITS.maxCalls,
   warnTurns: SESSION_LIMITS.warnTurns,
-  dangerTurns: SESSION_LIMITS.maxTurns,
+  dangerTurns: 95,
+  maxTurns: SESSION_LIMITS.maxTurns,
   minUserTurns: 2,
   minQualifyRounds: 15,
   warnTokens: 220000,
@@ -104,12 +105,13 @@ export function normalizeOptions(raw = {}) {
     providerId: String(raw.providerId ?? DEFAULT_OPTIONS.providerId).trim().toLowerCase() || "pirten",
     monitorProviders: normalizeMonitorProviders(raw.monitorProviders, raw.providerId ?? DEFAULT_OPTIONS.providerId),
     targetModel: String(raw.targetModel ?? DEFAULT_OPTIONS.targetModel).trim().toLowerCase() || "gpt-6.3-astra",
-    // 迁移旧版默认预警线；其它更低的自定义安全阈值保持原样。
-    warnCalls: Number(raw.warnCalls) === 78 ? DEFAULT_OPTIONS.warnCalls : num(raw.warnCalls, DEFAULT_OPTIONS.warnCalls),
+    // 迁移旧公告默认预警线（78/75 次、78/56 轮）到现行 70% 预警线（70 次/70 轮）；其它自定义阈值保持原样。
+    warnCalls: (Number(raw.warnCalls) === 78 || Number(raw.warnCalls) === 75) ? DEFAULT_OPTIONS.warnCalls : num(raw.warnCalls, DEFAULT_OPTIONS.warnCalls),
     dangerCalls: num(raw.dangerCalls, DEFAULT_OPTIONS.dangerCalls),
     maxCalls: num(raw.maxCalls, DEFAULT_OPTIONS.maxCalls),
-    warnTurns: Number(raw.warnTurns) === 78 ? DEFAULT_OPTIONS.warnTurns : num(raw.warnTurns, DEFAULT_OPTIONS.warnTurns),
-    dangerTurns: Number(raw.dangerTurns) === 85 ? DEFAULT_OPTIONS.dangerTurns : num(raw.dangerTurns, DEFAULT_OPTIONS.dangerTurns),
+    warnTurns: (Number(raw.warnTurns) === 78 || Number(raw.warnTurns) === 56) ? DEFAULT_OPTIONS.warnTurns : num(raw.warnTurns, DEFAULT_OPTIONS.warnTurns),
+    dangerTurns: (Number(raw.dangerTurns) === 85 || Number(raw.dangerTurns) === 80) ? DEFAULT_OPTIONS.dangerTurns : num(raw.dangerTurns, DEFAULT_OPTIONS.dangerTurns),
+    maxTurns: num(raw.maxTurns, DEFAULT_OPTIONS.maxTurns),
     minUserTurns: num(raw.minUserTurns, DEFAULT_OPTIONS.minUserTurns),
     minQualifyRounds: num(raw.minQualifyRounds, DEFAULT_OPTIONS.minQualifyRounds),
     warnTokens: num(raw.warnTokens, DEFAULT_OPTIONS.warnTokens, 1000),
@@ -145,8 +147,9 @@ export function normalizeOptions(raw = {}) {
   opts.maxCalls = Math.min(opts.maxCalls, SESSION_LIMITS.maxCalls);
   opts.warnCalls = Math.min(opts.warnCalls, opts.maxCalls);
   opts.dangerCalls = Math.min(opts.maxCalls, Math.max(opts.dangerCalls, opts.warnCalls));
-  opts.warnTurns = Math.min(opts.warnTurns, SESSION_LIMITS.maxTurns);
-  opts.dangerTurns = Math.min(SESSION_LIMITS.maxTurns, Math.max(opts.dangerTurns, opts.warnTurns));
+  opts.maxTurns = Math.min(opts.maxTurns, SESSION_LIMITS.maxTurns);
+  opts.warnTurns = Math.min(opts.warnTurns, opts.maxTurns);
+  opts.dangerTurns = Math.min(opts.maxTurns, Math.max(opts.dangerTurns, opts.warnTurns));
   opts.warnTokens = Math.min(opts.warnTokens, opts.maxTokens);
   opts.dangerTokens = Math.min(opts.maxTokens, Math.max(opts.dangerTokens, opts.warnTokens + 20000));
   return opts;

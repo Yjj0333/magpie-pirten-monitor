@@ -5,7 +5,7 @@
 
 (function () {
   const HANDOFF_WRITE_PROMPT =
-    "当前会话已达到建议交接条件（约 56 轮、67 次调用或 180K tokens，满足任一即可）。请立即停止开启新的重构或扩展任务，将手头正在进行的最小改动收尾到可编译/可定位状态，并在项目根目录创建或覆盖写入 `HANDOFF.md`，必须完整包含以下 5 节（严禁写入任何真实 API Key、Token 或私钥）：\n\n" +
+    "当前会话已达到建议交接条件（70 轮 / 70 次调用预警线或 220K tokens 上下文阈值，满足任一即可）。请立即停止开启新的重构或扩展任务，将手头正在进行的最小改动收尾到可编译/可定位状态，并在项目根目录创建或覆盖写入 `HANDOFF.md`，必须完整包含以下 5 节（严禁写入任何真实 API Key、Token 或私钥）：\n\n" +
     "1. **当前总目标与验收标准**（一句话说明最终要做成什么、怎么算通过）\n" +
     "2. **已完成改动清单**（精确列出改过的文件路径、关键函数/符号与改动要点）\n" +
     "3. **已运行验证与真实结果**（已执行的命令、通过项、当前仍存在的失败点与原样报错摘要）\n" +
@@ -16,28 +16,29 @@
   const HANDOFF_RESUME_PROMPT = "阅读 HANDOFF.md 继续执行";
 
   const AGENTS_MD_TEMPLATE =
-    "# 高通过率与多 Agent 避坑规则 + 56~60 轮自动交接规则（Codex CLI / AGENTS.md）\n\n" +
-    "用 Codex CLI / 桌面版在 free.pirten.com 开发时，从分工到测试都遵守以下 6 条规则。长任务接近 56~60 轮时，自动写好 `HANDOFF.md` 并提醒用户开新会话。\n\n" +
+    "# 高通过率与多 Agent 避坑规则 + 70 轮/70 次自动交接规则（Codex CLI / AGENTS.md）\n\n" +
+    "用 Codex CLI / 桌面版在 free.pirten.com 开发时，从分工到测试都遵守以下 6 条规则。长任务接近 70 轮 / 70 次调用交接预警线时，自动写好 `HANDOFF.md` 并提醒用户开新会话。\n\n" +
     "## 高通过率与多 Agent 避坑硬规则（6 条）\n\n" +
-    "1. **在同一会话里完成开发和验证**。每个独立会话都要完成真实的端到端编程任务，从改代码到跑测试。至少 2 轮用户对话，助手回复和工具调用合计至少 15 轮。单轮问答、只查一行或不用工具的短活并入主会话，不要单独开会话或刻意凑轮数。\n" +
+    "1. **在同一会话里完成开发和验证**。每个独立会话都要完成真实的端到端编程任务，从改代码到跑测试。至少 2 轮用户对话，助手回复和工具调用合计至少 15 轮（15 轮起达标，58–75 轮为榜单黄金加分区间）。单轮问答、只查一行或不用工具的短活并入主会话，不要单独开会话或刻意凑轮数。\n" +
     "2. **多 Agent 不重复派发**。并行时，每个会话负责独立的模块或子任务，范围互不重叠。不要把同一道题或完全相同的提示词发到多个会话反复跑。重复任务不计入通过奖励。\n" +
     "3. **不压缩上下文，不中途换模型**。关闭客户端的自动压缩，也不要手动压缩（`/compact`）。同一会话不要切到非本站模型继续开发。\n" +
     "4. **用官方编程客户端接入**。选用 Codex CLI、Claude Code、OpenCode 或 Cline。支持 Responses 的客户端请用 `/v1/responses`。新版 Codex 用户请在 `~/.codex/config.toml` 顶层设置 `approvals_reviewer = \"user\"`，改由用户审批，停用本站未开放的自动审批模型 `codex-auto-review`。\n" +
     "5. **保护密钥、凭据和私有代码**。提示词、命令行输出、日志、单元测试和交接文件中严禁出现真实 API Key、Token、PEM 私钥、个人敏感信息、公司私仓代码或公司和客户的保密资料。\n" +
-    "6. **提前交接，别误点撤回**。接近 56~60 轮或上下文接近 180K~200K tokens 时，按下方流程写好 `HANDOFF.md`，提醒用户开新会话，避开 80 轮 / 95 次调用上限。在「我的质量」页，撤回标有「不重复计奖」的合格会话不影响通过率。撤回其他已通过或待定的会话会记为未通过，拉低通过率。\n\n" +
-    "## 56~60 轮自动交接硬规则\n\n" +
-    "1. **触发交接时机（满足任一条件即执行）**：当前会话助手/工具轮次达到 **56~60 轮**，或累计调用达到 **67 次**，或输入上下文接近 **180K~200K tokens**。\n" +
+    "6. **提前交接，别误点撤回**。接近 70 轮 / 70 次调用预警线或上下文接近 220K tokens 时，按下方流程写好 `HANDOFF.md`，提醒用户开新会话，避开 100 轮 / 100 次调用上限。在「我的质量」页，撤回标有「不重复计奖」的合格会话不影响通过率。撤回其他已通过或待定的会话会记为未通过，拉低通过率。\n\n" +
+    "## 70 轮/70 次自动交接硬规则\n\n" +
+    "1. **触发交接时机（满足任一条件即执行）**：当前会话助手轮次达到 **70 轮**，或累计调用达到 **70 次**，或输入上下文接近 **220K tokens**。\n" +
     "2. **交接动作**：将当前最小改动收尾，在项目根目录写入包含「当前总目标与验收标准、已完成改动清单、已运行验证与真实结果、未完成事项与下一步第一条指令、关键约束与已排雷结论」5 节的 `HANDOFF.md` 后停下，并提醒用户新开会话发送 `阅读 HANDOFF.md 继续执行`。\n";
 
   const DEFAULT_OPTS = {
     providerId: "pirten",
     monitorProviders: ["pirten"],
     targetModel: "gpt-6.3-astra",
-    warnCalls: 75,
-    dangerCalls: 88,
-    maxCalls: 95,
-    warnTurns: 56,
-    dangerTurns: 80,
+    warnCalls: 70,
+    dangerCalls: 95,
+    maxCalls: 100,
+    warnTurns: 70,
+    dangerTurns: 95,
+    maxTurns: 100,
     minUserTurns: 2,
     minQualifyRounds: 15,
     warnTokens: 220000,
@@ -101,10 +102,10 @@
       const minimum = key.endsWith("Tokens") ? 1000 : 1;
       opts[key] = Number.isFinite(value) && value >= minimum ? value : DEFAULT_OPTS[key];
     }
-    // 与后台一致：旧默认预警线迁移到新公告的 56 轮 / 67 次，硬上限为 80 轮 / 95 次。
-    if (opts.warnCalls === 78) opts.warnCalls = DEFAULT_OPTS.warnCalls;
-    if (opts.warnTurns === 78) opts.warnTurns = DEFAULT_OPTS.warnTurns;
-    if (opts.dangerTurns === 85) opts.dangerTurns = DEFAULT_OPTS.dangerTurns;
+    // 与后台一致：旧默认预警线（78/75 次、78/56 轮）迁移到现行 70% 预警线（70 次/70 轮），硬上限为 100 轮 / 100 次。
+    if (opts.warnCalls === 78 || opts.warnCalls === 75) opts.warnCalls = DEFAULT_OPTS.warnCalls;
+    if (opts.warnTurns === 78 || opts.warnTurns === 56) opts.warnTurns = DEFAULT_OPTS.warnTurns;
+    if (opts.dangerTurns === 85 || opts.dangerTurns === 80) opts.dangerTurns = DEFAULT_OPTS.dangerTurns;
     opts.providerId = String(opts.providerId || "pirten").trim().toLowerCase() || "pirten";
     opts.monitorProviders = normalizeMonitorList(opts.monitorProviders, opts.providerId);
     opts.redactProviders = normalizeRedactList(opts.redactProviders);
@@ -149,11 +150,12 @@
     } else {
       opts.autoHandoffSessionLabels = {};
     }
-    opts.maxCalls = Math.min(opts.maxCalls, 95);
+    opts.maxCalls = Math.min(opts.maxCalls, 100);
     opts.warnCalls = Math.min(opts.warnCalls, opts.maxCalls);
     opts.dangerCalls = Math.min(opts.maxCalls, Math.max(opts.dangerCalls, opts.warnCalls));
-    opts.warnTurns = Math.min(opts.warnTurns, 80);
-    opts.dangerTurns = Math.min(80, Math.max(opts.dangerTurns, opts.warnTurns));
+    opts.maxTurns = Math.min(Number(opts.maxTurns) || 100, 100);
+    opts.warnTurns = Math.min(opts.warnTurns, opts.maxTurns);
+    opts.dangerTurns = Math.min(opts.maxTurns, Math.max(opts.dangerTurns, opts.warnTurns));
     opts.warnTokens = Math.min(opts.warnTokens, opts.maxTokens);
     opts.dangerTokens = Math.min(opts.maxTokens, Math.max(opts.dangerTokens, opts.warnTokens));
     return opts;

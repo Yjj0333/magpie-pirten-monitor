@@ -220,17 +220,23 @@ test("桌面默认直接打断模式：运行中会话 turn/interrupt 后立即�
   assert.match(secondRequests[3].params.input[0].text, /直接/);
 });
 
-test("桌面 App 占用原会话写锁（active writer）且 HANDOFF.md 已完整时，复用现有 HANDOFF 续接并记录原因", async t => {
+test("桌面 App 占用原会话写锁（active writer）时不复用陈旧 HANDOFF，先停止原会话再用最新本地记录兜底续接", async t => {
   const f = fixture(t, "active-writer");
   const beforeText = fs.readFileSync(path.join(f.project, "HANDOFF.md"), "utf8");
-  const result = await runDesktopHandoff(f.request, { spawnImpl: f.spawnImpl, openThread: () => true });
+  const stoppedIds = [];
+  const result = await runDesktopHandoff(f.request, {
+    spawnImpl: f.spawnImpl,
+    openThread: () => true,
+    stopDesktopThread: async (tid) => { stoppedIds.push(tid); return { stopped: true, lastState: "idle" }; }
+  });
   assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.handoffMode, "reused-handoff");
+  assert.equal(result.handoffMode, "fallback");
   assert.match(result.nudgeError || "", /active writer/);
-  assert.equal(fs.readFileSync(path.join(f.project, "HANDOFF.md"), "utf8"), beforeText, "不覆盖原会话已写好的 HANDOFF.md");
-  assert.equal(fs.readdirSync(f.project).filter(name => name.startsWith("HANDOFF-FALLBACK-")).length, 0, "已有合格 HANDOFF 时不生成本地兜底文件");
+  assert.ok(stoppedIds.includes(OLD_THREAD_ID), "交接前必须先通过桌面原生停止按钮打断原会话");
+  assert.equal(fs.readFileSync(path.join(f.project, "HANDOFF.md"), "utf8"), beforeText, "不覆盖原会话 HANDOFF.md");
+  assert.ok(fs.readdirSync(f.project).filter(name => name.startsWith("HANDOFF-FALLBACK-")).length >= 1, "复用旧 HANDOFF 会导致新会话重复旧进度，必须生成含最新对话的兜底上下文");
   const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
-  assert.equal(status.handoffMode, "reused-handoff");
+  assert.equal(status.handoffMode, "fallback");
   assert.equal(status.status, "completed", "新会话首轮完成后才落终态");
 });
 
@@ -556,7 +562,7 @@ test("Orca 默认模式（不传 nudgeFirst）：运行中先打断当前回合�
   assert.ok(sends[0].includes("--interrupt") && !sends[0].includes("--text"), "先发中断停止旧回合，不发文字");
   assert.ok(sends[1].includes("--text") && !sends[1].includes("--interrupt"));
   const sentText = sends[1][sends[1].indexOf("--text") + 1];
-  assert.ok(sentText.startsWith("当前会话已达到建议交接条件（约 56 轮、75 次调用或 220K tokens，满足任一即可）"), "催写原文完整发给 CLI");
+  assert.ok(sentText.startsWith("当前会话已达到建议交接条件（70 轮 / 70 次调用预警线或 220K tokens 上下文阈值，满足任一即可）"), "催写原文完整发给 CLI");
   assert.ok(sentText.includes("1. **当前总目标与验收标准**") && sentText.includes("写完 `HANDOFF.md` 后请立即停下并告知我开新会话续接"));
 
   const launch = calls.find(args => args[0] === "agent" && args[1] === "launch");

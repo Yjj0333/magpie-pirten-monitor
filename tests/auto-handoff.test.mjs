@@ -788,7 +788,7 @@ test("全自动下失败会话可手动单次重试，其他失败锁不受影�
   await manager.drain();
   assert.equal(calls, 2, "手动确认重试后立即对该会话再执行一次");
   assert.equal(manager.getView().projects[0].candidate.status, "launched");
-  assert.match(manager.getView().projects[0].candidate.reason, /本地最新记录/);
+  assert.match(manager.getView().projects[0].candidate.reason, /最新本地.*记录|本地最新.*记录/);
   await manager.drain();
   assert.equal(calls, 2, "重试后不会继续自动重试");
 });
@@ -814,7 +814,7 @@ test("桌面后端不依赖 Windows Terminal，半自动仍只执行一次", asy
   assert.equal(calls[0].backend, "desktop");
 });
 
-test("两段式交接进度会实时反映在候选状态中，完成后才标记已请求交接", async t => {
+test("两段式交接进度会实时反映在候选状态中，桌面端完成后标记已发起续接", async t => {
   const f = fixture(t);
   const calls = [];
   let progress = null;
@@ -850,9 +850,11 @@ test("两段式交接进度会实时反映在候选状态中，完成后才标�
   await manager.drain();
   const done = manager.getView().projects[0].candidate;
   assert.equal(done.status, "launched");
-  assert.match(done.reason, /已先向原会话发送催写并校验新的 HANDOFF\.md/);
+  assert.match(done.reason, /已打断并确认原会话停止.*新建桌面会话续接/);
   assert.equal(calls[0].nudgePrompt, HANDOFF_WRITE_MESSAGE);
   assert.equal(calls[0].prompt, HANDOFF_RESUME_MESSAGE);
+  assert.equal(calls[0].nudgeFirst, false, "桌面端默认直接打断并用本地最新记录续接，不做外部假催写");
+  assert.equal(calls[0].openDesktop, false, "默认不擅自打开新聊天窗口切换当前视图");
 });
 
 test("运行时 options 通道即时写快照，持久化统计不包含 HANDOFF 正文", async t => {
@@ -897,9 +899,9 @@ test("面板仅有一组三档控件，默认预演且危险动作需要二次�
   assert.equal(pkg.main, "./server.js");
   assert.equal(pkg.magpie.options.autoHandoffMode, "preview");
   assert.equal(pkg.magpie.options.autoHandoffBackend, "desktop");
-  assert.equal(pkg.magpie.options.warnCalls, 75);
-  assert.equal(pkg.magpie.options.warnTurns, 56);
-  assert.equal(pkg.magpie.options.maxCalls, 95);
+  assert.equal(pkg.magpie.options.warnCalls, 70);
+  assert.equal(pkg.magpie.options.warnTurns, 70);
+  assert.equal(pkg.magpie.options.maxCalls, 100);
 });
 
 
@@ -1243,4 +1245,38 @@ test("断点接管时原会话不在 Orca 或标签已关闭，只要 HANDOFF.md
   assert.equal(calls[0].orcaTargetSurface, "terminal");
   const lock = JSON.parse(fs.readFileSync(path.join(dataDir, "auto-handoff-locks.json"), "utf8")).sessions[SESSION_ID];
   assert.equal(lock.status, "launched");
+});
+
+test("失败锁持久化 retryCount：auto 模式自动重试最多 3 次后彻底停止，绝不无限重试新建会话", async t => {
+  const f = fixture(t);
+  let nowMs = f.now + 5000;
+  let calls = 0;
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => nowMs, home: f.home, codexHome: f.codexHome,
+    env: { LOCALAPPDATA: f.localAppData, PATH: "" },
+    executor: async () => { calls += 1; throw new Error("原会话未能确认已停止"); }
+  });
+  t.after(() => manager.dispose());
+  manager.configure({ ...f.options, autoHandoffMode: "auto" }, f.state);
+  await manager.drain();
+  assert.equal(calls, 1, "首次自动执行失败应调用 1 次");
+  assert.equal(manager.getView().projects[0].candidate.status, "failed");
+
+  const locksFile = path.join(f.root, "data", "auto-handoff-locks.json");
+  const firstLock = Object.values(JSON.parse(fs.readFileSync(locksFile, "utf8")).sessions)[0];
+  assert.equal(firstLock.status, "failed");
+  assert.equal(firstLock.retryCount, 0, "首次失败锁必须持久化 retryCount=0");
+
+  for (let i = 0; i < 6; i++) {
+    nowMs += 65_000;
+    manager.tick(f.state);
+    await manager.drain();
+  }
+  const finalLock = Object.values(JSON.parse(fs.readFileSync(locksFile, "utf8")).sessions)[0];
+  assert.equal(finalLock.retryCount, 3, "最多自动重试 3 次后 retryCount 停在 3");
+  assert.equal(calls, 4, `首次 1 次 + 自动重试最多 3 次 = 总共 4 次封顶（实际 ${calls} 次）`);
+  nowMs += 600_000;
+  manager.tick(f.state);
+  await manager.drain();
+  assert.equal(calls, 4, "超过重试上限后即使再过 10 分钟也绝不自动新建会话");
 });

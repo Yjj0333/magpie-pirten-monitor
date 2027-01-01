@@ -708,7 +708,7 @@
     const metricsRow = document.createElement("div");
     metricsRow.className = "metrics-row";
 
-    // 格子 A：单会话累计 API 总调用（上限 95 次）
+    // 格子 A：单会话累计 API 总调用（上限 100 次）
     const callCell = document.createElement("div");
     callCell.className = "metric-item";
     const callLevel =
@@ -1294,7 +1294,7 @@
     const rawTokenK = Number(el("optAutoHandoffTriggerWarnTokensK")?.value);
     const rawCalls = Number(el("optAutoHandoffTriggerWarnCalls")?.value);
     const warnTokens = rawTokenK >= 50 ? Math.round(rawTokenK * 1000) : (Number(el("optWarnTokens").value) || 220000);
-    const warnCalls = rawCalls >= 20 ? Math.round(rawCalls) : (Number(el("optWarnCalls").value) || 75);
+    const warnCalls = rawCalls >= 20 ? Math.round(rawCalls) : (Number(el("optWarnCalls").value) || 70);
     el("optWarnTokens").value = warnTokens;
     el("optWarnCalls").value = warnCalls;
     return {
@@ -1343,11 +1343,11 @@
     });
     const help = {
       preview: "只检查和展示计划，绝不发送催写指令或创建新会话。",
-      semi: "识别预警会话后，点击并二次确认：先向原会话发送催写 HANDOFF.md 指令，校验新文件后再创建新会话续接；同一旧会话最多一次。",
-      auto: "达到预警线且响应结束后，自动先催写并校验 HANDOFF.md，再创建新会话发送续接任务；同一旧会话最多一次。"
+      semi: "识别预警会话后，点击并二次确认：桌面端直接打断并确认停止原会话后用最新本地记录续接；Orca 会话先催写 HANDOFF.md 再续接；同一旧会话最多一次。",
+      auto: "达到交接红线（真实请求次数或 220K 上下文）即自动执行：桌面端先用原生停止按钮打断并确认原会话停止，再用最新本地记录新建会话续接（不做外部假催写）；同一旧会话最多一次。"
     };
     el("autoHandoffModeHelp").textContent = pendingHandoffConfirmation === "mode:auto"
-      ? "再次点击“确认全自动”才会保存。执行时会先向原会话发送催写指令，等本轮结束并校验新的 HANDOFF.md 后才创建新会话。"
+      ? "再次点击“确认全自动”才会保存。桌面端会先打断并确认停止原会话再新建续接会话（不停住就不新建）；Orca 会话会先催写并校验 HANDOFF.md 再新建。"
       : help[mode];
 
     const deps = handoff.dependencies || {};
@@ -1369,7 +1369,7 @@
     }
     if (needsDesktop || (!needsOrca && !needsTerminal)) {
       depItems.push({ ok: deps.desktopProtocolFound, text: deps.desktopProtocolFound ? "桌面接口已就绪（负责桌面端会话）" : "未找到 Codex 桌面接口", path: deps.codexPath });
-      depItems.push({ ok: true, text: "桌面端会话：走桌面接口催写并新建桌面会话（App 占用原会话时复用现有 HANDOFF）" });
+      depItems.push({ ok: true, text: "桌面端会话：先用原生停止按钮打断并确认原会话停止，再用最新本地记录新建桌面会话（默认不强行切换当前窗口）" });
     }
     if (needsTerminal) {
       depItems.push({ ok: deps.terminalFound, text: deps.terminalFound ? "Windows Terminal 回退已就绪" : "需要 Windows Terminal，但未找到", path: deps.terminalPath });
@@ -1394,7 +1394,7 @@
       empty.textContent = "尚未监听项目。点击“项目与启动设置”，每行填写一个项目绝对路径；留空时不会监听任何项目。";
       list.appendChild(empty);
     }
-    const statusLabels = { none: "等待文件", waiting: "未达预警", ready: "可以交接", starting: "正在交接", launching: "正在交接", launched: "已请求交接", failed: "交接失败", blocked: "已阻止" };
+    const statusLabels = { none: "等待文件", waiting: "未达预警", ready: "可以交接", starting: "正在交接", launching: "正在交接", launched: "已发起续接", failed: "交接失败", blocked: "已阻止" };
     const aliasMap = userOptions.autoHandoffSessionLabels && typeof userOptions.autoHandoffSessionLabels === "object"
       ? userOptions.autoHandoffSessionLabels : {};
     for (const project of projects) {
@@ -1767,8 +1767,8 @@
         ...monitorProviderSelectionPatch(),
         ...autoHandoffSettingsPatch(),
         targetModel: el("optTargetModel").value.trim() || "gpt-6.3-astra",
-        warnCalls: Number(el("optWarnCalls").value) || 75,
-        warnTurns: Number(el("optWarnTurns").value) || 56,
+        warnCalls: Number(el("optWarnCalls").value) || 70,
+        warnTurns: Number(el("optWarnTurns").value) || 70,
         warnTokens: Number(el("optWarnTokens").value) || 220000,
         minQualifyRounds: Number(el("optMinQualifyRounds").value) || 15,
         idleRescueMinutes: Number(el("optIdleRescueMinutes").value) || 15,
@@ -1854,13 +1854,13 @@
         providerId: "pirten",
         monitorProviders: ["pirten"],
         targetModel: "gpt-6.3-astra",
-        warnCalls: 75,
+        warnCalls: 70,
         autoHandoffTriggerCalls: true,
         autoHandoffTriggerTokens: true,
-        dangerCalls: 88,
-        maxCalls: 95,
-        warnTurns: 56,
-        dangerTurns: 80,
+        dangerCalls: 95,
+        maxCalls: 100,
+        warnTurns: 70,
+        dangerTurns: 95,
         minUserTurns: 2,
         minQualifyRounds: 15,
         warnTokens: 220000,

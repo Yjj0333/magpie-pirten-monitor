@@ -43,12 +43,12 @@
             <input type="text" id="optTargetModel" class="field-input" />
           </label>
           <label class="field-group">
-            <span class="field-label">请求尝试预警线（建议 75 次，硬上限 95 次）</span>
-            <input type="number" id="optWarnCalls" class="field-input" min="10" max="94" />
+            <span class="field-label">请求尝试预警线（官方 70% 预警 70 次，上限 100 次）</span>
+            <input type="number" id="optWarnCalls" class="field-input" min="10" max="99" />
           </label>
           <label class="field-group">
-            <span class="field-label">助手与工具条目预警线（建议 56 轮，硬上限 80 轮）</span>
-            <input type="number" id="optWarnTurns" class="field-input" min="10" max="79" />
+            <span class="field-label">助手轮数参考预警线（官方 70% 预警 70 轮，上限 100 轮）</span>
+            <input type="number" id="optWarnTurns" class="field-input" min="10" max="99" />
           </label>
           <label class="field-group">
             <span class="field-label">上下文 Token 预警线（默认 220K，达到即交接，上限 250K）</span>
@@ -183,7 +183,7 @@
 
       <section class="handoff-bar" aria-label="一键交接快捷指令">
         <div>
-          <span class="handoff-bar-label">56~60 轮安全交接工具条</span>
+          <span class="handoff-bar-label">70 轮/70 次安全交接工具条</span>
           <span class="handoff-bar-sub">点击复制标准指令，直接粘贴回 Codex 窗口执行</span>
         </div>
         <div class="handoff-actions">

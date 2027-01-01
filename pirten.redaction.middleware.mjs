@@ -7,7 +7,8 @@
  *   （options.redactProviders，供应商 id 数组；空数组表示不脱敏任何供应商）。
  * - 只做发前脱敏：清理 API Key、Token、密码、PEM 私钥、认证头及误复制的 pirten_ref: 引用。
  * - 绝不折叠历史、不改写会话 ID / prompt_cache_key / 请求头、不注入提醒。
- * - `/compact` 与含 `compaction` 项的 Responses 请求 100% 原样透传。
+ * - `/compact` 与含 `compaction` 项的 Responses 请求正文内容 100% 原样透传不脱敏；仅当 compact 压缩请求携带
+ *   Pirten 不支持的 `reasoning.effort="disabled"` 时，将该单一参数修正为 `"high"` 避免自动压缩 400。
  * - 本文件不包含最大输出 Token 限制：不设置、也不修改 max_output_tokens。
  * - 任何内部异常就地吞掉并返回 undefined，保证请求原样发出。
  *
@@ -404,9 +405,40 @@ export function previewPirtenRedaction(body, options = {}) {
   }
 }
 
+// 与 src/compact-guard.mjs 同逻辑的内联自包含版本（本中间件文件保持零 import 自包含，兼容沙箱直接加载）。
+function fixCompactEffortInline(body, ctx) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return undefined;
+  const providerCandidates = [
+    ctx && typeof ctx.providerId === "string" ? ctx.providerId : "",
+    ctx && typeof ctx.provider === "string" ? ctx.provider : "",
+    ctx && ctx.provider && typeof ctx.provider.id === "string" ? ctx.provider.id : "",
+    typeof body.model === "string" ? body.model : ""
+  ];
+  const isPirten = providerCandidates.some(v => {
+    const s = String(v || "").trim().toLowerCase();
+    return s === "pirten" || s.startsWith("pirten/");
+  });
+  if (!isPirten) return undefined;
+  const byPath = [ctx && ctx.path, ctx && ctx.endpoint].some(p => typeof p === "string" && /\/compact\/?(?:[?#].*)?$/i.test(p));
+  const byKind = [ctx && ctx.kind, ctx && ctx.requestType].some(k => typeof k === "string" && k.trim().toLowerCase() === "compact");
+  const byTrigger = Array.isArray(body.input) && body.input.some(item => item && item.type === "compaction_trigger");
+  if (!byPath && !byKind && !byTrigger) return undefined;
+  const nestedDisabled = body.reasoning && typeof body.reasoning === "object" &&
+    !Array.isArray(body.reasoning) && body.reasoning.effort === "disabled";
+  const flatDisabled = body.reasoning_effort === "disabled";
+  if (!nestedDisabled && !flatDisabled) return undefined;
+  const next = Object.assign({}, body);
+  if (nestedDisabled) next.reasoning = Object.assign({}, body.reasoning, { effort: "high" });
+  if (flatDisabled) next.reasoning_effort = "high";
+  return next;
+}
+
 export function onProvider(body, ctx) {
   try {
     if (!body || typeof body !== "object") return undefined;
+    // compact 思考档位保护不受脱敏开关与脱敏供应商勾选影响，且不改动 compact 正文内容。
+    const effortFixed = fixCompactEffortInline(body, ctx);
+    if (effortFixed) return effortFixed;
     const options = ctx && ctx.options && typeof ctx.options === "object" ? ctx.options : {};
     if (options.pirtenRedactionEnabled === false) return undefined;
 

@@ -1,9 +1,11 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { inspectHandoffFile, validateHandoffText } from "./handoff-file.mjs";
 import { writeFallbackContext, buildFallbackResumePrompt, findRolloutFile } from "./handoff-fallback.mjs";
+import { stopDesktopThreadTurn } from "./desktop-stop.mjs";
 
 const CLIENT_NAME = "magpie-pirten-monitor";
 const DESKTOP_ORIGINATOR = "codex_work_desktop";
@@ -11,7 +13,7 @@ const CLIENT_VERSION = "1.0.0";
 const REQUEST_TIMEOUT_MS = 45_000;
 const VALID_SANDBOXES = new Set(["read-only", "workspace-write", "danger-full-access"]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const HANDOFF_WRITE_PROMPT = "当前会话已达到建议交接条件（约 56 轮、75 次调用或 220K tokens，满足任一即可）。请立即停止开启新的重构或扩展任务，将手头正在进行的最小改动收尾到可编译/可定位状态，并在项目根目录创建或覆盖写入 `HANDOFF.md`，必须完整包含以下 5 节（严禁写入任何真实 API Key、Token 或私钥）：\n\n" +
+const HANDOFF_WRITE_PROMPT = "当前会话已达到建议交接条件（70 轮 / 70 次调用预警线或 220K tokens 上下文阈值，满足任一即可）。请立即停止开启新的重构或扩展任务，将手头正在进行的最小改动收尾到可编译/可定位状态，并在项目根目录创建或覆盖写入 `HANDOFF.md`，必须完整包含以下 5 节（严禁写入任何真实 API Key、Token 或私钥）：\n\n" +
   "1. **当前总目标与验收标准**（一句话说明最终要做成什么、怎么算通过）\n" +
   "2. **已完成改动清单**（精确列出改过的文件路径、关键函数/符号与改动要点）\n" +
   "3. **已运行验证与真实结果**（已执行的命令、通过项、当前仍存在的失败点与原样报错摘要）\n" +
@@ -20,6 +22,72 @@ const HANDOFF_WRITE_PROMPT = "当前会话已达到建议交接条件（约 56 �
   "写完 `HANDOFF.md` 后请立即停下并告知我开新会话续接，不要再继续执行后续步骤。";
 const HANDOFF_RESUME_PROMPT = "请先阅读项目根目录的 HANDOFF.md，核对当前代码与进度后，直接从「下一步」继续完成剩余任务。仅执行原任务授权范围内的工作，遇到需要用户确认的操作请停下说明。";
 const MAX_HANDOFF_TURN_MS = 8 * 60_000;
+// 催写只用于让原会话把当前进展写进 HANDOFF.md：最长只等 90 秒。
+// 原会话已达红线，若催写超过 90 秒仍未完成，说明模型在反复核对进度继续烧请求，必须立即打断原会话并走本地最新上下文续接。
+const MAX_NUDGE_TURN_MS = 90_000;
+// 催写期间允许新增的最大模型请求次数：防止模型收到催写后继续干杂活，把已到红线（如 70 次）的会话一路烧到 100 次硬上限。
+const MAX_NUDGE_REQUESTS = 4;
+
+// 只读统计某个会话自 sinceMs 以来在 Magpie 网关留下的请求条数（用于催写请求增量封顶，绝不修改任何文件）。
+export function countSessionUsageRequests(threadId, sinceMs, usageFile = "") {
+  try {
+    const file = usageFile || path.join(process.env.MAGPIE_CONFIG_DIR || path.join(os.homedir(), ".config", "magpie"), "usage.jsonl");
+    const st = fs.statSync(file, { throwIfNoEntry: false });
+    if (!st || !st.isFile() || st.size === 0) return 0;
+    const readBytes = Math.min(st.size, 1_200_000);
+    const fd = fs.openSync(file, "r");
+    let text = "";
+    try {
+      const buf = Buffer.alloc(readBytes);
+      const n = fs.readSync(fd, buf, 0, readBytes, st.size - readBytes);
+      text = buf.subarray(0, n).toString("utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+    let count = 0;
+    for (const line of text.split("\n")) {
+      if (!line.includes(threadId)) continue;
+      try {
+        const obj = JSON.parse(line);
+        const sid = String(obj.session || "");
+        if (sid !== threadId && !(threadId.length >= 32 && sid.startsWith(threadId))) continue;
+        const t = Date.parse(obj.t || "");
+        if (Number.isFinite(t) && t >= sinceMs - 2000) count += 1;
+      } catch { /* 半行或非 JSON 忽略 */ }
+    }
+    return count;
+  } catch {
+    return 0;
+  }
+}
+
+// 带请求增量封顶的催写等待：超时或新增模型请求超预算时立即打断催写 turn，不让它继续烧请求。
+async function waitNudgeWithBudget(client, threadId, turnId, timeoutMs, budgetCheck, onBudgetExceeded) {
+  const deadline = Date.now() + timeoutMs;
+  const waitPromise = client.waitForTurn(threadId, turnId).then(v => ({ done: true, v }), e => ({ done: true, err: e }));
+  while (Date.now() < deadline) {
+    const slice = await Promise.race([
+      waitPromise,
+      new Promise(resolve => setTimeout(() => resolve({ done: false }), 1500))
+    ]);
+    if (slice.done) {
+      if (slice.err) throw slice.err;
+      return slice.v;
+    }
+    let exceeded = false;
+    try { exceeded = Boolean(budgetCheck?.()); } catch { exceeded = false; }
+    if (exceeded) {
+      try { await client.request("turn/interrupt", { threadId, turnId }, 8_000); } catch { /* 尽力打断 */ }
+      try { await Promise.race([waitPromise, new Promise(r => setTimeout(r, 2500))]); } catch { /* 忽略 */ }
+      if (onBudgetExceeded) onBudgetExceeded();
+      throw new Error("催写期间新增模型请求超过安全上限仍未写好 HANDOFF.md，已中断催写");
+    }
+  }
+  try { await client.request("turn/interrupt", { threadId, turnId }, 8_000); } catch { /* 尽力打断 */ }
+  await Promise.race([waitPromise, new Promise(r => setTimeout(r, 2000))]);
+  throw new Error("原会话催写超时");
+}
+const ORCA_BUSY_RE = /^(?:working|running|busy|starting|thinking|responding|generating|streaming)$/i;
 
 function atomicWriteJson(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -62,7 +130,7 @@ export function normalizeDesktopHandoffRequest(raw = {}) {
     approval: "never",
     modelProvider: typeof raw.modelProvider === "string" && /^[A-Za-z0-9_.-]+$/.test(raw.modelProvider)
       ? raw.modelProvider : "magpie",
-    openDesktop: raw.openDesktop !== false,
+    openDesktop: raw.openDesktop === true,
     nudgeFirst: raw.nudgeFirst !== false,
     resumeFromExistingHandoff: Boolean(raw.resumeFromExistingHandoff),
     codexHome: typeof raw.codexHome === "string" ? raw.codexHome.trim() : "",
@@ -233,7 +301,24 @@ function createAppServerClient(child) {
   return { request, notify, waitForTurn };
 }
 
-async function matchingProjectId(client, project) {
+export function buildContinuationThreadName(oldThreadId, project, now = new Date()) {
+  const pad = (n) => String(n).padStart(2, "0");
+  const hm = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+  const proj = path.basename(String(project || "")).replace(/[^\w\u4e00-\u9fa5-]/g, "").slice(0, 14) || "项目";
+  const tail = String(oldThreadId || "").replace(/[^a-zA-Z0-9]/g, "").slice(-4);
+  return `续接·${proj}·${hm}·接${tail}`.slice(0, 60);
+}
+
+async function matchingProjectId(client, project, oldThreadId, dependencies = {}) {
+  if (!project) return "";
+  // 优先继承原会话自身的 projectId（若有）：保证桌面侧边栏项目归属与原会话一致
+  if (oldThreadId && !dependencies.spawnImpl) {
+    try {
+      const readRes = await client.request("thread/read", { threadId: oldThreadId, includeTurns: false }, 8000);
+      const pid = readRes?.thread?.projectId || readRes?.projectId || "";
+      if (typeof pid === "string" && pid.trim()) return pid.trim();
+    } catch { /* 原会话读取失败则回退 project/list 匹配 */ }
+  }
   try {
     const result = await client.request("project/list", { limit: 100 });
     const matches = (Array.isArray(result?.data) ? result.data : []).filter(item =>
@@ -286,6 +371,15 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
   const now = dependencies.now || (() => Date.now());
   const handoffFile = path.join(request.project, "HANDOFF.md");
   const maxTurnMs = dependencies.maxTurnMs || MAX_HANDOFF_TURN_MS;
+  const nudgeMaxTurnMs = dependencies.nudgeMaxTurnMs || MAX_NUDGE_TURN_MS;
+  const maxNudgeRequests = dependencies.maxNudgeRequests || MAX_NUDGE_REQUESTS;
+  const countRequests = dependencies.countSessionRequests || ((tid, since) => countSessionUsageRequests(tid, since));
+  // 线上通过桌面 App 原生「停止」按钮真正打断当前回合（桌面 App 私有 stdio app-server 持有 active writer，外部无法 resume 打断）。
+  // 单测注入 mock spawnImpl 时自动跳过真实窗口操作，绝不触碰用户桌面 App。
+  const stopViaUia = dependencies.stopDesktopThread || ((tid) => {
+    if (dependencies.spawnImpl) return Promise.resolve({ stopped: true, lastState: "test-skip-uia", attempts: 0 });
+    return stopDesktopThreadTurn(tid, { openThread: (t) => openCodexDesktopThread(t, spawnImpl) });
+  });
   let newThreadId = "";
   let nudgeTurnId = "";
   let resumeTurnId = "";
@@ -312,198 +406,246 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
       stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false, detached: false
     });
     let client = createAppServerClient(child);
-    try {
-      if (request.resumeFromExistingHandoff) {
-        // 断点恢复：原会话已写好 HANDOFF.md，直接复用新建会话，不再恢复/催写/打断原会话。
-        writeStatus("starting", { resumeFromExistingHandoff: true });
+
+    // 第零阶段：先用桌面 App 原生停止按钮把原会话正在运行的 turn 停掉（等同用户手动点停止，原会话不会继续往下跑触发 compact）。
+    stage = "interrupt";
+    let uiaRes = null;
+    try { uiaRes = await stopViaUia(request.oldThreadId); } catch (e) { uiaRes = { stopped: false, reason: cleanError(e) }; }
+    if (!uiaRes?.stopped) {
+      // UIA 未确认空闲时，尝试在当前 app-server 上检查/中断；若被桌面 App active writer 占用且 UIA 复查仍未空闲，则阻止新建以防双写。
+      try {
         await client.request("initialize", {
           clientInfo: { name: DESKTOP_ORIGINATOR, title: "Codex Desktop", version: CLIENT_VERSION },
           capabilities: { experimentalApi: true }
-        });
+        }, 15_000);
         client.notify("initialized", {});
-        stage = "validate";
-        const existing = inspectHandoffFile(handoffFile);
-        const check = existing.readable ? validateHandoffText(existing.text) : { ok: false };
-        if (check.ok) {
-          reusedExistingHandoff = true;
-          writeStatus("handoff-validated", { handoffMode: "reused-handoff", handoffHash: existing.hash });
-        } else if (check.reason === "sensitive-credentials") {
-          throw new Error("已有 HANDOFF.md 疑似含敏感凭据");
-        } else {
-          usedFallback = true;
-          const fallback = prepareLocalFallback(request, "断点恢复时 HANDOFF.md 不完整，改用本地最新记录续接");
-          contextFile = fallback.contextFile;
-          resumePrompt = fallback.prompt;
-          writeStatus("handoff-validated", { handoffMode: "fallback", contextFile });
+        const resumed = await client.request("thread/resume", {
+          threadId: request.oldThreadId, cwd: request.project,
+          approvalPolicy: request.approval, sandbox: request.sandbox
+        }, 10_000);
+        const turns = Array.isArray(resumed?.thread?.turns) ? resumed.thread.turns : [];
+        const activeTurn = [...turns].reverse().find(item => item && item.status === "inProgress");
+        if (activeTurn?.id) {
+          await client.request("turn/interrupt", { threadId: request.oldThreadId, turnId: activeTurn.id }, 8_000).catch(() => null);
+          await waitWithTimeout(client.waitForTurn(request.oldThreadId, activeTurn.id), 8_000, "原会话中断确认超时").catch(() => null);
         }
-      } else if (request.nudgeFirst === false) {
-        // 仅显式关闭催写时：直接打断原会话当前回合并用本地记录兜底续接。
-        stage = "interrupt";
-        try {
-          await client.request("initialize", {
-            clientInfo: { name: DESKTOP_ORIGINATOR, title: "Codex Desktop", version: CLIENT_VERSION },
-            capabilities: { experimentalApi: true }
-          });
-          client.notify("initialized", {});
-          const resumed = await client.request("thread/resume", {
-            threadId: request.oldThreadId,
-            cwd: request.project,
-            approvalPolicy: request.approval,
-            sandbox: request.sandbox
-          }, 20_000);
-          const turns = Array.isArray(resumed?.thread?.turns) ? resumed.thread.turns : [];
-          const activeTurn = [...turns].reverse().find(item => item && item.status === "inProgress");
-          if (activeTurn?.id) {
-            await client.request("turn/interrupt", { threadId: request.oldThreadId, turnId: activeTurn.id }, 10_000);
-          }
-        } catch { /* 打断是尽力而为，失败不阻塞后续新建续接 */ }
-        try { child.stdin.end(); } catch { /* 忽略 */ }
-        try { child.kill(); } catch { /* 忽略 */ }
-        child = spawnImpl(request.codexPath, ["app-server", "--stdio"], {
-          stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false, detached: false
-        });
-        client = createAppServerClient(child);
-        await client.request("initialize", {
-          clientInfo: { name: DESKTOP_ORIGINATOR, title: "Codex Desktop", version: CLIENT_VERSION },
-          capabilities: { experimentalApi: true }
-        });
-        client.notify("initialized", {});
+        const afterRes = await client.request("thread/resume", {
+          threadId: request.oldThreadId, cwd: request.project,
+          approvalPolicy: request.approval, sandbox: request.sandbox
+        }, 8_000).catch(() => null);
+        const stillActive = (afterRes?.thread?.turns || []).some(item => item && item.status === "inProgress");
+        if (stillActive) throw new Error("原会话仍有未结束回合");
+      } catch (stopCheckError) {
+        try { uiaRes = await stopViaUia(request.oldThreadId); } catch { /* 忽略 */ }
+        if (!uiaRes?.stopped) {
+          throw new Error(`原会话未能确认已停止（${uiaRes?.lastState || cleanError(stopCheckError)}），为避免新旧会话同时修改同一项目，本次未新建续接会话`);
+        }
+      }
+    }
+    writeStatus("starting", { originalStopped: true, stopMethod: uiaRes?.lastState || "confirmed" });
+
+    if (request.resumeFromExistingHandoff) {
+      // 断点恢复：原会话已写好 HANDOFF.md 且已确认停止，直接复用新建会话，不再重复催写。
+      writeStatus("starting", { resumeFromExistingHandoff: true });
+      await client.request("initialize", {
+        clientInfo: { name: DESKTOP_ORIGINATOR, title: "Codex Desktop", version: CLIENT_VERSION },
+        capabilities: { experimentalApi: true }
+      });
+      client.notify("initialized", {});
+      stage = "validate";
+      const existing = inspectHandoffFile(handoffFile);
+      const check = existing.readable ? validateHandoffText(existing.text) : { ok: false };
+      if (check.ok) {
+        reusedExistingHandoff = true;
+        resumePrompt = request.prompt;
+        contextFile = handoffFile;
+        writeStatus("handoff-validated", { handoffMode: "reused-handoff", handoffHash: existing.hash });
+      } else if (check.reason === "sensitive-credentials") {
+        throw new Error("已有 HANDOFF.md 疑似含敏感凭据");
+      } else {
         usedFallback = true;
-        const fallback = prepareLocalFallback(request, "会话达到交接红线，已直接打断原会话并使用本地最新记录续接");
+        const fallback = prepareLocalFallback(request, "断点恢复时 HANDOFF.md 不完整，改用本地最新记录续接");
         contextFile = fallback.contextFile;
         resumePrompt = fallback.prompt;
         writeStatus("handoff-validated", { handoffMode: "fallback", contextFile });
-      } else {
+      }
+    } else if (request.nudgeFirst === false) {
+      // 显式关闭催写时：原会话已确认打断停止，用本地最新记录兜底续接。
+      stage = "interrupt";
+      try {
         await client.request("initialize", {
           clientInfo: { name: DESKTOP_ORIGINATOR, title: "Codex Desktop", version: CLIENT_VERSION },
           capabilities: { experimentalApi: true }
         });
         client.notify("initialized", {});
-
-        // 默认模式：恢复原会话并发送“催写 HANDOFF.md”指令，写好后再新建会话。
-        stage = "nudge";
-        writeStatus("starting");
-        try {
-          // 不传 model / modelProvider：Codex 恢复原会话时沿用该 thread 原本存储的模型与 provider（如 magpie），
-          // 避免把监控供应商名（pirten）当 modelProvider 传入导致 "Cannot change this thread's model provider" 秒失败。
-          await client.request("thread/resume", {
-            threadId: request.oldThreadId,
-            cwd: request.project,
-            approvalPolicy: request.approval,
-            sandbox: request.sandbox
-          });
-          const nudgeParams = {
-            threadId: request.oldThreadId,
-            input: [{ type: "text", text: request.nudgePrompt, text_elements: [] }]
-          };
-          if (request.effort) nudgeParams.effort = request.effort;
-          const nudgeStarted = await client.request("turn/start", nudgeParams);
-          nudgeTurnId = typeof nudgeStarted?.turn?.id === "string" ? nudgeStarted.turn.id : "";
-          writeStatus("nudge-started");
-          const nudgeCompleted = await waitWithTimeout(
-            client.waitForTurn(request.oldThreadId, nudgeTurnId), maxTurnMs, "原会话催写超时"
-          );
-          if (turnStatusOf(nudgeCompleted) !== "completed") {
-            throw new Error(`原会话催写未正常完成（${turnStatusOf(nudgeCompleted)}）`);
-          }
-          writeStatus("nudge-completed");
-
-          const after = inspectHandoffFile(handoffFile);
-          if (!after.readable) throw new Error("催写完成后未找到有效的 HANDOFF.md");
-          const changed = !baseline.readable || after.hash !== baseline.hash || after.mtimeMs > baseline.mtimeMs + 1;
-          if (!changed) throw new Error("催写完成后 HANDOFF.md 没有更新");
-          const fileCheck = validateHandoffText(after.text);
-          if (!fileCheck.ok && fileCheck.reason === "sensitive-credentials") {
-            throw new Error("新的 HANDOFF.md 疑似含敏感凭据");
-          }
-          if (!fileCheck.ok) throw new Error(`新的 HANDOFF.md 缺少 ${fileCheck.missing.length} 个必需小节`);
-          writeStatus("handoff-validated", { handoffHash: after.hash });
-        } catch (nudgeError) {
-          if (/敏感凭据/.test(String(nudgeError?.message || ""))) throw nudgeError;
-          const nudgeMessage = cleanError(nudgeError);
-          nudgeFailureNote = nudgeMessage;
-          // 桌面 App 自身 app-server 正持有原会话 writer 时，外部 app-server 不能抢锁催写；
-          // 若现有 HANDOFF.md 已完整合格则直接复用续接，避免丢失最新交接并给用户明确说明。
-          const existingNow = inspectHandoffFile(handoffFile);
-          const existingCheck = existingNow.readable ? validateHandoffText(existingNow.text) : { ok: false };
-          if (/active writer/i.test(nudgeMessage) && existingCheck.ok) {
-            reusedExistingHandoff = true;
-            resumePrompt = request.prompt;
-            contextFile = handoffFile;
-            writeStatus("handoff-validated", { handoffMode: "reused-handoff", handoffHash: existingNow.hash, nudgeError: nudgeMessage });
-          } else {
-            usedFallback = true;
-            const fallback = prepareLocalFallback(request, `催写未完成（${nudgeMessage}），改用本地最新记录续接`);
-            contextFile = fallback.contextFile;
-            resumePrompt = fallback.prompt;
-            writeStatus("handoff-validated", { handoffMode: "fallback", contextFile, nudgeError: nudgeMessage });
-          }
+        const resumed = await client.request("thread/resume", {
+          threadId: request.oldThreadId,
+          cwd: request.project,
+          approvalPolicy: request.approval,
+          sandbox: request.sandbox
+        }, 20_000);
+        const turns = Array.isArray(resumed?.thread?.turns) ? resumed.thread.turns : [];
+        const activeTurn = [...turns].reverse().find(item => item && item.status === "inProgress");
+        if (activeTurn?.id) {
+          await client.request("turn/interrupt", { threadId: request.oldThreadId, turnId: activeTurn.id }, 10_000);
         }
-      }
-
-      // 第三阶段：创建新会话（originator 设为桌面端，确保出现在 Codex 桌面 App 列表中）并发送续接指令。
-      stage = "resume";
-      const projectId = await matchingProjectId(client, request.project);
-      const threadParams = {
-        cwd: request.project,
-        model: request.model,
-        approvalPolicy: request.approval,
-        sandbox: request.sandbox,
-        originator: DESKTOP_ORIGINATOR
-      };
-      if (projectId) threadParams.projectId = projectId;
-      const started = await client.request("thread/start", threadParams);
-      newThreadId = typeof started?.thread?.id === "string" ? started.thread.id : "";
-      if (!newThreadId) throw new Error("新会话创建后未返回会话 ID");
-      writeStatus("thread-created", { handoffMode: currentHandoffMode(), ...(nudgeFailureNote ? { nudgeError: nudgeFailureNote } : {}) });
-
-      const resumeParams = {
-        threadId: newThreadId,
-        input: [{ type: "text", text: resumePrompt, text_elements: [] }]
-      };
-      if (request.effort) resumeParams.effort = request.effort;
-      const resumeStarted = await client.request("turn/start", resumeParams);
-      resumeTurnId = typeof resumeStarted?.turn?.id === "string" ? resumeStarted.turn.id : "";
-      writeStatus("started", { handoffMode: currentHandoffMode(), turnStatus: "inProgress", contextFile });
-      // 所有模式（含本地兜底）都必须等新会话首轮真正执行完再关闭临时 app-server：
-      // 之前兜底分支提前 return 并在 finally 杀掉 app-server，导致新会话一句话没干就被掐死（空会话）。
-      let turnStatus = "completed";
-      try {
-        const completed = await waitWithTimeout(
-          client.waitForTurn(newThreadId, resumeTurnId), maxTurnMs, "新会话首轮响应超时"
-        );
-        turnStatus = turnStatusOf(completed);
-      } catch (waitError) {
-        if (!/新会话首轮响应超时/.test(String(waitError?.message || ""))) throw waitError;
-        // 首轮是长任务超过等待窗口时交接依然成立：落盘已完成的进展，状态标记 started/timeout，交给桌面 App 继续查看与接管。
-        turnStatus = "timeout";
-      }
-      const normalizedTurnStatus = turnStatus === "completed" ? "completed" : turnStatus;
-      // 先关闭临时 app-server 释放新会话 writer，再唤起桌面 App 打开新会话，避免桌面 App resume 时报 active writer。
-      try { child.stdin.end(); } catch { /* 已关闭 */ }
-      try { child.kill(); } catch { /* 已退出 */ }
-      const finalStatus = normalizedTurnStatus === "completed" ? "completed" : "turn-ended";
-      writeStatus(finalStatus, {
-        desktopOpenRequested: request.openDesktop ? openThread(newThreadId) : false,
-        handoffMode: currentHandoffMode(),
-        turnStatus: normalizedTurnStatus,
-        contextFile,
-        ...(nudgeFailureNote ? { nudgeError: nudgeFailureNote } : {})
+      } catch { /* 原会话可能已被桌面 App 独占或已停止 */ }
+      try { child.stdin.end(); } catch { /* 忽略 */ }
+      try { child.kill(); } catch { /* 忽略 */ }
+      child = spawnImpl(request.codexPath, ["app-server", "--stdio"], {
+        stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false, detached: false
       });
-      return {
-        ok: true,
-        oldThreadId: request.oldThreadId, threadId: newThreadId,
-        turnId: resumeTurnId, status: finalStatus, turnStatus: normalizedTurnStatus,
-        handoffMode: currentHandoffMode(), ...(nudgeFailureNote ? { nudgeError: nudgeFailureNote } : {})
-      };
-    } finally {
-      try { child.stdin.end(); } catch { /* 已关闭 */ }
+      client = createAppServerClient(child);
+      await client.request("initialize", {
+        clientInfo: { name: DESKTOP_ORIGINATOR, title: "Codex Desktop", version: CLIENT_VERSION },
+        capabilities: { experimentalApi: true }
+      });
+      client.notify("initialized", {});
+      usedFallback = true;
+      const fallback = prepareLocalFallback(request, "会话达到交接红线，已直接打断原会话并使用本地最新记录续接");
+      contextFile = fallback.contextFile;
+      resumePrompt = fallback.prompt;
+      writeStatus("handoff-validated", { handoffMode: "fallback", contextFile });
+    } else {
+      await client.request("initialize", {
+        clientInfo: { name: DESKTOP_ORIGINATOR, title: "Codex Desktop", version: CLIENT_VERSION },
+        capabilities: { experimentalApi: true }
+      });
+      client.notify("initialized", {});
+
+      // 原会话已被原生停止按钮打断回到空闲：尝试一次短催写（90 秒 + 最多 4 次新增请求封顶）补写 HANDOFF.md；
+      // 桌面 App 持有 writer（active writer）或催写超时/未更新时，一律用最新本地会话记录兜底，绝不复用陈旧旧 HANDOFF 造成进度重复。
+      stage = "nudge";
+      writeStatus("starting");
+      let nudgeFinished = false;
+      try {
+        await client.request("thread/resume", {
+          threadId: request.oldThreadId,
+          cwd: request.project,
+          approvalPolicy: request.approval,
+          sandbox: request.sandbox
+        });
+        const nudgeParams = {
+          threadId: request.oldThreadId,
+          input: [{ type: "text", text: request.nudgePrompt, text_elements: [] }]
+        };
+        if (request.effort) nudgeParams.effort = request.effort;
+        const nudgeStarted = await client.request("turn/start", nudgeParams);
+        nudgeTurnId = typeof nudgeStarted?.turn?.id === "string" ? nudgeStarted.turn.id : "";
+        const nudgeStartedAtMs = now();
+        writeStatus("nudge-started");
+        const nudgeCompleted = await waitNudgeWithBudget(
+          client, request.oldThreadId, nudgeTurnId, nudgeMaxTurnMs,
+          () => countRequests(request.oldThreadId, nudgeStartedAtMs) > maxNudgeRequests,
+          () => writeStatus("nudge-budget-exceeded")
+        );
+        if (turnStatusOf(nudgeCompleted) !== "completed") {
+          throw new Error(`原会话催写未正常完成（${turnStatusOf(nudgeCompleted)}）`);
+        }
+        nudgeFinished = true;
+        writeStatus("nudge-completed");
+
+        const after = inspectHandoffFile(handoffFile);
+        if (!after.readable) throw new Error("催写完成后未找到有效的 HANDOFF.md");
+        const changed = !baseline.readable || after.hash !== baseline.hash || after.mtimeMs > baseline.mtimeMs + 1;
+        if (!changed) throw new Error("催写完成后 HANDOFF.md 没有更新");
+        const fileCheck = validateHandoffText(after.text);
+        if (!fileCheck.ok && fileCheck.reason === "sensitive-credentials") {
+          throw new Error("新的 HANDOFF.md 疑似含敏感凭据");
+        }
+        if (!fileCheck.ok) throw new Error(`新的 HANDOFF.md 缺少 ${fileCheck.missing.length} 个必需小节`);
+        writeStatus("handoff-validated", { handoffHash: after.hash });
+      } catch (nudgeError) {
+        if (/敏感凭据/.test(String(nudgeError?.message || ""))) throw nudgeError;
+        const nudgeMessage = cleanError(nudgeError);
+        nudgeFailureNote = nudgeMessage;
+        // 催写未完成（仍在运行/超时/超预算）时才向进行中的催写 turn 发 turn/interrupt；已正常结束的 turn 不重复发中断。
+        if (nudgeTurnId && !nudgeFinished) {
+          try { await client.request("turn/interrupt", { threadId: request.oldThreadId, turnId: nudgeTurnId }, 5_000); } catch { /* 忽略 */ }
+        }
+        let stopAfterNudge = { stopped: false };
+        try { stopAfterNudge = await stopViaUia(request.oldThreadId); } catch { /* 尽力而为 */ }
+        if (!stopAfterNudge?.stopped) {
+          throw new Error("原会话未能确认停止，拒绝在未停原会话的情况下新建聊天");
+        }
+        writeStatus("starting", { originalStopped: true, lastState: stopAfterNudge.lastState || "idle" });
+        usedFallback = true;
+        const fallback = prepareLocalFallback(request, `原会话已打断；催写未完成（${nudgeMessage}），改用最新会话记录续接`);
+        contextFile = fallback.contextFile;
+        resumePrompt = fallback.prompt;
+        writeStatus("handoff-validated", { handoffMode: "fallback", contextFile, nudgeError: nudgeMessage });
+      }
     }
+
+    // 第三阶段：创建新会话（originator 设为桌面端，确保出现在 Codex 桌面 App 列表中）并发送续接指令。
+    stage = "resume";
+    const projectId = await matchingProjectId(client, request.project, request.oldThreadId, dependencies);
+    const threadParams = {
+      cwd: request.project,
+      model: request.model,
+      approvalPolicy: request.approval,
+      sandbox: request.sandbox,
+      originator: DESKTOP_ORIGINATOR
+    };
+    if (projectId) threadParams.projectId = projectId;
+    const started = await client.request("thread/start", threadParams);
+    newThreadId = typeof started?.thread?.id === "string" ? started.thread.id : "";
+    if (!newThreadId) throw new Error("新会话创建后未返回会话 ID");
+    writeStatus("thread-created", { handoffMode: currentHandoffMode(), ...(nudgeFailureNote ? { nudgeError: nudgeFailureNote } : {}) });
+
+    const resumeParams = {
+      threadId: newThreadId,
+      input: [{ type: "text", text: resumePrompt, text_elements: [] }]
+    };
+    if (request.effort) resumeParams.effort = request.effort;
+    const resumeStarted = await client.request("turn/start", resumeParams);
+    resumeTurnId = typeof resumeStarted?.turn?.id === "string" ? resumeStarted.turn.id : "";
+    writeStatus("started", { handoffMode: currentHandoffMode(), turnStatus: "inProgress", contextFile });
+    // 所有模式（含本地兜底）都必须等新会话首轮真正执行完再关闭临时 app-server：
+    // 提前杀掉临时 app-server 会让它承载的首轮 turn 被掐死（空会话）。
+    let turnStatus = "completed";
+    try {
+      const completed = await waitWithTimeout(
+        client.waitForTurn(newThreadId, resumeTurnId), maxTurnMs, "新会话首轮响应超时"
+      );
+      turnStatus = turnStatusOf(completed);
+    } catch (waitError) {
+      if (!/新会话首轮响应超时/.test(String(waitError?.message || ""))) throw waitError;
+      turnStatus = "timeout";
+    }
+    const finalStatus = turnStatus === "completed" ? "completed" : "turn-ended";
+    // 新会话设置可区分的会话名，避免一排「阅读 HANDOFF.md 继续执行」同名无法分辨
+    if (!dependencies.spawnImpl && newThreadId) {
+      try {
+        const customTitle = request.sessionTitle && !/^(阅读|请先阅读)/.test(request.sessionTitle.trim())
+          ? request.sessionTitle.trim().slice(0, 30) : "";
+        const name = customTitle || buildContinuationThreadName(request.oldThreadId, request.project);
+        await client.request("thread/name/set", { threadId: newThreadId, name }, 5000).catch(() => null);
+      } catch { /* 命名失败不影响交接 */ }
+    }
+    // 先优雅关闭临时 app-server 释放新会话 writer 并刷盘状态，再按需唤起桌面 App 打开新会话
+    try { child.stdin.end(); } catch { /* 已关闭 */ }
+    await new Promise(r => setTimeout(r, 200));
+    try { child.kill(); } catch { /* 已退出 */ }
+    writeStatus(finalStatus, {
+      originalStopped: true,
+      desktopOpenRequested: request.openDesktop ? openThread(newThreadId) : false,
+      handoffMode: currentHandoffMode(),
+      turnStatus,
+      contextFile,
+      ...(nudgeFailureNote ? { nudgeError: nudgeFailureNote } : {})
+    });
+    return {
+      ok: true,
+      oldThreadId: request.oldThreadId, threadId: newThreadId,
+      turnId: resumeTurnId, status: finalStatus, turnStatus,
+      handoffMode: currentHandoffMode(), originalStopped: true, ...(nudgeFailureNote ? { nudgeError: nudgeFailureNote } : {})
+    };
   } catch (error) {
-    // 已创建新线程后，任何失败都不能让父进程误判成“无副作用”并重试。
     writeStatus(newThreadId ? "uncertain" : "failed", { error: cleanError(error) });
     return { ok: false, oldThreadId: request.oldThreadId, threadId: newThreadId, turnId: resumeTurnId, uncertain: Boolean(newThreadId), error: cleanError(error) };
   } finally {
+    try { child?.stdin?.end(); } catch { /* 已关闭 */ }
     try { child?.kill(); } catch { /* 已退出 */ }
   }
 }
@@ -570,11 +712,29 @@ function runOrcaProcess(executable, args, options = {}) {
       resolve({ code: -1, stdout: "", stderr: "", error, timedOut: false });
       return;
     }
+    // 强制终止整个进程树（orca.exe 只是壳，真正阻塞的是子进程 orca-runtime.exe；仅 child.kill() 杀不掉它，管道不关闭会导致 close 永不触发）。
+    const killTree = () => {
+      const pid = Number(child?.pid || 0);
+      try { child?.kill?.(); } catch { /* 已退出 */ }
+      if (pid > 0 && process.platform === "win32") {
+        try {
+          const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true, shell: false });
+          killer.once("error", () => {});
+          killer.unref?.();
+        } catch { /* 忽略 */ }
+      }
+    };
+    // 不调用 timer.unref()：在 Bun 运行时下 unref 定时器与挂起的子进程组合可能导致超时回调不触发、worker 无限挂起。
     timer = setTimeout(() => {
-      try { child.kill(); } catch { /* 已退出 */ }
+      killTree();
       finish({ code: -1, timedOut: true, error: new Error("orca-cli-timeout") });
     }, timeoutMs);
-    timer.unref?.();
+    // exit 后若孙进程仍持有 stdout/stderr 句柄，close 事件会一直不来：exit 后 1500ms 兜底结束本次读取。
+    child.once("exit", code => {
+      setTimeout(() => {
+        finish({ code: typeof code === "number" ? code : -1, timedOut: false });
+      }, 1500).unref?.();
+    });
     child.stdout?.on("data", chunk => {
       stdout += chunk.toString("utf8");
       if (stdout.length > 4 * 1024 * 1024) {
@@ -655,26 +815,28 @@ async function waitForOrcaTurn(runCli, orcaPath, requestId, deadline) {
   throw new Error("原会话催写超时，未创建新会话");
 }
 
-async function waitForOrcaTerminalTurn(runCli, orcaPath, orcaSessionId, terminalHandle, handoffFile, baseline, deadline) {
+async function waitForOrcaTerminalTurn(runCli, orcaPath, orcaSessionId, terminalHandle, handoffFile, baseline, deadline, onHeartbeat = null, budgetCheck = null) {
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const beat = () => { try { onHeartbeat?.(); } catch { /* 心跳失败不影响轮询 */ } };
   const handoffChanged = () => {
     const current = inspectHandoffFile(handoffFile);
     return current.readable && (!baseline.readable || current.hash !== baseline.hash || current.mtimeMs > baseline.mtimeMs + 1);
   };
   const showTerminalPlace = async () => {
-    const response = await runCli(orcaPath, ["agent", "show", orcaSessionId, "--json"], { timeoutMs: 30_000 });
+    const response = await runCli(orcaPath, ["agent", "show", orcaSessionId, "--json"], { timeoutMs: 15_000 });
     const error = orcaEnvelopeError(response);
     if (error) throw new Error(`读取 Orca 终端代理状态失败：${error}`);
     const places = response.json?.result?.places;
     if (!Array.isArray(places)) return null;
     return places.find(item => item && item.kind === "terminal") || null;
   };
-  const isWorking = place => /^(?:working|running|busy|starting)$/i.test(String(place?.state || ""));
+  const isWorking = place => ORCA_BUSY_RE.test(String(place?.state || ""));
 
   // terminal send 的 wait-submit 只负责确认输入已提交；先观察代理进入 working 或 HANDOFF 已开始更新，再等待空闲。
-  const startDeadline = Math.min(deadline, Date.now() + 90_000);
+  const startDeadline = Math.min(deadline, Date.now() + 30_000);
   let started = false;
   while (Date.now() < startDeadline) {
+    beat();
     if (handoffChanged()) { started = true; break; }
     const place = await showTerminalPlace();
     if (isWorking(place)) { started = true; break; }
@@ -686,13 +848,17 @@ async function waitForOrcaTerminalTurn(runCli, orcaPath, orcaSessionId, terminal
 
   let idleUpdatedChecks = 0;
   while (Date.now() < deadline) {
-    // 单次 tui-idle 等待最多阻塞 5 秒，避免长阻塞期间看不到 HANDOFF 已写好或进程被重启打断。
+    beat();
+    let exceededBudget = false;
+    try { exceededBudget = Boolean(budgetCheck?.()); } catch { exceededBudget = false; }
+    if (exceededBudget) throw new Error("催写期间新增模型请求超过安全上限仍未写好 HANDOFF.md，已中断催写");
+    // 单次 tui-idle 等待最多阻塞 4 秒，确保按时检查总超时 deadline 并上报心跳。
     const remainingBudget = Math.max(1000, deadline - Date.now());
-    const sliceMs = Math.min(5_000, remainingBudget);
+    const sliceMs = Math.min(4_000, remainingBudget);
     const waitResponse = await runCli(orcaPath, [
       "terminal", "wait", "--terminal", terminalHandle, "--for", "tui-idle",
       "--timeout-ms", String(sliceMs), "--json"
-    ], { timeoutMs: sliceMs + 20_000 });
+    ], { timeoutMs: sliceMs + 8_000 });
     const waitOutcome = findFirstString(waitResponse?.json, ["outcome", "status"]) || "";
     const isWaitTimeout = /tim(?:e|ed)[_\s-]?out|timeout/i.test(waitOutcome) || Boolean(waitResponse?.timedOut) || waitResponse?.code === 2;
     if (!isWaitTimeout) {
@@ -726,6 +892,10 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
   const now = dependencies.now || (() => Date.now());
   const handoffFile = path.join(request.project, "HANDOFF.md");
   const maxTurnMs = dependencies.maxTurnMs || MAX_HANDOFF_TURN_MS;
+  const nudgeMaxTurnMs = dependencies.nudgeMaxTurnMs || MAX_NUDGE_TURN_MS;
+  const maxNudgeRequests = dependencies.maxNudgeRequests || MAX_NUDGE_REQUESTS;
+  const countRequests = dependencies.countSessionRequests || ((tid, since) => countSessionUsageRequests(tid, since));
+  let nudgeStartedAtMs = 0;
   let newSessionId = "";
   let orcaRequestId = "";
   let stage = "init";
@@ -747,6 +917,24 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
     contextFile = fallback.contextFile;
     resumePrompt = fallback.prompt;
     writeStatus("handoff-validated", { handoffMode: "fallback", contextFile });
+  };
+  // 确保原终端已停止干活（只在仍 busy 时发 --interrupt）：交接续接前调用，杜绝新旧会话同时写同一项目或继续烧请求。
+  const ensureOriginalTerminalStopped = async (preferredHandle = "") => {
+    if (request.modality !== "terminal") return;
+    try {
+      let handle = /^term_[A-Za-z0-9-]+$/i.test(preferredHandle) ? preferredHandle : "";
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const check = await runCli(request.orcaPath, ["agent", "show", request.orcaSessionId, "--json"], { timeoutMs: 10_000 }).catch(() => null);
+        const places = Array.isArray(check?.json?.result?.places) ? check.json.result.places : [];
+        const place = places.find(item => item && item.kind === "terminal");
+        if (place?.terminalHandle) handle = String(place.terminalHandle).trim();
+        if (!place || !ORCA_BUSY_RE.test(String(place.state || ""))) return;
+        if (!/^term_[A-Za-z0-9-]+$/i.test(handle)) return;
+        stage = "interrupt";
+        await runCli(request.orcaPath, ["terminal", "send", "--terminal", handle, "--interrupt", "--json"], { timeoutMs: 12_000 }).catch(() => null);
+        if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 1200));
+      }
+    } catch { /* 原终端可能已关闭或退出，尽力而为不阻塞本地兜底 */ }
   };
 
   try {
@@ -776,7 +964,8 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
       } catch { /* 原会话可能已关闭或报错退出，继续走本地兜底 */ }
       useLocalFallback("会话达到交接红线，已直接打断原会话并使用本地最新记录续接");
     } else if (request.resumeFromExistingHandoff) {
-      // 断点恢复：复用原会话已写好的 HANDOFF.md 直接新建续接，不重复催写、不打断原会话。
+      // 断点恢复：复用原会话已写好的 HANDOFF.md 新建续接；若原终端仍在跑，必须先打断，不能放任它继续写。
+      await ensureOriginalTerminalStopped();
       stage = "validate";
       const existing = inspectHandoffFile(handoffFile);
       const check = existing.readable ? validateHandoffText(existing.text) : { ok: false };
@@ -805,31 +994,34 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
           if (!/^term_[A-Za-z0-9-]+$/i.test(terminalHandle)) {
             throw new Error("未找到 Orca 终端代理的终端句柄");
           }
-          // 变红时若本轮还在跑：先打断一次当前回合让它回到提示符（不连发中断避免退出 CLI），再发送催写指令。
-          const wasBusy = /^(?:working|running|busy|starting)$/i.test(String(place.state || ""));
+          // 变红时若本轮还在跑：先打断一次当前回合让它回到提示符，再发送催写指令。
+          const wasBusy = ORCA_BUSY_RE.test(String(place.state || ""));
           if (wasBusy) {
             stage = "interrupt-before-nudge";
             await runCli(request.orcaPath, [
               "terminal", "send", "--terminal", terminalHandle, "--interrupt", "--json"
             ], { timeoutMs: 15_000 }).catch(() => null);
             await runCli(request.orcaPath, [
-              "terminal", "wait", "--terminal", terminalHandle, "--for", "tui-idle", "--timeout-ms", "20000", "--json"
-            ], { timeoutMs: 25_000 }).catch(() => null);
+              "terminal", "wait", "--terminal", terminalHandle, "--for", "tui-idle", "--timeout-ms", "15000", "--json"
+            ], { timeoutMs: 20_000 }).catch(() => null);
             await new Promise(resolve => setTimeout(resolve, 800));
           }
           stage = "nudge";
+          nudgeStartedAtMs = Date.now();
           const terminalSend = await runCli(request.orcaPath, [
             "terminal", "send", "--terminal", terminalHandle,
             "--text", request.nudgePrompt, "--enter", "--wait-submit", "30", "--json"
-          ], { timeoutMs: 90_000 });
+          ], { timeoutMs: 45_000 });
           const sendError = orcaEnvelopeError(terminalSend);
-          if (sendError && !/tim(?:e|ed)[_\s-]?out|timeout/i.test(sendError)) {
-            throw new Error(`向 Orca 终端代理发送催写失败：${sendError}`);
+          if (sendError) {
+            throw new Error(`向 Orca 终端代理发送催写未确认完成：${sendError}`);
           }
           writeStatus("nudge-started", { orcaTerminalHandle: terminalHandle });
           await waitForOrcaTerminalTurn(
             runCli, request.orcaPath, request.orcaSessionId, terminalHandle,
-            handoffFile, baseline, Date.now() + maxTurnMs
+            handoffFile, baseline, Date.now() + nudgeMaxTurnMs,
+            () => writeStatus("nudge-started", { orcaTerminalHandle: terminalHandle }),
+            () => countRequests(request.oldThreadId, nudgeStartedAtMs) > maxNudgeRequests
           );
         } else {
           const place = places.find(item => item && item.kind === "chat");
@@ -842,8 +1034,10 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
           orcaRequestId = findFirstString(send.json, ["requestId", "request_id"]) || "";
           if (!orcaRequestId) throw new Error("Orca 未返回发送请求 ID");
           writeStatus("nudge-started", { orcaRequestId });
-          await waitForOrcaTurn(runCli, request.orcaPath, orcaRequestId, Date.now() + maxTurnMs);
+          await waitForOrcaTurn(runCli, request.orcaPath, orcaRequestId, Date.now() + nudgeMaxTurnMs);
         }
+        // 模型嘴上写完了 HANDOFF 也可能继续扩展干活：新会话启动前先确保原会话已停下。
+        await ensureOriginalTerminalStopped();
         writeStatus("nudge-completed");
 
         stage = "validate";
@@ -859,7 +1053,9 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
         writeStatus("handoff-validated", { handoffHash: after.hash });
       } catch (nudgeError) {
         if (/敏感凭据/.test(String(nudgeError?.message || ""))) throw nudgeError;
-        useLocalFallback(`催写未完成（${cleanError(nudgeError)}），改用本地最新记录续接`);
+        // 催写超时/失败改走本地兜底前，必须先尽力打断仍在运行的原终端，绝不让原会话继续烧请求或新旧并发。
+        await ensureOriginalTerminalStopped();
+        useLocalFallback(`催写未完成（${cleanError(nudgeError)}），已打断原会话并改用本地最新记录续接`);
       }
     }
 

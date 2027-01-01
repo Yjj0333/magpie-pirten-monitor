@@ -1,0 +1,286 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fixCompactReasoningEffort, isCompactTriggerRequest } from "../src/compact-guard.mjs";
+import { stopDesktopThreadTurn, buildPowerShellEncodedCommand } from "../src/desktop-stop.mjs";
+import { runDesktopHandoff } from "../src/auto-handoff-worker.mjs";
+import { createAutoHandoffManager } from "../src/auto-handoff.mjs";
+import { createInitialState, recordGatewayRequest, recordGatewayResponse, normalizeOptions } from "../src/analyzer.mjs";
+
+const OLD_ID = "11111111-1111-4111-8111-111111111111";
+const NEW_ID = "22222222-2222-4222-8222-222222222222";
+const HANDOFF = "# 当前总目标与验收标准\n完成测试。\n# 已完成改动清单\n改了 a。\n# 已运行验证与真实结果\n通过。\n# 未完成事项与下一步第一条指令\n继续。\n# 关键约束与已排雷结论\n无。\n";
+
+// ---------- 1. compact effort 保护 ----------
+
+test("compact 保护：仅把 Pirten compact 请求的 effort=disabled 改为 high，普通 Persistent 请求不动", () => {
+  const compactBody = {
+    model: "pirten/gpt-6.3-astra",
+    reasoning: { effort: "disabled" },
+    input: [{ type: "message", role: "user", content: "旧对话" }, { type: "compaction_trigger" }]
+  };
+  const ctx = { providerId: "pirten", path: "/v1/responses" };
+  const fixed = fixCompactReasoningEffort(compactBody, ctx);
+  assert.ok(fixed, "Magpie 把 compact 转为 /v1/responses + compaction_trigger 时必须识别并修正 effort");
+  assert.equal(fixed.reasoning.effort, "high");
+  assert.equal(compactBody.reasoning.effort, "disabled", "不得原地修改调用方对象");
+
+  // 普通对话请求（即使客户端默认 reasoning.effort=disabled，Magpie 会映射为 persistent）绝不能改！
+  const normalBody = { model: "pirten/gpt-6.3-astra", reasoning: { effort: "disabled" }, input: "正常写代码请求" };
+  assert.equal(fixCompactReasoningEffort(normalBody, { providerId: "pirten", path: "/v1/responses" }), undefined);
+
+  // 仅含历史 compaction 块（压缩已完成后的后续普通对话）绝不能误判为正在 compact
+  const historyBody = { model: "gpt-6.3-astra", reasoning: { effort: "disabled" }, input: [{ type: "compaction", encrypted_content: "xxx" }] };
+  assert.equal(isCompactTriggerRequest(historyBody, { path: "/v1/responses" }), false);
+  assert.equal(fixCompactReasoningEffort(historyBody, { providerId: "pirten", path: "/v1/responses" }), undefined);
+
+  // 非 Pirten 供应商不改写
+  assert.equal(fixCompactReasoningEffort(compactBody, { providerId: "openai" }), undefined);
+
+  // 路径 /v1/responses/compact 与扁平 reasoning_effort 也支持
+  const flat = fixCompactReasoningEffort(
+    { model: "gpt-6.3-astra", reasoning_effort: "disabled", input: "compact" },
+    { providerId: "pirten", path: "https://magpie.local/v1/responses/compact" }
+  );
+  assert.equal(flat.reasoning_effort, "high");
+});
+
+// ---------- 2. 桌面原生停止状态机（mock UIA，绝不触真实桌面） ----------
+
+test("desktop-stop：本来就空闲时不点击任何按钮；运行中才 Invoke 停止并复查空闲", async () => {
+  const modes = [];
+  const idleRes = await stopDesktopThreadTurn(OLD_ID, {
+    platform: "win32",
+    openThread: () => true,
+    sleepImpl: async () => {},
+    runUia: async (mode) => { modes.push(mode); return { state: "idle" }; }
+  });
+  assert.equal(idleRes.stopped, true);
+  assert.equal(idleRes.attempts, 0);
+  assert.ok(modes.length >= 2 && modes.every(m => m === "probe"), "空闲会话双检两次且绝不发送 stop 点击命令");
+
+  modes.length = 0;
+  let probes = 0;
+  const runningRes = await stopDesktopThreadTurn(OLD_ID, {
+    platform: "win32",
+    openThread: () => true,
+    sleepImpl: async () => {},
+    runUia: async (mode) => {
+      modes.push(mode);
+      if (mode === "stop") return { state: "invoked", buttonName: "停止" };
+      probes += 1;
+      return probes < 2 ? { state: "running", buttonName: "停止" } : { state: "idle" };
+    }
+  });
+  assert.equal(runningRes.stopped, true);
+  assert.equal(runningRes.attempts, 1);
+  assert.deepEqual(modes, ["probe", "stop", "probe", "probe"]);
+
+  // 永远卡在 running 时返回 stopped:false，由上层阻止双写
+  const stuck = await stopDesktopThreadTurn(OLD_ID, {
+    platform: "win32",
+    openThread: () => true,
+    sleepImpl: async () => {},
+    maxClicks: 2, maxChecks: 5, afterInvokeMs: 1,
+    runUia: async (mode) => mode === "stop" ? { state: "invoked" } : { state: "running" }
+  });
+  assert.equal(stuck.stopped, false);
+
+  // 桌面 App 未运行（no-window）视为不可能在跑，可直接安全新建且不点按钮
+  const noWin = await stopDesktopThreadTurn(OLD_ID, {
+    platform: "win32",
+    openThread: () => true,
+    sleepImpl: async () => {},
+    runUia: async () => ({ state: "no-window" })
+  });
+  assert.equal(noWin.stopped, true);
+
+  assert.ok(typeof buildPowerShellEncodedCommand("Write-Output 停止") === "string");
+});
+
+// ---------- 3. 桌面交接安全门禁（mock app-server） ----------
+
+function makeMockAppServer(t, { activeWriter = false, hangNudge = false } = {}) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pirten-regress-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const project = path.join(tmp, "proj");
+  fs.mkdirSync(project, { recursive: true });
+  fs.writeFileSync(path.join(project, "HANDOFF.md"), HANDOFF);
+  const scriptPath = path.join(tmp, "fake-app-server.mjs");
+  const script = `
+import fs from "node:fs";
+import path from "node:path";
+let buf = "";
+const logFile = ${JSON.stringify(path.join(tmp, "reqs.json"))};
+const project = ${JSON.stringify(project)};
+const recs = [];
+const send = (v) => process.stdout.write(JSON.stringify(v) + "\\n");
+const save = () => fs.writeFileSync(logFile, JSON.stringify(recs));
+process.stdin.on("data", (c) => {
+  buf += c.toString("utf8");
+  let i;
+  while ((i = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, i).trim();
+    buf = buf.slice(i + 1);
+    if (!line) continue;
+    const m = JSON.parse(line);
+    if (!m.id || !m.method) continue;
+    recs.push({ method: m.method, params: m.params });
+    save();
+    if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: {} });
+    else if (m.method === "thread/resume") {
+      if (${activeWriter ? "true" : "false"}) send({ jsonrpc: "2.0", id: m.id, error: { code: -32001, message: "thread already has an active writer" } });
+      else send({ jsonrpc: "2.0", id: m.id, result: { thread: { id: "${OLD_ID}", turns: [] } } });
+    } else if (m.method === "turn/interrupt") {
+      send({ jsonrpc: "2.0", id: m.id, result: {} });
+      send({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: "${OLD_ID}", turn: { id: m.params.turnId, status: "interrupted" } } });
+    } else if (m.method === "project/list") {
+      send({ jsonrpc: "2.0", id: m.id, result: { data: [{ id: "p1", roots: [{ path: project }] }] } });
+    } else if (m.method === "thread/start") {
+      send({ jsonrpc: "2.0", id: m.id, result: { thread: { id: "${NEW_ID}" } } });
+    } else if (m.method === "turn/start") {
+      const tid = m.params.threadId === "${OLD_ID}" ? "t-nudge" : "t-resume";
+      send({ jsonrpc: "2.0", id: m.id, result: { turn: { id: tid, status: "inProgress" } } });
+      if (!(tid === "t-nudge" && ${hangNudge ? "true" : "false"})) {
+        setTimeout(() => send({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: m.params.threadId, turn: { id: tid, status: "completed" } } }), 120);
+      }
+    }
+  }
+});
+`;
+  fs.writeFileSync(scriptPath, script, "utf8");
+  return { tmp, project, scriptPath, statusFile: path.join(tmp, "status.json"), logFile: path.join(tmp, "reqs.json") };
+}
+
+import { spawn as nodeSpawn } from "node:child_process";
+
+test("桌面安全门禁：原会话未确认停止（active writer 且 UIA 未空闲）时绝不新建会话", async t => {
+  const f = makeMockAppServer(t, { activeWriter: true });
+  const result = await runDesktopHandoff({
+    project: f.project, codexPath: process.execPath, statusFile: f.statusFile,
+    oldThreadId: OLD_ID, model: "gpt-6.3-astra", sandbox: "workspace-write", approval: "never",
+    prompt: "续接", nudgeFirst: true
+  }, {
+    spawnImpl: (c, a, o) => nodeSpawn(process.execPath, [f.scriptPath], { ...o }),
+    stopDesktopThread: async () => ({ stopped: false, lastState: "running" }),
+    openThread: () => true
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.threadId, "");
+  const reqs = JSON.parse(fs.readFileSync(f.logFile, "utf8"));
+  assert.equal(reqs.some(r => r.method === "thread/start"), false, "原会话没停就 thread/start 会导致新旧会话并发写同一项目");
+});
+
+test("桌面催写请求增量超预算：立即中断催写并改用本地最新记录兜底续接", async t => {
+  const f = makeMockAppServer(t, { hangNudge: true });
+  const result = await runDesktopHandoff({
+    project: f.project, codexPath: process.execPath, statusFile: f.statusFile,
+    oldThreadId: OLD_ID, model: "gpt-6.3-astra", sandbox: "workspace-write", approval: "never",
+    prompt: "续接", nudgeFirst: true
+  }, {
+    spawnImpl: (c, a, o) => nodeSpawn(process.execPath, [f.scriptPath], { ...o }),
+    stopDesktopThread: async () => ({ stopped: true, lastState: "idle" }),
+    countSessionRequests: () => 9,
+    maxNudgeRequests: 4,
+    nudgeMaxTurnMs: 30_000,
+    openThread: () => true
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.handoffMode, "fallback", "催写超预算后应中断催写并用最新本地上下文兜底");
+  assert.match(result.nudgeError || "", /超过安全上限/);
+  const reqs = JSON.parse(fs.readFileSync(f.logFile, "utf8"));
+  assert.ok(reqs.some(r => r.method === "turn/interrupt"), "超预算时必须向原会话催写 turn 发出 turn/interrupt");
+  assert.ok(reqs.some(r => r.method === "thread/start" && reqs.indexOf(r) > reqs.findIndex(x => x.method === "turn/interrupt")), "必须先中断催写再建新会话");
+});
+
+// ---------- 4. 多实例防重复催写与 nudgeAttempts 封顶 ----------
+
+function managerFixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pirten-multi-inst-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const project = path.join(root, "proj");
+  const home = path.join(root, "home");
+  const codexHome = path.join(home, ".codex");
+  fs.mkdirSync(project, { recursive: true });
+  fs.mkdirSync(path.join(codexHome, "sessions", "2027", "01", "01"), { recursive: true });
+  fs.writeFileSync(path.join(project, "HANDOFF.md"), HANDOFF);
+  fs.writeFileSync(path.join(codexHome, "sessions", "2027", "01", "01", `r-${OLD_ID}.jsonl`), [
+    JSON.stringify({ type: "session_meta", payload: { id: OLD_ID, cwd: project } }),
+    JSON.stringify({ type: "turn_context", payload: { cwd: project, model: "pirten/gpt-6.3-astra", sandbox_policy: { type: "workspace-write" }, approval_policy: "never", effort: "high" } })
+  ].join("\n"));
+  const codexExe = path.join(root, "codex.exe");
+  fs.writeFileSync(codexExe, "x");
+  const now = Date.now();
+  const state = createInitialState(now);
+  const req = recordGatewayRequest(state, { model: "pirten/gpt-6.3-astra", input: "任务" }, { session: OLD_ID, provider: "pirten" }, {}, now - 2000);
+  recordGatewayResponse(state, { output: [{ type: "message", role: "assistant", content: "好" }] }, { session: OLD_ID, provider: "pirten", status: 200 }, {}, now - 1000, req.requestId);
+  state.sessions[OLD_ID].totalCalls = 72;
+  state.sessions[OLD_ID].countSource = "client_history";
+  state.sessions[OLD_ID].title = "任务会话";
+  return { root, project, home, codexHome, codexExe, now, state };
+}
+
+test("多实例并存防并发：两个 manager 实例同时 tick 同一达线会话只执行一次交接", async t => {
+  const f = managerFixture(t);
+  const allCalls = [];
+  const sharedExecutor = async (command) => {
+    allCalls.push(command);
+    await new Promise(r => setTimeout(r, 120));
+    return { accepted: true, threadId: NEW_ID };
+  };
+  const common = {
+    rootDir: f.root, now: () => f.now, home: f.home, codexHome: f.codexHome,
+    executor: sharedExecutor
+  };
+  const m1 = createAutoHandoffManager({ ...common, configEnv: {}, env: { LOCALAPPDATA: "", PATH: "" } });
+  const m2 = createAutoHandoffManager({ ...common, env: { LOCALAPPDATA: "", PATH: "" } });
+  t.after(() => { m1.dispose(); m2.dispose(); });
+  const opts = normalizeOptions({
+    autoHandoffMode: "auto", autoHandoffBackend: "desktop", autoHandoffProjects: [f.project],
+    autoHandoffCodexPath: f.codexExe, monitorProviders: ["pirten"], warnCalls: 70
+  });
+  m1.configure(opts, f.state);
+  m2.configure(opts, f.state);
+  m1.tick(f.state);
+  m2.tick(f.state);
+  m1.tick(f.state);
+  await Promise.all([m1.drain(), m2.drain()]);
+  assert.equal(allCalls.length, 1, `多实例并发只能执行一次交接，实际执行了 ${allCalls.length} 次`);
+});
+
+test("催写次数封顶：累计催写 nudgeAttempts >= 2 的自动重试强制关闭催写，直接打断走本地兜底", async t => {
+  const f = managerFixture(t);
+  fs.mkdirSync(path.join(f.root, "data"), { recursive: true });
+  fs.writeFileSync(path.join(f.root, "data", "auto-handoff-locks.json"), JSON.stringify({
+    version: 1,
+    sessions: {
+      [OLD_ID]: {
+        candidateId: "c1", status: "failed", at: f.now - 180_000, backend: "desktop",
+        oldThreadId: OLD_ID, error: "上次催写超时", nudgeAttempts: 2, retryCount: 1
+      }
+    }
+  }));
+  const seen = [];
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => f.now, home: f.home, codexHome: f.codexHome,
+    executor: async (command) => { seen.push(command); return { accepted: true, threadId: NEW_ID }; }
+  });
+  t.after(() => manager.dispose());
+  manager.configure(normalizeOptions({
+    autoHandoffMode: "auto", autoHandoffBackend: "desktop", autoHandoffProjects: [f.project],
+    autoHandoffCodexPath: f.codexExe, monitorProviders: ["pirten"], warnCalls: 70
+  }), f.state);
+  await manager.drain();
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].nudgeFirst, false, "累计催写 >= 2 次的会话重试时绝不再催写，防止把会话烧到 100 次上限");
+});
+
+test("前端 normalizeUiOptions 与后端同步：上限放开到 100，旧默认 75/56 迁移到 70", async () => {
+  const code = fs.readFileSync(new URL("../ui/shared-ui.js", import.meta.url), "utf8");
+  assert.match(code, /warnCalls: 70/);
+  assert.match(code, /maxCalls: 100/);
+  assert.doesNotMatch(code, /Math\.min\(opts\.maxCalls, 95\)/);
+  assert.doesNotMatch(code, /Math\.min\(opts\.warnTurns, 80\)/);
+});

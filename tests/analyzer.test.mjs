@@ -26,24 +26,28 @@ test("交接模板库包含官方要求的 5 小节 HANDOFF.md 结构与标准�
   assert.match(HANDOFF_WRITE_PROMPT, /未完成事项与下一步第一条指令/);
   assert.match(HANDOFF_WRITE_PROMPT, /关键约束与已排雷结论/);
   assert.match(AGENTS_MD_TEMPLATE, /approvals_reviewer = "user"/);
-  assert.match(HANDOFF_WRITE_PROMPT, /56 轮、75 次调用或 220K tokens/);
-  assert.match(AGENTS_MD_TEMPLATE, /80 轮 \/ 95 次调用上限/);
+  assert.match(HANDOFF_WRITE_PROMPT, /70 轮 \/ 70 次调用预警线或 220K tokens/);
+  assert.match(AGENTS_MD_TEMPLATE, /100 轮 \/ 100 次调用上限/);
 });
 
-test("新公告阈值：56 轮 / 75 次预警，80 轮 / 95 次硬上限，旧默认配置自动迁移", () => {
+test("新公告阈值：70 轮 / 70 次预警，100 轮 / 100 次硬上限，旧默认配置自动迁移", () => {
   const defaults = normalizeOptions({});
-  assert.equal(defaults.warnCalls, 75);
-  assert.equal(defaults.maxCalls, 95);
-  assert.equal(defaults.warnTurns, 56);
-  assert.equal(defaults.dangerTurns, 80);
+  assert.equal(defaults.warnCalls, 70);
+  assert.equal(defaults.maxCalls, 100);
+  assert.equal(defaults.warnTurns, 70);
+  assert.equal(defaults.dangerTurns, 95);
   assert.equal(defaults.minQualifyRounds, 15);
   assert.equal(defaults.maxTokens, 250000);
 
   const legacy = normalizeOptions({ warnCalls: 78, warnTurns: 78, dangerTurns: 85, maxCalls: 100 });
-  assert.equal(legacy.warnCalls, 75);
-  assert.equal(legacy.warnTurns, 56);
-  assert.equal(legacy.dangerTurns, 80);
-  assert.equal(legacy.maxCalls, 95);
+  assert.equal(legacy.warnCalls, 70);
+  assert.equal(legacy.warnTurns, 70);
+  assert.equal(legacy.dangerTurns, 95);
+  assert.equal(legacy.maxCalls, 100);
+  const legacy2 = normalizeOptions({ warnCalls: 75, warnTurns: 56, dangerTurns: 80 });
+  assert.equal(legacy2.warnCalls, 70);
+  assert.equal(legacy2.warnTurns, 70);
+  assert.equal(legacy2.dangerTurns, 95);
 
   const custom = normalizeOptions({ warnCalls: 55, warnTurns: 54, dangerTurns: 70, maxCalls: 90 });
   assert.equal(custom.warnCalls, 55);
@@ -52,7 +56,7 @@ test("新公告阈值：56 轮 / 75 次预警，80 轮 / 95 次硬上限，旧�
   assert.equal(custom.maxCalls, 90);
 });
 
-test("仅第 75 次调用或 220K 上下文触发交接预警，工具条目多仅参考不亮交接黄灯/红灯", () => {
+test("仅第 70 次调用或 220K 上下文触发交接预警，工具条目多仅参考不亮交接黄灯/红灯", () => {
   const state = createInitialState(1000);
   recordGatewayRequest(state, { model: "pirten/gpt-6.3-astra", input: "验证新交接阈值" }, { session: "new-limits" }, {}, 1000);
   const session = state.sessions["new-limits"];
@@ -74,13 +78,13 @@ test("仅第 75 次调用或 220K 上下文触发交接预警，工具条目多�
   assert.equal(status.isDangerLimit, false, "工具条目多也不触发硬上限红标");
 
   session.strictTurns = 10;
-  session.totalCalls = 74;
+  session.totalCalls = 69;
   status = evaluateSessionStatus(session, {}, 2000);
   assert.equal(status.isWarnHandoff, false);
-  session.totalCalls = 75;
+  session.totalCalls = 70;
   status = evaluateSessionStatus(session, {}, 2000);
   assert.equal(status.isWarnHandoff, true);
-  assert.match(status.handoffReasons.join("；"), /请求尝试 75\/95/);
+  assert.match(status.handoffReasons.join("；"), /请求尝试 70\/100/);
 
   session.totalCalls = 20;
   session.inputTokens = 220000;

@@ -2,12 +2,15 @@
  * Magpie 异步请求旁路观察钩子入口 (magpie.hooks)
  *
  * 铁律：
- * - onRequest 与 onResponse 永远返回 undefined，绝不修改请求体、模型、头部或流式输出
- * - 任何内部异常全部就地吞掉降级，确保对 Codex -> Magpie -> Pirten 主链路零干扰
+ * - 默认只读旁路观察，onResponse 永远返回 undefined；onRequest 仅在一种情况下改写请求副本：
+ *   发往 Pirten 的 compact 压缩请求若携带不被上游支持的 reasoning.effort="disabled"，仅将该字段修正为
+ *   "high"（不改模型、头部、工具列表与任何文本内容，防止自动压缩必现 HTTP 400「优化已中断」）。
+ * - 普通对话请求绝不改动 reasoning，保护 Persistent 持久思考模式；任何内部异常全部就地吞掉降级。
  */
 
 import os from "node:os";
 import path from "node:path";
+import { fixCompactReasoningEffort } from "./src/compact-guard.mjs";
 import {
   normalizeOptions,
   recordGatewayRequest,
@@ -162,6 +165,17 @@ export function createPirtenHooksRuntime(config = {}) {
       }
       if (res.tracked) {
         dispatchDesktopNotifications(res.notifications, notifyOptions(opts));
+      }
+      // 唯一允许改写的请求参数：Pirten compact 压缩请求的 reasoning.effort="disabled" -> "high"。
+      // 普通对话返回 undefined 不改写，保持 Persistent 映射不受影响。
+      const fixed = fixCompactReasoningEffort(body, ctx);
+      if (fixed) {
+        state.compactEffortGuard = {
+          count: Number(state.compactEffortGuard?.count || 0) + 1,
+          lastAt: now
+        };
+        writeSnapshot(opts, now);
+        return fixed;
       }
     } catch {
       // 严守零干扰原则：钩子内部任何异常绝不向外抛出

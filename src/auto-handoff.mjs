@@ -11,7 +11,7 @@ import { inspectHandoffFile, sensitiveCredentialCount, validateHandoffText } fro
 
 export const AUTO_HANDOFF_MODES = Object.freeze(["preview", "semi", "auto"]);
 export const AUTO_HANDOFF_BACKENDS = Object.freeze(["desktop", "orca", "terminal"]);
-export const HANDOFF_WRITE_MESSAGE = "当前会话已达到建议交接条件（约 56 轮、75 次调用或 220K tokens，满足任一即可）。请立即停止开启新的重构或扩展任务，将手头正在进行的最小改动收尾到可编译/可定位状态，并在项目根目录创建或覆盖写入 `HANDOFF.md`，必须完整包含以下 5 节（严禁写入任何真实 API Key、Token 或私钥）：\n\n" +
+export const HANDOFF_WRITE_MESSAGE = "当前会话已达到建议交接条件（70 轮 / 70 次调用预警线或 220K tokens 上下文阈值，满足任一即可）。请立即停止开启新的重构或扩展任务，将手头正在进行的最小改动收尾到可编译/可定位状态，并在项目根目录创建或覆盖写入 `HANDOFF.md`，必须完整包含以下 5 节（严禁写入任何真实 API Key、Token 或私钥）：\n\n" +
   "1. **当前总目标与验收标准**（一句话说明最终要做成什么、怎么算通过）\n" +
   "2. **已完成改动清单**（精确列出改过的文件路径、关键函数/符号与改动要点）\n" +
   "3. **已运行验证与真实结果**（已执行的命令、通过项、当前仍存在的失败点与原样报错摘要）\n" +
@@ -571,7 +571,7 @@ async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null
     codexHome: command.codexHome || "",
     sessionTitle: command.sessionTitle || "",
     totalCalls: Number(command.totalCalls) || 0,
-    openDesktop: true,
+    openDesktop: command.openDesktop === true,
     statusFile
   };
   fs.writeFileSync(requestFile, JSON.stringify(request, null, 2), { encoding: "utf8", mode: 0o600 });
@@ -579,6 +579,8 @@ async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null
   let child;
   let spawnError = null;
   let exited = false;
+  let startedAtMs = 0;
+  let lastPidCheckAt = 0;
   try {
     child = spawnImpl(command.nodePath, [command.workerPath, requestFile], {
       stdio: "ignore", windowsHide: true, shell: false, detached: true,
@@ -586,6 +588,7 @@ async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null
     });
     child.once("error", error => { spawnError = error; });
     child.once("exit", () => { exited = true; });
+    startedAtMs = Date.now();
     child.unref?.();
     if (child?.pid) {
       try {
@@ -599,7 +602,14 @@ async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null
   let lastProgress = "";
   const deadline = Date.now() + DESKTOP_HANDOFF_TIMEOUT_MS;
   const backend = command.backend === "orca" ? "orca" : "desktop";
+  const workerPid = Number(child?.pid || 0);
   while (Date.now() < deadline) {
+    // 主动探活真实子进程 PID（Bun detached+unref 下 exit 回调可能不触发，不能只靠内存 exited 变量空等 25 分钟）。
+    const nowMs = Date.now();
+    if (!exited && workerPid > 0 && nowMs - startedAtMs > 5000 && nowMs - lastPidCheckAt >= 2000) {
+      lastPidCheckAt = nowMs;
+      if (!isPidAlive(workerPid)) exited = true;
+    }
     let status = null;
     try { status = JSON.parse(fs.readFileSync(statusFile, "utf8")); } catch { /* 等待工作进程写入 */ }
     if (status?.status && HANDOFF_PROGRESS[status.status] && status.status !== lastProgress) {
@@ -607,7 +617,7 @@ async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null
       try { onProgress?.(status.status, status); } catch { /* 进度回调失败不影响执行 */ }
     }
     if (status?.status === "started" || status?.status === "completed" || status?.status === "turn-ended") {
-      return { accepted: true, backend, threadId: status.threadId || "", statusFile, handoffMode: status.handoffMode || "" };
+      return { accepted: true, backend, threadId: status.threadId || "", statusFile, handoffMode: status.handoffMode || "", turnStatus: status.turnStatus || "", originalStopped: status.originalStopped !== false };
     }
     if (status?.status === "uncertain" || (exited && status?.threadCreated)) {
       return { accepted: true, backend, uncertain: true, threadId: status.threadId || "", statusFile };
@@ -617,13 +627,21 @@ async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null
     }
     if (spawnError) throw spawnError;
     if (exited) {
-      // 状态文件缺失不代表绝对无副作用；进程一旦启动过，未知退出也按可能创建处理。
+      if (status?.threadCreated) {
+        return { accepted: true, backend, uncertain: true, threadId: status?.threadId || "", statusFile };
+      }
+      // 真实子进程已退出且明确未创建新会话（worker 早夭）：立即抛错让外层释放锁并进入可恢复流程，不再空等到超时。
+      if (workerPid > 0) {
+        throw new Error("交接工作进程未完成续接即提前退出（未创建新会话）");
+      }
       return { accepted: true, backend, uncertain: true, threadId: status?.threadId || "", statusFile };
     }
     await wait(100);
   }
-  // 超时不能证明没有创建会话；按不确定成功处理，锁死重试入口。
-  return { accepted: true, backend, uncertain: true, statusFile };
+  if (status?.threadCreated) {
+    return { accepted: true, backend, uncertain: true, statusFile };
+  }
+  throw new Error("交接等待超时且未确认创建新会话");
 }
 
 export function launchAutoHandoff(command, onProgress = null, spawnImpl = spawn) {
@@ -685,6 +703,8 @@ export function createAutoHandoffManager(config = {}) {
   const consumedApprovals = new Set();
   const consumedResets = new Set();
   const pending = new Set();
+  // 当前实例内存里正在真实执行的任务集合：锁上的 ownerToken 匹配但集合里没有它，说明执行链已断（僵尸锁），不能豁免恢复。
+  const activeLocalRuns = new Set();
   // 每次插件运行生成新标识；半自动确认必须带本次 runId，重启后遗留的旧确认自动失效。
   const runId = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
   const instanceToken = crypto.randomUUID();
@@ -708,6 +728,63 @@ export function createAutoHandoffManager(config = {}) {
 
   function saveLocks() {
     atomicWrite(lockFile, JSON.stringify(locks, null, 2));
+  }
+
+  // 每次写锁前从磁盘重读合并，避免多个并存 manager 实例用各自过期的内存副本互相覆盖锁。
+  function reloadLocksFromDisk() {
+    try {
+      if (!fs.existsSync(lockFile)) return;
+      const parsed = JSON.parse(fs.readFileSync(lockFile, "utf8"));
+      if (!parsed || typeof parsed.sessions !== "object" || Array.isArray(parsed.sessions)) return;
+      const merged = { ...locks.sessions };
+      for (const [key, value] of Object.entries(parsed.sessions)) {
+        const local = merged[key];
+        if (!local || Number(value?.at || 0) >= Number(local.at || 0) || value?.status === "starting") merged[key] = value;
+      }
+      locks.sessions = merged;
+      locksCorrupt = false;
+    } catch { /* 磁盘暂不可读时保留内存状态 */ }
+  }
+
+  // 跨进程/跨实例文件级原子执行锁：只有拿到该锁的实例才允许真正启动催写与新建会话。
+  function acquireSessionExecLock(sessionId) {
+    if (!sessionId) return null;
+    const dir = path.join(rootDir, "data", "exec-locks");
+    try { fs.mkdirSync(dir, { recursive: true }); } catch { return null; }
+    const file = path.join(dir, `${sessionId.replace(/[^a-zA-Z0-9_-]/g, "")}.lock`);
+    const token = crypto.randomUUID();
+    const payload = JSON.stringify({ pid: process.pid, token, at: clock() });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const fd = fs.openSync(file, "wx");
+        try { fs.writeSync(fd, payload); } finally { fs.closeSync(fd); }
+        return { file, token };
+      } catch (error) {
+        if (error?.code !== "EEXIST") return null;
+        try {
+          const existing = JSON.parse(fs.readFileSync(file, "utf8"));
+          const age = clock() - Number(existing?.at || 0);
+          const pid = Number(existing?.pid || 0);
+          if (age < 180_000 && pid > 0 && isPidAlive(pid)) return null;
+        } catch {
+          // 锁文件损坏且刚创建不久时保守视为占用，避免并发抢入
+          try {
+            const st = fs.statSync(file);
+            if (clock() - st.mtimeMs < 180_000) return null;
+          } catch { return null; }
+        }
+        try { fs.unlinkSync(file); } catch { return null; }
+      }
+    }
+    return null;
+  }
+
+  function releaseSessionExecLock(lockInfo) {
+    if (!lockInfo?.file) return;
+    try {
+      const existing = JSON.parse(fs.readFileSync(lockInfo.file, "utf8"));
+      if (existing?.token === lockInfo.token) fs.unlinkSync(lockInfo.file);
+    } catch { /* 已释放或不可读 */ }
   }
 
   // 查找某个原会话最近一次交接 run 目录的 request/status/worker 元数据（2 秒短缓存避免频繁扫盘）。
@@ -749,7 +826,7 @@ export function createAutoHandoffManager(config = {}) {
   function recoverForeignStartingLock(entry, candidate, previousLock) {
     const sessionId = candidate.sessionId;
     if (!sessionId) return "self";
-    if (previousLock.ownerToken && previousLock.ownerToken === instanceToken) return "self";
+    if (previousLock.ownerToken && previousLock.ownerToken === instanceToken && activeLocalRuns.has(sessionId)) return "self";
     if (recoveringSessions.has(sessionId)) return "handled";
 
     const runInfo = findLatestRunForSession(sessionId, previousLock.at);
@@ -785,19 +862,16 @@ export function createAutoHandoffManager(config = {}) {
       return "handled";
     }
 
-    // 2) 判断旧 worker 进程是否还在正常推进
+    // 2) 判断旧 worker 进程是否还在运行：只要 worker 还活着就绝不强杀、绝不并发接管。
+    // （催写超时已收紧到 90 秒且有请求增量封顶，worker 会自行收尾；强杀活着的 worker 曾导致连环重复催写。）
     const workerPid = Number(runInfo?.worker?.pid || 0);
-    const staleMs = now - lastSignalAt;
     const lockAgeMs = now - Number(previousLock.at || 0);
     if (workerPid > 0 && isPidAlive(workerPid)) {
-      if (staleMs < 90_000) return "foreign-alive";
-      // worker 进程活着但超过 90 秒没有任何状态推进：判定卡死，先终止孤儿 worker 再接管，杜绝双跑
-      try { process.kill(workerPid); } catch { /* 终止失败也由锁与冷却保护 */ }
-    } else {
-      // worker 进程已退出（或没有 pid 记录且长时间无进展）→ 孤儿死锁
-      const deadConfirmed = workerPid > 0 ? lockAgeMs > 8_000 : staleMs > 45_000;
-      if (!deadConfirmed) return "foreign-alive";
+      return "foreign-alive";
     }
+    // worker 已退出或从未记录 PID：必须等锁足够冷却才接管，避免父进程刚写锁还没写出 worker.json 时误接管
+    const deadConfirmed = workerPid > 0 ? lockAgeMs > 20_000 : lockAgeMs > 60_000;
+    if (!deadConfirmed) return "foreign-alive";
 
     // 3) 安全接管：先释放孤儿锁并走一遍正常 validateCandidate 补齐 orcaSessionId/backend 映射，再执行续接
     const handoffFile = path.join(entry.project, "HANDOFF.md");
@@ -806,6 +880,12 @@ export function createAutoHandoffManager(config = {}) {
     const mode = normalizeAutoHandoffMode(options.autoHandoffMode);
 
     recoveringSessions.add(sessionId);
+    candidate.nudgeAttempts = Number(previousLock.nudgeAttempts || candidate.nudgeAttempts || 0);
+    reloadLocksFromDisk();
+    if (locks.sessions[sessionId] && Number(locks.sessions[sessionId].at || 0) > Number(previousLock.at || 0)) {
+      recoveringSessions.delete(sessionId);
+      return "handled";
+    }
     delete locks.sessions[sessionId];
     try { saveLocks(); } catch { /* 忽略 */ }
     entry.cooldownUntil = 0;
@@ -845,8 +925,10 @@ export function createAutoHandoffManager(config = {}) {
 
     notify();
     track(
-      executeCandidate(entry, candidate, true, { resumeFromExistingHandoff: handoffReady })
-        .finally(() => { recoveringSessions.delete(sessionId); })
+      executeCandidate(entry, candidate, true, {
+        resumeFromExistingHandoff: handoffReady,
+        directLocalFallback: !handoffReady
+      }).finally(() => { recoveringSessions.delete(sessionId); })
     );
     return "handled";
   }
@@ -980,6 +1062,16 @@ export function createAutoHandoffManager(config = {}) {
     candidate.profile = match.profile;
     const selectedBackends = normalizeAutoHandoffBackends(options);
     candidate.backend = selectAutoHandoffBackend(match.profile, selectedBackends[0]);
+    // 未达红线（waiting）时也立即按多选归属规则解析后端，不能统一显示 selectedBackends[0]
+    // （否则勾选了 ["orca","desktop"] 时，纯桌面会话在 waiting 阶段会被误标成 Orca）。
+    if (selectedBackends.length >= 2) {
+      const pick = resolveBackendForMultiSelect(match, candidate, dependencies(), selectedBackends);
+      if (pick?.backend) {
+        candidate.backend = pick.backend;
+        candidate.orcaSessionId = pick.orcaSessionId || "";
+        candidate.orcaModality = pick.orcaModality || "";
+      }
+    }
     candidate.sessionTitle = typeof session.title === "string" ? session.title.slice(0, 160) : "";
     candidate.sessionCreatedAt = Number(session.createdAt) || 0;
     candidate.lastActivityAt = Number(session.lastActivityAt) || 0;
@@ -1022,25 +1114,52 @@ export function createAutoHandoffManager(config = {}) {
       if (previousLock.status === "starting") {
         const recovery = recoverForeignStartingLock(entry, candidate, previousLock);
         if (recovery === "handled") return;
-        if (candidate.status !== "starting" || recovery === "foreign-alive") {
-          candidate.status = "starting";
-          candidate.canApprove = false;
-          candidate.reason = recovery === "foreign-alive"
-            ? "上次启动的交接进程仍在后台运行，继续等待其完成（若卡死超 90 秒会自动断点接管）"
-            : "该原会话正在交接中（先催写 HANDOFF.md，再创建新会话），不会重复启动";
+        candidate.status = "starting";
+        candidate.canApprove = false;
+        if (recovery === "foreign-alive") {
+          candidate.reason = "上次启动的交接进程仍在后台运行，继续等待其完成（催写超时或中断后会自动断点接管）";
+        } else if (!candidate.reason || /尚未达到|未找到|可以交接|上次交接未完成/.test(candidate.reason)) {
+          candidate.reason = "该原会话正在交接中（先催写 HANDOFF.md，再创建新会话），不会重复启动";
         }
+        return;
       } else if (previousLock.status === "launched") {
         candidate.status = "launched";
         candidate.canApprove = false;
         const newShort = previousLock.newThreadId ? String(previousLock.newThreadId).slice(0, 8) : "";
-        candidate.reason = (previousLock.backend === "desktop"
-          ? "已通过桌面接口完成交接发起，新桌面会话已创建（不会重复启动）"
-          : "该原会话已发起交接，不会重复启动") + (newShort ? `（新会话 #${newShort}）` : "");
+        if (previousLock.backend === "desktop") {
+          const base = previousLock.originalStopped === false
+            ? "原会话停止状态未确认，新会话已创建（请核对原会话未在跑）"
+            : (previousLock.handoffMode === "nudged" || previousLock.handoffMode === "reused-handoff"
+              ? "已完成桌面催写交接并创建新会话（不会重复启动）"
+              : "已通过桌面接口打断原会话并确认停止，已用最新上下文创建新会话（不会重复启动）");
+          const turnNote = previousLock.turnStatus && previousLock.turnStatus !== "completed"
+            ? `；首轮响应未完整结束（${previousLock.turnStatus}），如未自动推进可在新会话发「继续」` : "";
+          candidate.reason = base + (newShort ? `（新会话 #${newShort}）` : "") + turnNote;
+        } else {
+          candidate.reason = ("该原会话已发起交接，不会重复启动") + (newShort ? `（新会话 #${newShort}）` : "");
+        }
+        return;
       } else {
-        candidate.status = "failed";
-        candidate.reason = "该原会话上次交接未完成，不会自动重试" + (previousLock.error ? `：${previousLock.error}` : "");
+        // 未创建新会话的失败（worker 早夭、催写未完成、CLI 临时异常等）在全自动模式下允许冷却后有限重试（最多 3 次）；
+        // 已创建过新会话（newThreadId 非空）绝不自动重试，防止重复建会话。
+        const retryCount = Number(previousLock.retryCount || 0);
+        const canAutoRetry = options.autoHandoffMode === "auto" &&
+          !previousLock.newThreadId &&
+          retryCount < 3 &&
+          clock() - Number(previousLock.at || 0) >= 60_000;
+        if (canAutoRetry) {
+          delete locks.sessions[candidate.sessionId];
+          try { saveLocks(); } catch { /* 忽略落盘失败，内存锁已释放 */ }
+          candidate.retryCount = retryCount + 1;
+          candidate.nudgeAttempts = Number(previousLock.nudgeAttempts || candidate.nudgeAttempts || 0);
+          // 不 return，继续走下方红线与后端检查
+        } else {
+          candidate.status = "failed";
+          candidate.reason = "该原会话上次交接未完成，不会自动重试" + (previousLock.error ? `：${previousLock.error}` : "");
+          return;
+        }
       }
-      return;
+      if (candidate.status === "failed") return;
     }
     if (!isHandoffRedline(match, options)) {
       candidate.status = "waiting";
@@ -1225,6 +1344,29 @@ export function createAutoHandoffManager(config = {}) {
   }
 
   async function executeCandidate(entry, candidate, automatic, overrides = {}) {
+    if (!candidate?.sessionId) return false;
+    reloadLocksFromDisk();
+    if (activeLocalRuns.has(candidate.sessionId)) return false;
+    if (locks.sessions[candidate.sessionId] && !overrides.resumeFromExistingHandoff && !overrides.directLocalFallback) return false;
+    const execLock = acquireSessionExecLock(candidate.sessionId);
+    if (!execLock) {
+      candidate.status = "waiting";
+      candidate.canApprove = false;
+      candidate.reason = "另一交接执行实例正在处理该会话，本次跳过以防重复催写";
+      notify();
+      return false;
+    }
+    activeLocalRuns.add(candidate.sessionId);
+    try {
+      reloadLocksFromDisk();
+      return await executeCandidateInner(entry, candidate, automatic, overrides);
+    } finally {
+      activeLocalRuns.delete(candidate.sessionId);
+      releaseSessionExecLock(execLock);
+    }
+  }
+
+  async function executeCandidateInner(entry, candidate, automatic = false, overrides = {}) {
     const mode = normalizeAutoHandoffMode(options.autoHandoffMode);
     if (mode === "preview" || (automatic && mode !== "auto")) return false;
     if (candidate.status !== "ready") return false;
@@ -1259,7 +1401,13 @@ export function createAutoHandoffManager(config = {}) {
       }
       candidate.profile = match.profile;
       const command = buildAutoHandoffCommand(candidate, dependencies());
-      command.nudgeFirst = options.autoHandoffNudgeFirst !== false;
+      const priorNudgeAttempts = Number(candidate.nudgeAttempts || previousLock?.nudgeAttempts || 0);
+      // 桌面端默认直接打断原会话并用本地最新上下文续接：桌面 App 独占 active writer 时外部催写必失败且用户看不到对话；
+      // Orca 终端可直接把催写送进原终端会话，保留催写（同样受次数硬上限约束）。
+      command.nudgeFirst = command.backend === "desktop" ? false : (options.autoHandoffNudgeFirst !== false);
+      command.openDesktop = options.autoHandoffOpenDesktop === true;
+      // 催写次数硬上限：累计催写 >= 2 次仍未成功交接的会话，直接打断并用本地最新记录续接，绝不无限催写烧到 100 次上限
+      if (overrides.directLocalFallback || priorNudgeAttempts >= 2 || command.backend === "desktop") command.nudgeFirst = false;
       if (overrides.resumeFromExistingHandoff || candidate.resumeFromExistingHandoff) {
         command.resumeFromExistingHandoff = true;
       }
@@ -1267,11 +1415,16 @@ export function createAutoHandoffManager(config = {}) {
         throw new Error("当前会话需要人工审批或启动方式为终端，无法自动发送催写指令");
       }
       candidate.backend = command.backend;
+      candidate.nudgeAttempts = command.nudgeFirst ? priorNudgeAttempts + 1 : priorNudgeAttempts;
+      reloadLocksFromDisk();
+      if (locks.sessions[candidate.sessionId] && locks.sessions[candidate.sessionId].status !== "failed") return false;
       locks.sessions[candidate.sessionId] = {
         candidateId: candidate.id, status: "starting", at: clock(), backend: command.backend,
         oldThreadId: command.oldThreadId,
         orcaSessionId: command.orcaSessionId || "",
         orcaModality: command.modality || "",
+        nudgeAttempts: candidate.nudgeAttempts,
+        retryCount: Number(candidate.retryCount || previousLock?.retryCount || 0),
         ownerToken: instanceToken,
         ownerPid: process.pid
       };
@@ -1288,7 +1441,9 @@ export function createAutoHandoffManager(config = {}) {
       }
       setAction("starting", command.resumeFromExistingHandoff
         ? "正在断点恢复：复用已写好的 HANDOFF.md 直接新建续接会话（不重复催写）"
-        : "正在向原会话发送催写并等待生成 HANDOFF.md（若原会话已无法写入将自动用本地记录兜底续接）");
+        : (command.nudgeFirst === false
+          ? "正在打断原会话当前任务并确认停止，随后用最新本地对话记录生成上下文并新建续接会话（不做外部假催写）"
+          : "正在向原会话发送催写并等待生成 HANDOFF.md（若原会话已无法写入将自动用本地记录兜底续接）"));
       notify();
       const onProgress = (stage) => {
         const message = HANDOFF_PROGRESS[stage];
@@ -1302,7 +1457,12 @@ export function createAutoHandoffManager(config = {}) {
         candidateId: candidate.id, status: "launched", at: clock(), backend: command.backend,
         oldThreadId: command.oldThreadId, orcaSessionId: command.orcaSessionId || "",
         orcaModality: command.modality || "",
-        newThreadId: launchResult?.threadId || ""
+        newThreadId: launchResult?.threadId || "",
+        originalStopped: launchResult?.originalStopped !== false,
+        handoffMode: launchResult?.handoffMode || (command.nudgeFirst === false ? "fallback" : ""),
+        turnStatus: launchResult?.turnStatus || "completed",
+        nudgeAttempts: candidate.nudgeAttempts,
+        retryCount: Number(candidate.retryCount || previousLock?.retryCount || 0)
       };
       saveLocks();
       entry.cooldownUntil = clock() + PROJECT_HANDOFF_COOLDOWN_MS;
@@ -1317,7 +1477,9 @@ export function createAutoHandoffManager(config = {}) {
         if (directLocal) {
           candidate.reason = command.backend === "orca"
             ? `已直接打断原会话并用本地最新记录生成脱敏上下文，在 Orca 新建${(command.orcaTargetSurface || command.modality) === "terminal" ? "终端代理（CLI）" : "聊天（Chat）"}发送续接任务，待核对`
-            : "已直接打断原会话并用本地最新记录生成脱敏上下文，新建桌面会话发送续接任务，待核对";
+            : (launchResult?.turnStatus && launchResult.turnStatus !== "completed"
+              ? `已打断并确认原会话停止，已新建桌面会话续接（新会话首轮状态 ${launchResult.turnStatus}，未完整结束时可在新会话发「继续」）`
+              : "已打断并确认原会话停止，已用最新本地对话记录生成上下文并新建桌面会话续接");
         } else if (command.backend === "orca") {
           candidate.reason = (command.orcaTargetSurface || command.modality) === "terminal"
             ? "已通过 Orca 先向原会话发送催写并校验新的 HANDOFF.md，再在 Orca 新建终端代理（CLI）会话发送续接任务，待核对"
@@ -1341,8 +1503,9 @@ export function createAutoHandoffManager(config = {}) {
       if (candidate.sessionId) {
         locks.sessions[candidate.sessionId] = {
           candidateId: candidate.id, status: "failed", at: clock(), backend: candidate.backend,
-          oldThreadId: candidate.clientSessionId || "", orcaSessionId: candidate.orcaSessionId || "",
-          error: message
+          oldThreadId: candidate.clientSessionId || candidate.sessionId || "", orcaSessionId: candidate.orcaSessionId || "",
+          error: message,
+          retryCount: Number(candidate.retryCount || 0)
         };
         try { saveLocks(); } catch { /* 保留内存失败状态 */ }
       }
