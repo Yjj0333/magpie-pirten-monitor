@@ -1329,7 +1329,13 @@
       const status = document.createElement("span");
       const statusName = candidate ? candidate.status : "none";
       status.className = "handoff-candidate-status " + statusName;
-      status.textContent = statusLabels[statusName] || statusName;
+      let statusText = statusLabels[statusName] || statusName;
+      if (statusName === "waiting") {
+        if (candidate.waitingKind === "running") statusText = "运行中";
+        else if (candidate.waitingKind === "unmatched") statusText = "未找到会话";
+        else if (candidate.waitingKind === "threshold") statusText = "未达预警";
+      }
+      status.textContent = statusText;
       side.appendChild(status);
       if (candidate && candidate.canApprove && mode === "semi" && candidate.status === "ready") {
         const approve = document.createElement("button");

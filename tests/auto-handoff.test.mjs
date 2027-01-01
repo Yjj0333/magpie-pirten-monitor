@@ -178,6 +178,75 @@ test("文件不变也会随原会话达到预警而更新候选，执行前状�
   assert.equal(manager.getView().projects[0].candidate.status, "waiting");
 });
 
+test("同项目运行中的会话应显示运行中并保留会话身份，响应结束后立即变为可交接", async t => {
+  const f = fixture(t);
+  f.session.inFlightCount = 1;
+  const calls = [];
+  const manager = managerFor(f, calls);
+  t.after(() => manager.dispose());
+  manager.configure({ ...f.options, autoHandoffMode: "auto" }, f.state);
+  let candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "waiting");
+  assert.equal(candidate.waitingKind, "running");
+  assert.equal(candidate.sessionShortId, "session-1");
+  assert.ok(candidate.profile);
+  assert.match(candidate.reason, /运行/);
+  assert.equal(calls.length, 0, "运行中不得执行交接");
+
+  fs.writeFileSync(path.join(f.project, "HANDOFF.md"), HANDOFF + "当前会话新写入的交接内容。\n");
+  manager.tick(f.state);
+  candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "waiting");
+  assert.equal(candidate.waitingKind, "running", "文件变化后仍需等本轮请求结束");
+  assert.equal(calls.length, 0);
+
+  f.session.inFlightCount = 0;
+  manager.tick(f.state);
+  await manager.drain();
+  candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "launched");
+  assert.equal(candidate.waitingKind, "");
+  assert.equal(calls.length, 1, "响应结束后应立刻识别为可交接并按全自动执行");
+});
+
+test("只有已归档会话时不冒充未达预警，并清除残留的旧会话信息", t => {
+  const f = fixture(t);
+  f.session.archived = true;
+  const calls = [];
+  const manager = managerFor(f, calls);
+  t.after(() => manager.dispose());
+  manager.configure({ ...f.options, autoHandoffMode: "semi" }, f.state);
+  const candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "waiting");
+  assert.equal(candidate.waitingKind, "unmatched");
+  assert.equal(candidate.sessionShortId, "");
+  assert.equal(candidate.profile, null);
+  assert.match(candidate.reason, /已归档/);
+});
+
+test("请求进入与响应结束都会立即触发自动交接重新评估", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pirten-handoff-tick-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let ticks = 0;
+  const manager = {
+    configure() {},
+    tick() { ticks += 1; },
+    getView() { return { mode: "preview", backend: "desktop", projects: [], dependencies: {}, lastAction: null, locksCorrupt: false }; },
+    dispose() {}
+  };
+  const runtime = createPirtenHooksRuntime({
+    rootDir: root, home: path.join(root, "home"), autoHandoffManager: manager,
+    disableBackgroundTick: true, notifyLogFile: false, rearmThresholdNotifications: false
+  });
+  t.after(() => runtime.dispose());
+  const ctx = { session: "tick-session", provider: "pirten" };
+  await runtime.onRequest({ model: "pirten/gpt-6.3-astra", input: "hello tick" }, ctx);
+  assert.equal(ticks, 1, "请求一进入就刷新自动交接，不应等服务结束后才识别");
+  await runtime.onResponse({ output: [{ type: "message", role: "assistant", content: "done" }] },
+    Object.assign(ctx, { status: 200 }));
+  assert.equal(ticks, 2, "响应结束应再次触发自动交接评估");
+});
+
 test("预演期间出现的文件在切换全自动时成为旧基线，不补跑", async t => {
   const f = fixture(t);
   const calls = [];

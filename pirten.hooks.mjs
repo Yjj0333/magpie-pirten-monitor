@@ -145,6 +145,10 @@ export function createPirtenHooksRuntime(config = {}) {
           recentRequestPreviews.length = REQUEST_PREVIEW_HISTORY_LIMIT;
         }
       }
+      if (res.tracked) {
+        // 请求一进入就重新评估，让自动交接立即显示“原会话运行中”，而不是停留在旧状态。
+        autoHandoff.tick(state);
+      }
       if (res.tracked || redactionPreview.recorded) {
         writeSnapshot(opts, now);
       }
@@ -166,6 +170,8 @@ export function createPirtenHooksRuntime(config = {}) {
       ctxRequestMap.delete(ctx);
       const res = recordGatewayResponse(state, reply, ctx, opts, now, boundReqId);
       if (res.tracked) {
+        // 响应结束即解除“运行中”，立刻按最新预警状态、HANDOFF 内容和全自动基线重新评估。
+        autoHandoff.tick(state);
         writeSnapshot(opts, now);
         dispatchDesktopNotifications(res.notifications, notifyOptions(opts));
       }

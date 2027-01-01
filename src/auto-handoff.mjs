@@ -386,28 +386,59 @@ export function createAutoHandoffManager(config = {}) {
 
   function matchingSession(project) {
     const matches = [];
+    const running = [];
+    const archived = [];
     for (const session of Object.values(state.sessions || {})) {
       try {
-        if (!session || session.archived || session.inFlightCount > 0 || session.kind === "background_memory") continue;
+        if (!session || session.kind === "background_memory") continue;
         if (!options.monitorProviders?.includes(session.provider)) continue;
         const rollout = findRollout(session, config.codexHome || path.join(config.home || os.homedir(), ".codex"));
         const profile = readCodexSessionProfile(rollout);
         if (!profile || profile.id !== (session.clientSessionId || session.id) || !samePath(profile.cwd, project)) continue;
         const status = evaluateSessionStatus(session, options, clock());
-        matches.push({ session, profile, rollout, status });
+        const item = { session, profile, rollout, status };
+        if (session.archived) archived.push(item);
+        else if (session.inFlightCount > 0) running.push(item);
+        else matches.push(item);
       } catch {
         // 单个客户端记录损坏时跳过，不影响其他会话。
       }
+    }
+    // 同项目有会话正在运行时，它才是当前原会话；绝不能越过它去匹配更早的空闲会话。
+    if (running.length > 0) {
+      running.sort((a, b) => (b.session.lastActivityAt || 0) - (a.session.lastActivityAt || 0));
+      return { ...running[0], running: true };
     }
     matches.sort((a, b) => (b.session.lastActivityAt || 0) - (a.session.lastActivityAt || 0));
     if (matches.length > 1 && (matches[0].session.lastActivityAt || 0) - (matches[1].session.lastActivityAt || 0) < 300_000) {
       return { ambiguous: true };
     }
-    return matches[0] || null;
+    if (matches.length > 0) return matches[0];
+    if (archived.length > 0) return { archivedOnly: true, count: archived.length };
+    return null;
+  }
+
+  function attachSession(candidate, match) {
+    candidate.sessionId = match.session.id;
+    candidate.clientSessionId = match.session.clientSessionId || match.session.id;
+    candidate.provider = match.session.provider;
+    candidate.model = match.session.primaryModel;
+    candidate.profile = match.profile;
+    candidate.backend = selectAutoHandoffBackend(match.profile, options.autoHandoffBackend);
+  }
+
+  function clearSession(candidate) {
+    delete candidate.sessionId;
+    delete candidate.clientSessionId;
+    candidate.provider = "";
+    candidate.model = "";
+    candidate.profile = null;
+    candidate.backend = "";
   }
 
   function validateCandidate(entry, candidate, text, initial = false) {
     candidate.canApprove = false;
+    candidate.waitingKind = "";
     const missing = REQUIRED_SECTIONS.filter(section => !text.includes(section));
     if (missing.length > 0) {
       candidate.status = "blocked";
@@ -430,25 +461,35 @@ export function createAutoHandoffManager(config = {}) {
     }
     const match = matchingSession(entry.project);
     if (match?.ambiguous) {
+      clearSession(candidate);
       candidate.status = "blocked";
       candidate.reason = "同一项目存在多个近期会话，无法安全确定原会话";
+    } else if (match?.running) {
+      attachSession(candidate, match);
+      candidate.status = "waiting";
+      candidate.waitingKind = "running";
+      candidate.reason = "已识别原会话，但本轮请求仍在运行；等响应结束后再评估交接";
+    } else if (match?.archivedOnly) {
+      clearSession(candidate);
+      candidate.status = "waiting";
+      candidate.waitingKind = "unmatched";
+      candidate.reason = `同项目有 ${match.count} 个会话已归档，不参与自动交接；请保留未归档的当前会话`;
     } else if (!match) {
+      clearSession(candidate);
       candidate.status = "waiting";
-      candidate.reason = "未匹配到同项目、已结束且属于监控范围的 Codex 会话";
+      candidate.waitingKind = "unmatched";
+      candidate.reason = "未找到同项目、属于监控范围的 Codex 会话";
     } else if (!match.status.isWarnHandoff && !match.status.isDangerLimit) {
+      attachSession(candidate, match);
       candidate.status = "waiting";
-      candidate.reason = "原会话尚未达到本地交接预警线";
+      candidate.waitingKind = "threshold";
+      candidate.reason = "已识别原会话，但尚未达到交接预警线（56 条目 / 67 次调用 / 180K 上下文任一）";
     } else {
-      candidate.sessionId = match.session.id;
-      candidate.clientSessionId = match.session.clientSessionId || match.session.id;
-      candidate.provider = match.session.provider;
-      candidate.model = match.session.primaryModel;
-      candidate.profile = match.profile;
+      attachSession(candidate, match);
       const previousLock = locks.sessions[candidate.sessionId];
       const profileError = validateProfile(candidate.profile);
       const deps = dependencies();
-      const backend = selectAutoHandoffBackend(candidate.profile, deps.backend);
-      candidate.backend = backend;
+      const backend = candidate.backend;
       if (previousLock && ["starting", "launched"].includes(previousLock.status)) {
         candidate.status = previousLock.status === "starting" ? "starting" : "launched";
         candidate.reason = "该原会话已有交接执行锁，不会重复启动";
@@ -531,11 +572,22 @@ export function createAutoHandoffManager(config = {}) {
         return false;
       }
       const match = matchingSession(entry.project);
-      const stillWarned = match && !match.ambiguous && (match.status.isWarnHandoff || match.status.isDangerLimit);
+      const stillWarned = match && !match.ambiguous && !match.running && (match.status.isWarnHandoff || match.status.isDangerLimit);
       if (!stillWarned || match.session.id !== candidate.sessionId) {
         candidate.status = match?.ambiguous ? "blocked" : "waiting";
         candidate.canApprove = false;
-        candidate.reason = match?.ambiguous ? "执行前出现多个近期会话，已取消本次交接" : "执行前原会话状态已变化，已取消本次交接";
+        if (match?.running) {
+          attachSession(candidate, match);
+          candidate.waitingKind = "running";
+          candidate.reason = "原会话正在运行（有在途请求），已取消本次交接";
+        } else if (match?.ambiguous) {
+          clearSession(candidate);
+          candidate.reason = "执行前出现多个近期会话，已取消本次交接";
+        } else {
+          if (match?.session) attachSession(candidate, match);
+          else clearSession(candidate);
+          candidate.reason = "执行前原会话状态已变化，已取消本次交接";
+        }
         notify();
         return false;
       }
@@ -675,6 +727,7 @@ export function createAutoHandoffManager(config = {}) {
             effort: entry.candidate.profile.effort || ""
           } : null,
           status: entry.candidate.status,
+          waitingKind: entry.candidate.waitingKind || "",
           reason: entry.candidate.reason,
           canApprove: entry.candidate.canApprove === true,
           isNew: entry.candidate.isNew === true,
