@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { runDesktopHandoff, runOrcaHandoff, normalizeOrcaHandoffRequest, normalizeDesktopHandoffRequest, openCodexDesktopThread, continuationThreadNameFromTitle, buildContinuationThreadName, matchingProjectId, readDesktopThreadProjectId, resolveDesktopProjectAssignment, computeMaxNudgeRequests } from "../src/auto-handoff-worker.mjs";
+import { runDesktopHandoff, runOrcaHandoff, normalizeOrcaHandoffRequest, normalizeDesktopHandoffRequest, openCodexDesktopThread, continuationThreadNameFromTitle, buildContinuationThreadName, matchingProjectId, readDesktopThreadProjectId, readDesktopThreadProject, resolveDesktopProjectAssignment, resolveDesktopProjectAssignmentInfo, resolveDesktopLegacyProjectId, writeDesktopThreadProjectAssignment, computeMaxNudgeRequests } from "../src/auto-handoff-worker.mjs";
 import { HANDOFF_WRITE_MESSAGE, HANDOFF_RESUME_MESSAGE } from "../src/auto-handoff.mjs";
 
 const OLD_THREAD_ID = "11111111-1111-4111-8111-111111111111";
@@ -1028,4 +1028,71 @@ test("自动交接项目继承：从桌面状态 SQLite 读取原会话归属并
   t.after(() => fs.rmSync(home2, { recursive: true, force: true }));
   const fallback = await matchingProjectId(fakeClient, project, OLD_THREAD_ID, { codexHome: home2 });
   assert.equal(fallback, "");
+});
+
+test("桌面项目归属解析：同时保留桌面本地 legacy ID 与 app-server projectId，支持正向/反向映射", () => {
+  const assignments = { [OLD_THREAD_ID]: { projectKind: "local", projectId: "legacy-project-1" } };
+  const legacyMap = { "local:C:\\Users\\tester\\.codex": { "legacy-project-1": "app-project-target" } };
+  assert.deepEqual(resolveDesktopProjectAssignmentInfo(OLD_THREAD_ID, assignments, legacyMap), {
+    legacyProjectId: "legacy-project-1", serverProjectId: "app-project-target"
+  });
+  // 少数版本归属里直接写 app-server projectId 时，反查回桌面侧边栏用的 legacy ID
+  assert.deepEqual(resolveDesktopProjectAssignmentInfo("t2", { t2: { projectId: "app-project-target" } }, legacyMap), {
+    legacyProjectId: "legacy-project-1", serverProjectId: "app-project-target"
+  });
+  assert.deepEqual(resolveDesktopProjectAssignmentInfo("missing", assignments, legacyMap), { legacyProjectId: "", serverProjectId: "" });
+});
+
+test("桌面交接写回本地项目归属：新会话加入原会话所在项目并移出未分组，保留其它会话归属", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pirten-desktop-assign-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const otherThread = "44444444-4444-4444-8444-444444444444";
+  const newThread = "55555555-5555-4555-8555-555555555555";
+  await writeDesktopStateSqlite(home, [
+    { key: "thread-project-assignments", value: {
+      [OLD_THREAD_ID]: { projectKind: "local", projectId: "legacy-novel" },
+      [otherThread]: { projectKind: "local", projectId: "legacy-other" }
+    } },
+    { key: "app-server-project-id-by-legacy-project-id-by-host", value: { "local:C:\\Users\\tester\\.codex": { "legacy-novel": "project-novel", "legacy-other": "project-other" } } },
+    { key: "thread-project-membership-host-ids", value: { [OLD_THREAD_ID]: "local" } },
+    { key: "projectless-thread-ids", value: [newThread, otherThread] }
+  ]);
+  assert.deepEqual(await readDesktopThreadProject(OLD_THREAD_ID, home), { legacyProjectId: "legacy-novel", serverProjectId: "project-novel" });
+  assert.equal(await resolveDesktopLegacyProjectId(OLD_THREAD_ID, "project-novel", home), "legacy-novel");
+  // 原会话没有归属记录时，也可靠 legacy→app-server 映射反查出目标项目对应的本地 ID
+  assert.equal(await resolveDesktopLegacyProjectId("66666666-6666-4666-8666-666666666666", "project-other", home), "legacy-other");
+
+  assert.equal(await writeDesktopThreadProjectAssignment(newThread, "legacy-novel", home), true);
+  assert.deepEqual(await readDesktopThreadProject(newThread, home), { legacyProjectId: "legacy-novel", serverProjectId: "project-novel" });
+
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(path.join(home, ".codex-global-state.sqlite"), { readOnly: true });
+  try {
+    const rows = Object.fromEntries(db.prepare("SELECT key, value FROM settings WHERE scope = 'global'").all().map(r => [r.key, JSON.parse(r.value)]));
+    assert.deepEqual(rows["thread-project-assignments"][newThread], { projectKind: "local", projectId: "legacy-novel" });
+    assert.deepEqual(rows["thread-project-assignments"][otherThread], { projectKind: "local", projectId: "legacy-other" }, "不能覆盖其它会话的项目归属");
+    assert.equal(rows["thread-project-membership-host-ids"][newThread], "local");
+    assert.deepEqual(rows["projectless-thread-ids"], [otherThread], "只把新会话移出未分组，其它会话保持原样");
+  } finally { db.close(); }
+});
+
+test("桌面交接：外部 app-server 新建会话后同步写回桌面端本地项目归属（同目录多项目时落在原会话所在项目）", async t => {
+  const f = fixture(t);
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pirten-desktop-handoff-assign-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  await writeDesktopStateSqlite(home, [
+    { key: "thread-project-assignments", value: { [OLD_THREAD_ID]: { projectKind: "local", projectId: "legacy-novel" } } },
+    { key: "app-server-project-id-by-legacy-project-id-by-host", value: { "local:C:\\Users\\tester\\.codex": { "legacy-novel": "project-1" } } },
+    { key: "thread-project-membership-host-ids", value: {} },
+    { key: "projectless-thread-ids", value: [] }
+  ]);
+  const result = await runDesktopHandoff(f.request, makeNudgeDeps(f, "write-handoff", {
+    codexHome: home,
+    resolveDesktopLegacyId: resolveDesktopLegacyProjectId,
+    writeDesktopProjectAssignment: writeDesktopThreadProjectAssignment
+  }));
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.threadId, NEW_THREAD_ID);
+  assert.equal(result.desktopProjectAssigned, true, "必须把 app-server projectId 对应的桌面本地项目归属写进新会话");
+  assert.deepEqual(await readDesktopThreadProject(NEW_THREAD_ID, home), { legacyProjectId: "legacy-novel", serverProjectId: "project-1" });
 });

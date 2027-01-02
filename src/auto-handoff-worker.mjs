@@ -334,26 +334,46 @@ function parseJsonObject(text) {
  * Codex 桌面端把用户的项目归属存在本地状态里（thread-project-assignments），
  * 其 projectId 可能是旧版 legacy id，需要再通过 app-server-project-id-by-legacy-project-id-by-host 映射到 app-server 的 project id。
  */
-export function resolveDesktopProjectAssignment(threadId, assignments, legacyToAppByHost) {
-  if (!threadId || !assignments || typeof assignments !== "object") return "";
+export function resolveDesktopProjectAssignmentInfo(threadId, assignments, legacyToAppByHost) {
+  const empty = { legacyProjectId: "", serverProjectId: "" };
+  if (!threadId || !assignments || typeof assignments !== "object") return empty;
   const entry = assignments[threadId];
   const raw = typeof entry === "string" ? entry : entry?.projectId;
-  if (typeof raw !== "string" || !raw.trim()) return "";
+  if (typeof raw !== "string" || !raw.trim()) return empty;
   const candidate = raw.trim();
-  if (legacyToAppByHost && typeof legacyToAppByHost === "object") {
-    for (const mapping of Object.values(legacyToAppByHost)) {
-      if (mapping && typeof mapping === "object" && typeof mapping[candidate] === "string" && mapping[candidate].trim()) {
-        return mapping[candidate].trim();
+  const mappings = legacyToAppByHost && typeof legacyToAppByHost === "object" ? Object.values(legacyToAppByHost) : [];
+  // 桌面端归属里存的通常是 legacy（本地项目）ID，需要映射成 app-server 的 projectId。
+  for (const mapping of mappings) {
+    if (mapping && typeof mapping === "object" && typeof mapping[candidate] === "string" && mapping[candidate].trim()) {
+      return { legacyProjectId: candidate, serverProjectId: mapping[candidate].trim() };
+    }
+  }
+  // 少数版本可能已经直接把 app-server projectId 写进归属，这里反向映射回桌面侧边栏用的 legacy ID。
+  for (const mapping of mappings) {
+    if (!mapping || typeof mapping !== "object") continue;
+    for (const [legacy, server] of Object.entries(mapping)) {
+      if (typeof server === "string" && server.trim() === candidate && legacy.trim()) {
+        return { legacyProjectId: legacy.trim(), serverProjectId: candidate };
       }
     }
   }
-  return candidate;
+  return { legacyProjectId: candidate, serverProjectId: candidate };
+}
+
+export function resolveDesktopProjectAssignment(threadId, assignments, legacyToAppByHost) {
+  return resolveDesktopProjectAssignmentInfo(threadId, assignments, legacyToAppByHost).serverProjectId;
+}
+
+function resolveCodexHomeDir(codexHome = "") {
+  return typeof codexHome === "string" && path.isAbsolute(codexHome)
+    ? codexHome
+    : (process.env.CODEX_HOME && path.isAbsolute(process.env.CODEX_HOME) ? process.env.CODEX_HOME : path.join(os.homedir(), ".codex"));
 }
 
 async function readDesktopSettingsRows(codexHome) {
   const sqliteFile = path.join(codexHome, ".codex-global-state.sqlite");
   if (!fs.statSync(sqliteFile, { throwIfNoEntry: false })?.isFile()) return null;
-  const sql = "SELECT key, value FROM settings WHERE key IN ('thread-project-assignments', 'app-server-project-id-by-legacy-project-id-by-host')";
+  const sql = "SELECT key, value FROM settings WHERE scope = 'global' AND key IN ('thread-project-assignments', 'app-server-project-id-by-legacy-project-id-by-host')";
   let db = null;
   try {
     let rows;
@@ -378,32 +398,132 @@ async function readDesktopSettingsRows(codexHome) {
   }
 }
 
-// 只读解析原会话在 Codex 桌面里的项目归属；不修改任何桌面状态文件。
-export async function readDesktopThreadProjectId(threadId, codexHome = "") {
-  if (!threadId) return "";
-  const home = typeof codexHome === "string" && path.isAbsolute(codexHome)
-    ? codexHome
-    : (process.env.CODEX_HOME && path.isAbsolute(process.env.CODEX_HOME) ? process.env.CODEX_HOME : path.join(os.homedir(), ".codex"));
+async function readDesktopProjectSettings(codexHome) {
+  const home = resolveCodexHomeDir(codexHome);
   try {
     const rows = await readDesktopSettingsRows(home);
     if (rows) {
-      const assignments = parseJsonObject(rows["thread-project-assignments"]);
-      const legacyMap = parseJsonObject(rows["app-server-project-id-by-legacy-project-id-by-host"]);
-      const projectId = resolveDesktopProjectAssignment(threadId, assignments, legacyMap);
-      if (projectId) return projectId;
+      return {
+        assignments: parseJsonObject(rows["thread-project-assignments"]) || {},
+        legacyMap: parseJsonObject(rows["app-server-project-id-by-legacy-project-id-by-host"]) || {}
+      };
     }
   } catch { /* SQLite 不可用或正被占用时继续尝试旧版 JSON */ }
   try {
     const jsonFile = path.join(home, ".codex-global-state.json");
-    if (!fs.statSync(jsonFile, { throwIfNoEntry: false })?.isFile()) return "";
-    const state = parseJsonObject(fs.readFileSync(jsonFile, "utf8"));
-    return resolveDesktopProjectAssignment(
-      threadId,
-      state?.["thread-project-assignments"],
-      state?.["app-server-project-id-by-legacy-project-id-by-host"]
-    );
+    if (fs.statSync(jsonFile, { throwIfNoEntry: false })?.isFile()) {
+      const state = parseJsonObject(fs.readFileSync(jsonFile, "utf8")) || {};
+      return {
+        assignments: parseJsonObject(state["thread-project-assignments"]) || {},
+        legacyMap: parseJsonObject(state["app-server-project-id-by-legacy-project-id-by-host"]) || {}
+      };
+    }
+  } catch { /* 忽略旧版 JSON 读取失败 */ }
+  return { assignments: {}, legacyMap: {} };
+}
+
+// 只读解析原会话在 Codex 桌面里的项目归属（同时返回桌面本地 legacy ID 与 app-server projectId）；不修改任何桌面状态文件。
+export async function readDesktopThreadProject(threadId, codexHome = "") {
+  if (!threadId) return { legacyProjectId: "", serverProjectId: "" };
+  try {
+    const state = await readDesktopProjectSettings(codexHome);
+    return resolveDesktopProjectAssignmentInfo(threadId, state.assignments, state.legacyMap);
   } catch {
-    return "";
+    return { legacyProjectId: "", serverProjectId: "" };
+  }
+}
+
+export async function readDesktopThreadProjectId(threadId, codexHome = "") {
+  return (await readDesktopThreadProject(threadId, codexHome)).serverProjectId;
+}
+
+// 依据原会话归属或 legacy→app-server 映射，找出要写回桌面端归属表的本地 legacy 项目 ID。
+export async function resolveDesktopLegacyProjectId(threadId, serverProjectId, codexHome = "") {
+  const pid = typeof serverProjectId === "string" ? serverProjectId.trim() : "";
+  if (!pid) return "";
+  try {
+    const state = await readDesktopProjectSettings(codexHome);
+    const info = resolveDesktopProjectAssignmentInfo(threadId, state.assignments, state.legacyMap);
+    if (info.legacyProjectId && info.serverProjectId === pid) return info.legacyProjectId;
+    for (const mapping of Object.values(state.legacyMap || {})) {
+      if (!mapping || typeof mapping !== "object") continue;
+      for (const [legacy, server] of Object.entries(mapping)) {
+        if (typeof server === "string" && server.trim() === pid && legacy.trim()) return legacy.trim();
+      }
+    }
+  } catch { /* 归属解析失败时返回空，不阻断交接 */ }
+  return "";
+}
+
+/**
+ * Codex 桌面端侧边栏按 .codex-global-state.sqlite 里的 thread-project-assignments 分组，而不是只看 thread/start 的 projectId。
+ * 外部临时 app-server 新建的续接会话若不写这条归属，会出现在「未分组」而不是原会话所在项目（同目录多项目时尤其明显）。
+ * 这里在保留其它字段的前提下，原子地补充新会话的本地项目归属，并把它从 projectless 列表移除。
+ */
+export async function writeDesktopThreadProjectAssignment(threadId, legacyProjectId, codexHome = "") {
+  const tid = typeof threadId === "string" ? threadId.trim() : "";
+  const legacy = typeof legacyProjectId === "string" ? legacyProjectId.trim() : "";
+  if (!tid || !legacy) return false;
+  const home = resolveCodexHomeDir(codexHome);
+  const sqliteFile = path.join(home, ".codex-global-state.sqlite");
+  if (!fs.statSync(sqliteFile, { throwIfNoEntry: false })?.isFile()) return false;
+  let db = null;
+  let inTransaction = false;
+  try {
+    const getValue = (key) => {
+      const row = typeof Bun !== "undefined"
+        ? db.query("SELECT value FROM settings WHERE scope = 'global' AND key = ?").get(key)
+        : db.prepare("SELECT value FROM settings WHERE scope = 'global' AND key = ?").get(key);
+      return row?.value;
+    };
+    const setValue = (key, value) => {
+      const text = JSON.stringify(value);
+      if (typeof Bun !== "undefined") {
+        db.query("INSERT INTO settings (scope, key, value) VALUES ('global', ?, ?) ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value").run(key, text);
+      } else {
+        db.prepare("INSERT INTO settings (scope, key, value) VALUES ('global', ?, ?) ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value").run(key, text);
+      }
+    };
+    const readJson = (key, fallback) => {
+      const raw = getValue(key);
+      if (raw === undefined || raw === null) return fallback;
+      const parsed = JSON.parse(String(raw));
+      return parsed === null || parsed === undefined ? fallback : parsed;
+    };
+    if (typeof Bun !== "undefined") {
+      const { Database } = await import("bun:sqlite");
+      db = new Database(sqliteFile);
+      db.exec("PRAGMA busy_timeout = 5000");
+    } else {
+      const { DatabaseSync } = await import("node:sqlite");
+      db = new DatabaseSync(sqliteFile);
+      db.exec("PRAGMA busy_timeout = 5000");
+    }
+    db.exec("BEGIN IMMEDIATE");
+    inTransaction = true;
+    const assignments = readJson("thread-project-assignments", {});
+    if (!assignments || typeof assignments !== "object" || Array.isArray(assignments)) throw new Error("invalid-thread-project-assignments");
+    assignments[tid] = { projectKind: "local", projectId: legacy };
+    setValue("thread-project-assignments", assignments);
+
+    const hostIds = readJson("thread-project-membership-host-ids", {});
+    if (hostIds && typeof hostIds === "object" && !Array.isArray(hostIds)) {
+      hostIds[tid] = "local";
+      setValue("thread-project-membership-host-ids", hostIds);
+    }
+
+    const projectless = readJson("projectless-thread-ids", null);
+    if (Array.isArray(projectless) && projectless.includes(tid)) {
+      setValue("projectless-thread-ids", projectless.filter(id => id !== tid));
+    }
+    db.exec("COMMIT");
+    inTransaction = false;
+    return true;
+  } catch {
+    if (db && inTransaction) { try { db.exec("ROLLBACK"); } catch { /* 忽略回滚失败 */ } }
+    return false;
+  } finally {
+    try { db?.close(); } catch { /* 忽略关闭失败 */ }
   }
 }
 
@@ -525,6 +645,7 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
   let child;
   let usedFallback = false;
   let reusedExistingHandoff = false;
+  let desktopProjectAssigned = false;
   let nudgeFailureNote = "";
   let contextFile = "";
   let resumePrompt = request.prompt;
@@ -755,7 +876,20 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
     const started = await client.request("thread/start", threadParams);
     newThreadId = typeof started?.thread?.id === "string" ? started.thread.id : "";
     if (!newThreadId) throw new Error("新会话创建后未返回会话 ID");
-    writeStatus("thread-created", { handoffMode: currentHandoffMode(), originalStopped: true, ...(nudgeFailureNote ? { nudgeError: nudgeFailureNote } : {}) });
+    // thread/start 的 projectId 只写进会话库 threads.project_id；Codex 桌面侧边栏按本地 global-state 的 thread-project-assignments 分组。
+    // 外部临时 app-server 创建的新会话必须同步写回这个本地归属，否则同目录多项目时会被显示在「未分组」而不是原会话所在项目。
+    if (projectId && newThreadId) {
+      const home = request.codexHome || dependencies.codexHome || "";
+      try {
+        const resolveLegacy = dependencies.resolveDesktopLegacyId || (dependencies.spawnImpl ? null : resolveDesktopLegacyProjectId);
+        const legacyProjectId = resolveLegacy ? await resolveLegacy(request.oldThreadId, projectId, home) : "";
+        const writeAssignment = dependencies.writeDesktopProjectAssignment || (dependencies.spawnImpl ? null : writeDesktopThreadProjectAssignment);
+        if (legacyProjectId && writeAssignment) {
+          desktopProjectAssigned = Boolean(await writeAssignment(newThreadId, legacyProjectId, home));
+        }
+      } catch { /* 本地归属写入失败不阻断新会话，thread/start 已带 app-server projectId */ }
+    }
+    writeStatus("thread-created", { handoffMode: currentHandoffMode(), originalStopped: true, desktopProjectAssigned, ...(nudgeFailureNote ? { nudgeError: nudgeFailureNote } : {}) });
 
     const resumeParams = {
       threadId: newThreadId,
@@ -794,6 +928,7 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
       handoffMode: currentHandoffMode(),
       turnStatus,
       contextFile,
+      desktopProjectAssigned,
       ...(nudgeFailureNote ? { nudgeError: nudgeFailureNote } : {})
     });
     return {
@@ -801,6 +936,7 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
       oldThreadId: request.oldThreadId, threadId: newThreadId,
       turnId: resumeTurnId, status: finalStatus, turnStatus,
       handoffMode: currentHandoffMode(), originalStopped: true, nudgeSent: nudgeSent === true,
+      desktopProjectAssigned,
       ...(nudgeFailureNote ? { nudgeError: nudgeFailureNote } : {})
     };
   } catch (error) {
