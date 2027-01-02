@@ -1,18 +1,18 @@
 {
   "name": "magpie-pirten-monitor",
   "version": "0.1.33",
-  "description": "Read-only Magpie monitor dashboard & anti-pitfall radar for the Pirten Developer Program (gpt-6.3-astra). Zero payload mutation, zero model rotation.",
+  "description": "Magpie monitor, handoff automation & optional pre-send redaction for the Pirten Developer Program (gpt-6.3-astra).",
   "type": "module",
   "main": "./server.js",
   "license": "MIT",
   "author": "Noah3021",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Noah3021/magpie-pirten-monitor.git"
+    "url": "git+https://github.com/Yjj0333/magpie-pirten-monitor.git"
   },
-  "homepage": "https://github.com/Noah3021/magpie-pirten-monitor#readme",
+  "homepage": "https://github.com/Yjj0333/magpie-pirten-monitor#readme",
   "bugs": {
-    "url": "https://github.com/Noah3021/magpie-pirten-monitor/issues"
+    "url": "https://github.com/Yjj0333/magpie-pirten-monitor/issues"
   },
   "keywords": [
     "magpie",

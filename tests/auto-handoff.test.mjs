@@ -1206,6 +1206,8 @@ test("启动方式多选：Orca 内会话与桌面端会话同时达到红线时
   const codexExe = path.join(f.root, "bin", "codex.exe");
   fs.mkdirSync(path.dirname(codexExe), { recursive: true });
   fs.writeFileSync(codexExe, "synthetic");
+  const fakeOrca = path.join(f.root, "bin", "orca.exe");
+  fs.writeFileSync(fakeOrca, "synthetic");
   const orcaThreadId = f.session.id;
   const calls = [];
   const manager = createAutoHandoffManager({
@@ -1221,7 +1223,8 @@ test("启动方式多选：Orca 内会话与桌面端会话同时达到红线时
   });
   t.after(() => manager.dispose());
   manager.configure(normalizeOptions({
-    ...f.options, autoHandoffMode: "semi", autoHandoffBackends: ["orca", "desktop"], autoHandoffBackend: "orca"
+    ...f.options, autoHandoffMode: "semi", autoHandoffBackends: ["orca", "desktop"], autoHandoffBackend: "orca",
+    autoHandoffOrcaPath: fakeOrca
   }), f.state);
   await manager.drain();
 

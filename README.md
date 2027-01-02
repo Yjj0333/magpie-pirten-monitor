@@ -19,7 +19,7 @@ Pirten 开发者计划的 Magpie 本地监控插件，适用于 Codex CLI / Desk
 - 可选「发前敏感凭据脱敏」：在请求发往所选供应商前，只对其请求副本清理常见 API Key、Token、数据库密码、PEM/PGP 私钥、认证头与误复制的 `pirten_ref:` 引用（保留 Magpie 原生占位符与长整型数字）。登录与存储凭据也在同一套规则内：识别 `snake_case`、`kebab-case`、驼峰及常见中文密码/令牌键名，覆盖 Cookie / Set-Cookie、Session、PIN / 常见验证码字段、`curl -u/--user`、HTTP(S)/Git 等 URL 内嵌密码、浏览器 localStorage / sessionStorage 调用、Cookie 导出与密码库 `{name,value}` / `{key,value}` 记录、按表头识别的密码 CSV 导出，以及 `.env`、`.netrc`、`.npmrc`、Docker/Kubernetes、AWS、服务账号嵌套 JSON 和简单 XML 中的敏感值。用户名、账号名、邮箱、URL 和普通非敏感设置保留，便于面板核对。默认只匹配 `pirten` 供应商（不随 `providerId` 设置变动）；面板会通过 Magpie 的 `providers:list` 权限读取供应商列表，你可以逐个勾选要对哪些供应商脱敏（`redactProviders`，可多选，也可全部取消）。供应商多选列表只保留在主面板「发前脱敏状态」条内（「脱敏供应商」一行），勾选自动保存；设置抽屉仅保留脱敏总开关，不再重复显示同一组供应商列表。未勾选的供应商请求原样透传。不折叠历史、不改写会话 ID / 请求头、不注入提醒；`/compact` 与含 `compaction` 项的请求原样透传；**不设置也不修改 `max_output_tokens`**。
 - 仪表盘「发前脱敏状态」条：显示当前脱敏开关状态、脱敏针对的供应商、最近一次请求（标注来自哪个供应商）是否命中脱敏及命中分类/处数，以及累计与今日的检查次数、脱敏次数；同一状态条内还有一行「脱敏供应商」复选框和「重新读取供应商」按钮。「阈值与提醒设置」抽屉位于顶栏正下方，点击按钮即可在当前视口内展开（不会藏在页面底部）。脱敏预演在钩子侧用与中间件同一套规则计算（只统计，不修改请求）。
 - 脱敏只记录次数：不再生成或展示「脱敏差异对比」面板，不保存原始请求、脱敏后副本、占位符上下文或请求历史列表。快照 `ui/live-state.js` 与 `data/state.json` 都只包含累计检查次数、脱敏次数/处数、今日脱敏次数、最近一次的分类计数与时间，未保存任何请求正文或差异片段。
-- 「自动交接」折叠状态栏：提供**仅预演 / 半自动 / 全自动**三档，默认仅预演。只监听用户明确填写的项目绝对路径白名单，复用 75 次请求 / 220K 上下文等本地交接预警和五小节 HANDOFF 体系；自动发现 PATH、Codex Desktop 及 `.codex` 内的原生 CLI，经 Windows Terminal **新标签页**启动，不模拟当前终端按键，也不改写请求或会话 ID。详见下方「三档自动交接」。
+- 「自动交接」折叠状态栏：提供**仅预演 / 半自动 / 全自动**三档，默认仅预演。只监听用户明确填写的项目绝对路径白名单，复用 70 次请求 / 220K 上下文等本地交接预警和五小节 HANDOFF 体系；自动发现 Codex 桌面接口与 Orca CLI，支持桌面端原生输入框催写、Orca CLI 催写并在确认写好 `HANDOFF.md` 后新建续接会话；不改写请求或会话 ID。详见下方「三档自动交接」。
 
 ## 安装
 
@@ -139,7 +139,7 @@ node scripts/repair-provider-scope.mjs pirten
 npm test
 ```
 
-测试覆盖计数、后台任务分区、明确父子关联、响应绑定、交接预警、历史校正、持久化和前端投影。自动交接专项测试使用临时目录、合成 Codex rollout、内存假执行器及本地假 app-server，覆盖预演零执行、半自动一次性确认、全自动触发、两段式协议消息（`thread/resume` 催写、校验新 `HANDOFF.md`、`thread/start` 续接）、催写失败或文件未更新时不建新会话、交互审批阻止、同会话防重复、同项目多候选分别跟踪与备注名、同项目串行交接及 60 秒冷却、默认执行器参数顺序、失败锁手动清除后重试、敏感文件拦截、权限参数继承和不确定结果防重试；**不会打开真实 Windows Terminal，也不会创建真实 Codex 会话或发送真实催写/续接消息**。钩子测试使用临时目录，不写入正在使用的统计文件。
+测试覆盖计数、后台任务分区、明确父子关联、响应绑定、交接预警、历史校正、持久化和前端投影。自动交接专项测试使用临时目录、合成 Codex rollout、内存假执行器及本地假 app-server，覆盖预演零执行、半自动一次性确认、全自动触发、桌面端原生输入框催写与 Orca CLI 催写、校验新 `HANDOFF.md`、新建续接会话、催写失败或文件未更新时不建新会话、交互审批阻止、同会话防重复、同项目多候选分别跟踪与备注名、同项目串行交接及 60 秒冷却、默认执行器参数顺序、失败锁手动清除后重试、敏感文件拦截、权限参数继承和不确定结果防重试；**不会打开真实 Windows Terminal，也不会创建真实 Codex 会话或发送真实催写/续接消息**。钩子测试使用临时目录，不写入正在使用的统计文件。
 
 ## 局限
 
@@ -147,7 +147,7 @@ npm test
 - 后台记忆按已知任务特征识别。隐藏卡片或归并本地统计不改变已经发送到上游的 session ID。
 - 没有匹配客户端记录的旧计数显示为待校正，后续完整请求可以重新校准；无法恢复未保存的原始对话。
 - 待响应数量表示尚未收到完成回调的请求，不代表客户端当前仍在执行。
-- 桌面接口两段式已在隔离临时项目中用真实 Codex `app-server` 完成端到端验证（原会话真实催写更新 `HANDOFF.md` → 以 `originator=codex_work_desktop` 新建桌面会话 → 新会话首轮完整跑完）。协议要点：`thread/resume` 不传 `model`/`modelProvider` 以沿用原会话自身的模型与 provider（避免 `Cannot change model provider`）；若原会话正被桌面 App 持有写锁（`already has an active writer`），外部 app-server 不硬抢锁——现有 `HANDOFF.md` 五节完整时直接复用续接（`handoffMode=reused-handoff`），不完整时直接报错而不再本地兜底，并把真实 `nudgeError` 记入 `status.json`；新会话统一等待首轮跑完（长任务超 8 分钟标记 `turnStatus=timeout` 但不判失败重试）后关闭临时 app-server 释放 writer，再通过 `explorer.exe codex://threads/<id>` 唤起桌面 App 打开新会话。
+- 桌面接口已用真实 Codex `app-server` 在隔离临时项目完成端到端新建续接会话验证（`thread/start` + `turn/start`，新会话首轮完整跑完）。原会话由桌面 App 独占写锁，外部 app-server 不会 `thread/resume` 原会话：桌面催写改为桌面 App 原生输入框（UIA）发送并等待 `HANDOFF.md` 写好；若原会话已写出合规 `HANDOFF.md`，断点接管直接复用续接（`handoffMode=reused-handoff`），否则直接报错不再本地兜底。新会话统一等待首轮跑完（长任务超 8 分钟标记 `turnStatus=timeout` 但不判失败重试）后关闭临时 app-server 释放 writer，再通过 `explorer.exe codex://threads/<id>` 唤起桌面 App 打开新会话。
 - 脱敏基于明确的凭据键名、头部、存储结构和常见 Token 格式，不是通用个人信息识别器，也无法解析浏览器 SQLite 等任意二进制密码库。没有可识别键名或格式的自定义密文不保证命中；不要把插件当作公开分享敏感数据前的唯一审计手段。
 
 ## License
