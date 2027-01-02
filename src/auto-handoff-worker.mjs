@@ -314,25 +314,128 @@ export function continuationThreadNameFromTitle(sessionTitle = "") {
   return cleaned.slice(0, 30);
 }
 
-async function matchingProjectId(client, project, oldThreadId, dependencies = {}) {
+function parseJsonObject(text) {
+  try {
+    const value = JSON.parse(String(text || ""));
+    return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+  } catch { return null; }
+}
+
+/**
+ * Codex 桌面端把用户的项目归属存在本地状态里（thread-project-assignments），
+ * 其 projectId 可能是旧版 legacy id，需要再通过 app-server-project-id-by-legacy-project-id-by-host 映射到 app-server 的 project id。
+ */
+export function resolveDesktopProjectAssignment(threadId, assignments, legacyToAppByHost) {
+  if (!threadId || !assignments || typeof assignments !== "object") return "";
+  const entry = assignments[threadId];
+  const raw = typeof entry === "string" ? entry : entry?.projectId;
+  if (typeof raw !== "string" || !raw.trim()) return "";
+  const candidate = raw.trim();
+  if (legacyToAppByHost && typeof legacyToAppByHost === "object") {
+    for (const mapping of Object.values(legacyToAppByHost)) {
+      if (mapping && typeof mapping === "object" && typeof mapping[candidate] === "string" && mapping[candidate].trim()) {
+        return mapping[candidate].trim();
+      }
+    }
+  }
+  return candidate;
+}
+
+async function readDesktopSettingsRows(codexHome) {
+  const sqliteFile = path.join(codexHome, ".codex-global-state.sqlite");
+  if (!fs.statSync(sqliteFile, { throwIfNoEntry: false })?.isFile()) return null;
+  const sql = "SELECT key, value FROM settings WHERE key IN ('thread-project-assignments', 'app-server-project-id-by-legacy-project-id-by-host')";
+  let db = null;
+  try {
+    let rows;
+    if (typeof Bun !== "undefined") {
+      const { Database } = await import("bun:sqlite");
+      db = new Database(sqliteFile, { readonly: true });
+      rows = db.prepare(sql).all();
+    } else {
+      const { DatabaseSync } = await import("node:sqlite");
+      db = new DatabaseSync(sqliteFile, { readOnly: true });
+      rows = db.prepare(sql).all();
+    }
+    const result = {};
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (row && typeof row.key === "string") result[row.key] = row.value;
+    }
+    return result;
+  } catch {
+    return null;
+  } finally {
+    try { db?.close(); } catch { /* 忽略关闭失败 */ }
+  }
+}
+
+// 只读解析原会话在 Codex 桌面里的项目归属；不修改任何桌面状态文件。
+export async function readDesktopThreadProjectId(threadId, codexHome = "") {
+  if (!threadId) return "";
+  const home = typeof codexHome === "string" && path.isAbsolute(codexHome)
+    ? codexHome
+    : (process.env.CODEX_HOME && path.isAbsolute(process.env.CODEX_HOME) ? process.env.CODEX_HOME : path.join(os.homedir(), ".codex"));
+  try {
+    const rows = await readDesktopSettingsRows(home);
+    if (rows) {
+      const assignments = parseJsonObject(rows["thread-project-assignments"]);
+      const legacyMap = parseJsonObject(rows["app-server-project-id-by-legacy-project-id-by-host"]);
+      const projectId = resolveDesktopProjectAssignment(threadId, assignments, legacyMap);
+      if (projectId) return projectId;
+    }
+  } catch { /* SQLite 不可用或正被占用时继续尝试旧版 JSON */ }
+  try {
+    const jsonFile = path.join(home, ".codex-global-state.json");
+    if (!fs.statSync(jsonFile, { throwIfNoEntry: false })?.isFile()) return "";
+    const state = parseJsonObject(fs.readFileSync(jsonFile, "utf8"));
+    return resolveDesktopProjectAssignment(
+      threadId,
+      state?.["thread-project-assignments"],
+      state?.["app-server-project-id-by-legacy-project-id-by-host"]
+    );
+  } catch {
+    return "";
+  }
+}
+
+export async function matchingProjectId(client, project, oldThreadId, dependencies = {}) {
   if (!project) return "";
-  // 优先继承原会话自身的 projectId（若有）：保证桌面侧边栏项目归属与原会话一致
+  let projectsCache = null;
+  const loadProjects = async () => {
+    if (projectsCache) return projectsCache;
+    try {
+      const result = await client.request("project/list", { limit: 100 });
+      projectsCache = Array.isArray(result?.data) ? result.data : [];
+    } catch {
+      projectsCache = [];
+    }
+    return projectsCache;
+  };
   if (oldThreadId && !dependencies.spawnImpl) {
+    // 优先继承原会话在 Codex 桌面端侧边栏里的真实项目归属：同根目录可能挂着多个项目（例如 F:\Noval 下多本小说），
+    // 此时 thread/read.projectId 往往为空且 project/list 有多个同根匹配，必须查桌面本地状态找到原会话所属项目。
+    try {
+      const readDesktop = typeof dependencies.readDesktopProjectId === "function"
+        ? dependencies.readDesktopProjectId
+        : readDesktopThreadProjectId;
+      const desktopId = await readDesktop(oldThreadId, dependencies.codexHome || "");
+      if (typeof desktopId === "string" && desktopId.trim()) {
+        const pid = desktopId.trim();
+        const projects = await loadProjects();
+        if (projects.length === 0 || projects.some(item => item?.id === pid)) return pid;
+      }
+    } catch { /* 桌面状态不可读则继续走协议字段与同根目录匹配 */ }
+    // 其次继承原会话自身的 app-server projectId（新版本 Codex 可能直接返回）。
     try {
       const readRes = await client.request("thread/read", { threadId: oldThreadId, includeTurns: false }, 8000);
       const pid = readRes?.thread?.projectId || readRes?.projectId || "";
       if (typeof pid === "string" && pid.trim()) return pid.trim();
     } catch { /* 原会话读取失败则回退 project/list 匹配 */ }
   }
-  try {
-    const result = await client.request("project/list", { limit: 100 });
-    const matches = (Array.isArray(result?.data) ? result.data : []).filter(item =>
-      Array.isArray(item?.roots) && item.roots.some(root => samePath(root?.path, project))
-    );
-    return matches.length === 1 && typeof matches[0].id === "string" ? matches[0].id : "";
-  } catch {
-    return "";
-  }
+  const matches = (await loadProjects()).filter(item =>
+    Array.isArray(item?.roots) && item.roots.some(root => samePath(root?.path, project))
+  );
+  return matches.length === 1 && typeof matches[0].id === "string" ? matches[0].id : "";
 }
 
 export function openCodexDesktopThread(threadId, spawnImpl = spawn) {
@@ -584,7 +687,10 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
     });
     client.notify("initialized", {});
 
-    const projectId = await matchingProjectId(client, request.project, request.oldThreadId, dependencies);
+    const projectId = await matchingProjectId(client, request.project, request.oldThreadId, {
+      ...dependencies,
+      codexHome: request.codexHome || dependencies.codexHome || ""
+    });
     const threadParams = {
       cwd: request.project,
       model: request.model,

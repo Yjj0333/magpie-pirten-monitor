@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { runDesktopHandoff, runOrcaHandoff, normalizeOrcaHandoffRequest, normalizeDesktopHandoffRequest, openCodexDesktopThread, continuationThreadNameFromTitle, buildContinuationThreadName } from "../src/auto-handoff-worker.mjs";
+import { runDesktopHandoff, runOrcaHandoff, normalizeOrcaHandoffRequest, normalizeDesktopHandoffRequest, openCodexDesktopThread, continuationThreadNameFromTitle, buildContinuationThreadName, matchingProjectId, readDesktopThreadProjectId, resolveDesktopProjectAssignment } from "../src/auto-handoff-worker.mjs";
 import { HANDOFF_WRITE_MESSAGE, HANDOFF_RESUME_MESSAGE } from "../src/auto-handoff.mjs";
 
 const OLD_THREAD_ID = "11111111-1111-4111-8111-111111111111";
@@ -756,4 +756,64 @@ test("催写发送后检测到终止标记会先停住原会话，再以 cancele
   const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
   assert.equal(status.status, "canceled");
   assert.equal(status.threadId, "");
+});
+
+async function writeDesktopStateSqlite(home, rows) {
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(path.join(home, ".codex-global-state.sqlite"));
+  try {
+    db.exec("CREATE TABLE settings (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key))");
+    const insert = db.prepare("INSERT INTO settings (scope, key, value) VALUES (?, ?, ?)");
+    for (const row of rows) insert.run("global", row.key, JSON.stringify(row.value));
+  } finally {
+    db.close();
+  }
+}
+
+test("桌面项目归属解析：旧版 legacy 项目 ID 映射到 app-server projectId，且只认原会话自己的归属", () => {
+  const assignments = { [OLD_THREAD_ID]: { projectKind: "local", projectId: "legacy-project-1" } };
+  const legacyMap = { "local:C:\\Users\\tester\\.codex": { "legacy-project-1": "app-project-target" } };
+  assert.equal(resolveDesktopProjectAssignment(OLD_THREAD_ID, assignments, legacyMap), "app-project-target");
+  assert.equal(resolveDesktopProjectAssignment("33333333-3333-4333-8333-333333333333", assignments, legacyMap), "");
+  assert.equal(resolveDesktopProjectAssignment(OLD_THREAD_ID, { [OLD_THREAD_ID]: { projectId: "app-project-direct" } }, legacyMap), "app-project-direct");
+});
+
+test("自动交接项目继承：从桌面状态 SQLite 读取原会话归属并映射到 app-server 项目，解决同根目录多项目落到默认项目", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pirten-desktop-state-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  await writeDesktopStateSqlite(home, [
+    { key: "thread-project-assignments", value: { [OLD_THREAD_ID]: { projectKind: "local", projectId: "legacy-novel" } } },
+    { key: "app-server-project-id-by-legacy-project-id-by-host", value: { "local:C:\\Users\\tester\\.codex": { "legacy-novel": "project-novel" } } }
+  ]);
+  // 旧 JSON 故意放一份过时的空归属，确认优先读取桌面正在使用的 SQLite 状态
+  fs.writeFileSync(path.join(home, ".codex-global-state.json"), JSON.stringify({ "thread-project-assignments": {} }), "utf8");
+  assert.equal(await readDesktopThreadProjectId(OLD_THREAD_ID, home), "project-novel");
+
+  const project = path.join(home, "Noval");
+  const calls = [];
+  const fakeClient = {
+    request: async (method, params) => {
+      calls.push(method + ":" + JSON.stringify(params || {}));
+      if (method === "project/list") {
+        return { data: [
+          { id: "project-other-1", roots: [{ path: project }] },
+          { id: "project-other-2", roots: [{ path: project }] },
+          { id: "project-novel", roots: [{ path: project }] },
+          { id: "project-other-3", roots: [{ path: project }] },
+          { id: "project-other-4", roots: [{ path: project }] }
+        ] };
+      }
+      if (method === "thread/read") return { thread: { id: OLD_THREAD_ID, projectId: null } };
+      throw new Error("unexpected " + method);
+    }
+  };
+  const projectId = await matchingProjectId(fakeClient, project, OLD_THREAD_ID, { codexHome: home });
+  assert.equal(projectId, "project-novel", "必须沿用原会话在桌面端所属项目，不能因为没有唯一同根匹配就留空");
+  assert.ok(calls.some(call => call.startsWith("project/list")), "仍需校验目标项目在 app-server 项目列表中存在");
+
+  // 没有归属记录且同根目录有多个项目时，不能擅自挑选第一个项目
+  const home2 = fs.mkdtempSync(path.join(os.tmpdir(), "pirten-desktop-state-empty-"));
+  t.after(() => fs.rmSync(home2, { recursive: true, force: true }));
+  const fallback = await matchingProjectId(fakeClient, project, OLD_THREAD_ID, { codexHome: home2 });
+  assert.equal(fallback, "");
 });
