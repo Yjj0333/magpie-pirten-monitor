@@ -27,7 +27,6 @@ import {
 import { dispatchDesktopNotifications } from "./src/notifier.mjs";
 import { createAutoHandoffManager } from "./src/auto-handoff.mjs";
 
-export const REQUEST_PREVIEW_HISTORY_LIMIT = 15;
 // 这些提醒键在插件宿主每次启动后允许对「仍未归档且仍超线」的会话再提醒一次，
 // 否则历史上已经消耗过提醒键的会话在打开开关后永远不会再响。
 const REARMABLE_NOTIFY_KEYS = ["HANDOFF_WARN", "LIMIT_DANGER"];
@@ -37,16 +36,13 @@ export function createPirtenHooksRuntime(config = {}) {
   const clock = typeof config.now === "function" ? config.now : () => Date.now();
   const notifyTransport = config.notifyTransport;
   const disableBackgroundTick = Boolean(config.disableBackgroundTick);
-  const rearmThresholdNotifications = config.rearmThresholdNotifications !== false;
+  const rearmThresholdNotifications = config.rearmNotifications !== false;
   const notifyLogFile = config.notifyLogFile === false ? "" : path.join(rootDir, "data", "notify.log");
 
   let latestOptions = normalizeOptions(Object.assign({}, config.initialOptions || {}, { autoHandoffApproveId: "" }));
   const state = loadPersistedState(rootDir, clock());
   const ctxRequestMap = new WeakMap();
-  // 最近若干次「命中脱敏」的请求可视化预览（仅存内存、只写进 ui/live-state.js 快照，不写 state.json）
-  // 最新的一条排在最前面；超出上限时丢弃最旧的。未命中脱敏的请求不进列表，避免把 15 条额度浪费在无命中的请求上。
-  const recentRequestPreviews = [];
-  let previewSeq = 0;
+  // 脱敏只在本机累计次数与分类计数（state.json + 快照），不保存请求正文或脱敏前后对比片段。
   let thresholdKeysRearmed = false;
   let identitySyncedOnce = false;
   const resolvedCodexHome = config.codexHome || path.join(config.home || os.homedir(), ".codex");
@@ -68,8 +64,6 @@ export function createPirtenHooksRuntime(config = {}) {
       identitySyncedOnce = true;
     } catch { /* 补齐会话识别信息失败绝不影响快照写入 */ }
     return persistStateAndSnapshot(state, opts, rootDir, now, {
-      lastRequest: recentRequestPreviews[0] || null,
-      recentRequests: recentRequestPreviews,
       autoHandoff: autoHandoff.getView()
     });
   }
@@ -143,19 +137,9 @@ export function createPirtenHooksRuntime(config = {}) {
       if (res.tracked && res.requestId && ctx && typeof ctx === "object") {
         ctxRequestMap.set(ctx, res.requestId);
       }
-      // 网关中间件之前先预演一次同规则脱敏，只记录“是否/会脱敏几处”用于面板可视化。
+      // 网关中间件之前先预演一次同规则脱敏，只记录“是否/会脱敏几处”用于面板状态条计数。
       // 与中间件一致：只对 options.redactProviders 里勾选的供应商预演（默认仅 pirten），不随 providerId 变化。
       const redactionPreview = recordRedactionPreview(state, body, ctx, opts, now);
-      // 只有真正命中脱敏的请求才进「请求数据对比」列表；未命中的请求只更新状态条统计。
-      if (redactionPreview && redactionPreview.requestPreview && redactionPreview.changed === true) {
-        const preview = redactionPreview.requestPreview;
-        previewSeq += 1;
-        preview.id = now + "-" + previewSeq;
-        recentRequestPreviews.unshift(preview);
-        if (recentRequestPreviews.length > REQUEST_PREVIEW_HISTORY_LIMIT) {
-          recentRequestPreviews.length = REQUEST_PREVIEW_HISTORY_LIMIT;
-        }
-      }
       if (res.tracked) {
         // 请求一进入就重新评估，让自动交接立即显示“原会话运行中”，而不是停留在旧状态。
         autoHandoff.tick(state);

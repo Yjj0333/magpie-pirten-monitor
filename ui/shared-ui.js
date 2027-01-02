@@ -364,37 +364,6 @@ function evaluateSessionStatus(session, options = {}, now = Date.now()) {
       rawRedaction,
       { enabled: opts.pirtenRedactionEnabled !== false, providers: opts.redactProviders.slice() }
     );
-    const rawLastRequest = rawVm && rawVm.lastRequest && typeof rawVm.lastRequest === "object" ? rawVm.lastRequest : null;
-    const rawRecentRequests = rawVm && Array.isArray(rawVm.recentRequests)
-      ? rawVm.recentRequests.filter((item) => item && typeof item === "object")
-      : [];
-    const requestStringPool = rawVm && Array.isArray(rawVm.requestStrings) ? rawVm.requestStrings : [];
-    function resolveRequestPreview(preview) {
-      if (!preview || typeof preview !== "object") return null;
-      const rawItems = Array.isArray(preview.items) ? preview.items : [];
-      const items = [];
-      for (const it of rawItems) {
-        if (!it || typeof it !== "object") continue;
-        const beforeText = typeof it.beforeText === "string"
-          ? it.beforeText
-          : (typeof it.b === "number" && typeof requestStringPool[it.b] === "string" ? requestStringPool[it.b] : "");
-        const afterText = typeof it.afterText === "string"
-          ? it.afterText
-          : (typeof it.a === "number" && typeof requestStringPool[it.a] === "string" ? requestStringPool[it.a] : "");
-        items.push(Object.assign({}, it, {
-          beforeText: beforeText,
-          afterText: afterText,
-          beforeLength: typeof it.beforeLength === "number" ? it.beforeLength : beforeText.length,
-          afterLength: typeof it.afterLength === "number" ? it.afterLength : afterText.length,
-          beforeTruncated: Boolean(it.beforeTruncated),
-          afterTruncated: Boolean(it.afterTruncated)
-        }));
-      }
-      return Object.assign({}, preview, { items: items });
-    }
-    const resolvedRecent = rawRecentRequests.map(resolveRequestPreview).filter(Boolean);
-    const recentRequests = resolvedRecent.length > 0 ? resolvedRecent : (rawLastRequest ? [resolveRequestPreview(rawLastRequest)].filter(Boolean) : []);
-    const resolvedLastRequest = resolveRequestPreview(rawLastRequest) || recentRequests[0] || null;
     return {
       generatedAt: rawVm && rawVm.generatedAt || now,
       options: opts,
@@ -408,8 +377,6 @@ function evaluateSessionStatus(session, options = {}, now = Date.now()) {
         },
         projects: [], lastAction: null, locksCorrupt: false
       }, rawVm && rawVm.autoHandoff || {}, { mode: opts.autoHandoffMode, backend: opts.autoHandoffBackend }),
-      lastRequest: resolvedLastRequest,
-      recentRequests: recentRequests,
       sessions: sourceList,
       allGlobalAlerts: rawVm && (rawVm.allGlobalAlerts || rawVm.globalAlerts) || [],
       globalAlerts: (rawVm && (rawVm.allGlobalAlerts || rawVm.globalAlerts) || []).filter(a => opts.monitorProviders.includes(a.provider) && !(opts.clearBeforeTimestamp > 0 && a.timestamp <= opts.clearBeforeTimestamp)),
@@ -469,30 +436,6 @@ function evaluateSessionStatus(session, options = {}, now = Date.now()) {
     const val = Number(n || 0);
     if (val >= 1000) return (val / 1000).toFixed(1) + "K";
     return String(val);
-  }
-
-  // 差异模式只截取脱敏占位符附近内容；输入本身已是隐藏/脱敏副本，不会接触明文秘密。
-  function buildRedactionExcerpt(text, contextChars = 90, maxRanges = 3) {
-    const value = String(text || "");
-    const re = /\[(?:REDACTED|HIDDEN)_[A-Z0-9_]+\]/g;
-    const ranges = [];
-    let match;
-    while ((match = re.exec(value)) !== null) {
-      const start = Math.max(0, match.index - contextChars);
-      const end = Math.min(value.length, match.index + match[0].length + contextChars);
-      const previous = ranges[ranges.length - 1];
-      if (previous && start <= previous.end) previous.end = Math.max(previous.end, end);
-      else ranges.push({ start, end });
-    }
-    if (ranges.length === 0) {
-      return value.length <= 500 ? value : value.slice(0, 500) + "\n…";
-    }
-    const parts = [];
-    for (const range of ranges.slice(0, maxRanges)) {
-      parts.push((range.start > 0 ? "… " : "") + value.slice(range.start, range.end) + (range.end < value.length ? " …" : ""));
-    }
-    if (ranges.length > maxRanges) parts.push("… 另有 " + (ranges.length - maxRanges) + " 组脱敏位置，请展开完整段落查看");
-    return parts.join("\n\n⋯\n\n");
   }
 
   function createSvgElement(tag, attrs) {
@@ -579,7 +522,6 @@ function evaluateSessionStatus(session, options = {}, now = Date.now()) {
     copyTextSafe: copyTextSafe,
     formatRelativeTime: formatRelativeTime,
     formatTokens: formatTokens,
-    buildRedactionExcerpt: buildRedactionExcerpt,
     buildFlightEnvelopeSvg: buildFlightEnvelopeSvg,
     buildMiniMeterSvg: buildMiniMeterSvg
   };

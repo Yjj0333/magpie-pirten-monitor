@@ -207,214 +207,10 @@ export function localDayKey(now = Date.now()) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
-export const REQUEST_PREVIEW_LIMITS = {
-  // 面板用于「完整查看一条请求」：不再按条数/字符截断；
-  // 快照体积由 src/store.mjs 的字符串池去重 + 字符预算控制（超出预算时丢弃最旧请求）。
-  maxItems: Infinity,
-  maxItemChars: Infinity,
-  maxTotalChars: Infinity
-};
-
-function previewText(value) {
-  if (value == null) return "";
-  if (typeof value === "string") return value;
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  try {
-    return JSON.stringify(value, null, 2);
-  } catch {
-    return String(value);
-  }
-}
-
-function previewContentText(content) {
-  if (content == null) return "";
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return previewText(content);
-  const parts = [];
-  for (const part of content) {
-    if (typeof part === "string") {
-      parts.push(part);
-      continue;
-    }
-    if (!part || typeof part !== "object") {
-      parts.push(previewText(part));
-      continue;
-    }
-    if (typeof part.text === "string") {
-      parts.push(part.text);
-      continue;
-    }
-    if (typeof part.refusal === "string") {
-      parts.push(part.refusal);
-      continue;
-    }
-    const ptype = String(part.type || "part");
-    if (/image/i.test(ptype)) parts.push("[图片内容，未展示]");
-    else if (/file/i.test(ptype)) parts.push("[文件内容" + (part.filename ? "：" + part.filename : "") + "，未展示]");
-    else if (typeof part.content === "string") parts.push(part.content);
-    else if (Array.isArray(part.content)) parts.push(previewContentText(part.content));
-    else parts.push("[" + ptype + "]");
-  }
-  return parts.join("\n");
-}
-
-function collectRequestPreviewItems(body) {
-  const items = [];
-  if (!body || typeof body !== "object") return items;
-  const push = (label, role, text) => {
-    items.push({ label: String(label || "内容"), role: String(role || ""), text: typeof text === "string" ? text : previewText(text) });
-  };
-
-  if (typeof body.instructions === "string" && body.instructions) push("instructions", "system", body.instructions);
-  if (body.system != null && body.system !== "") {
-    if (typeof body.system === "string") push("system", "system", body.system);
-    else if (Array.isArray(body.system)) {
-      for (const s of body.system) push("system", "system", previewContentText(s));
-    } else push("system", "system", previewText(body.system));
-  }
-  if (Array.isArray(body.messages)) {
-    for (const m of body.messages) {
-      if (!m || typeof m !== "object") {
-        push("message", "", previewText(m));
-        continue;
-      }
-      let txt = previewContentText(m.content);
-      if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
-        const calls = m.tool_calls.map((tc) => {
-          const fn = (tc && tc.function) || {};
-          return "[tool_call] " + (fn.name || tc?.name || "") + "\n" + (fn.arguments || tc?.arguments || "");
-        });
-        txt = (txt ? txt + "\n" : "") + calls.join("\n");
-      }
-      push(String(m.role || "message"), String(m.role || ""), txt);
-    }
-  }
-  if (Array.isArray(body.input)) {
-    for (const it of body.input) {
-      if (typeof it === "string") {
-        push("input", "", it);
-        continue;
-      }
-      if (!it || typeof it !== "object") {
-        push("input", "", previewText(it));
-        continue;
-      }
-      const type = typeof it.type === "string" ? it.type : it.role ? "message" : "item";
-      if (it.role || type === "message") {
-        push(String(it.role || "message"), String(it.role || ""), previewContentText(it.content ?? it.text ?? ""));
-      } else if (type === "function_call") {
-        const label = "function_call" + (it.name ? " · " + it.name : "") + (it.call_id ? " · call_id " + it.call_id : "");
-        push(label, "tool", previewText(it.arguments));
-      } else if (type === "function_call_output") {
-        const label = "function_call_output" + (it.call_id ? " · call_id " + it.call_id : "");
-        push(label, "tool", previewText(it.output));
-      } else if (type === "reasoning") {
-        let txt = "";
-        if (it.summary != null) txt = previewContentText(it.summary);
-        if (!txt && it.content != null) txt = previewContentText(it.content);
-        if (!txt) txt = "（推理内容已加密或为空，未展示）";
-        push("reasoning", "assistant", txt);
-      } else {
-        push(type, "", previewText(it));
-      }
-    }
-  }
-  return items;
-}
-
 /**
- * 把一次 pirten 请求体整理成适合面板展示的紧凑结构：
- * - 每段内容同时给出 beforeText（敏感值已换成 [HIDDEN_*]）与 afterText（实际发往 pirten，敏感值换成 [REDACTED_*]）
- * - 两边的明文秘密都不会进入返回值；原始请求体不会被修改
- * - 按条数/单条字符/总字符三级上限截断，避免撑爆前端快照
- */
-function buildPreviewRedactionExcerpt(text, contextChars = 110, maxRanges = 12) {
-  const value = String(text || "");
-  const re = /\[(?:REDACTED|HIDDEN)_[A-Z0-9_]+\]/g;
-  const ranges = [];
-  let match;
-  while ((match = re.exec(value)) !== null) {
-    const start = Math.max(0, match.index - contextChars);
-    const end = Math.min(value.length, match.index + match[0].length + contextChars);
-    const previous = ranges[ranges.length - 1];
-    if (previous && start <= previous.end) previous.end = Math.max(previous.end, end);
-    else ranges.push({ start, end });
-  }
-  if (ranges.length === 0) {
-    return value.length <= 400 ? value : value.slice(0, 400) + "…";
-  }
-  const parts = [];
-  for (const range of ranges.slice(0, maxRanges)) {
-    parts.push((range.start > 0 ? "… " : "") + value.slice(range.start, range.end) + (range.end < value.length ? " …" : ""));
-  }
-  if (ranges.length > maxRanges) parts.push("… 另有 " + (ranges.length - maxRanges) + " 处脱敏位置未展示");
-  return parts.join("\n\n⋯\n\n");
-}
-
-export function buildPirtenRequestPreview(body = {}, preview = {}, ctx = {}, now = Date.now()) {
-  try {
-    const safeBody = body && typeof body === "object" ? body : {};
-    const safePreview = preview && typeof preview === "object" ? preview : {};
-    const safeCtx = ctx && typeof ctx === "object" ? ctx : {};
-    const afterBody = safePreview.afterBody ? safePreview.afterBody : safeBody;
-    const beforeBody = safePreview.beforeBody ? safePreview.beforeBody : safeBody;
-    const beforeItems = collectRequestPreviewItems(beforeBody);
-    const afterItems = collectRequestPreviewItems(afterBody);
-    const count = Math.max(beforeItems.length, afterItems.length);
-    const items = [];
-    for (let i = 0; i < count; i++) {
-      const b = beforeItems[i] || { label: "", role: "", text: "" };
-      const a = afterItems[i] || { label: b.label, role: b.role, text: "" };
-      const beforeFull = b.text || "";
-      const afterFull = a.text || "";
-      // 只保留真正被脱敏改写的片段，未变化内容完全不进入快照。
-      if (beforeFull === afterFull) continue;
-      const beforeExcerpt = buildPreviewRedactionExcerpt(beforeFull);
-      const afterExcerpt = buildPreviewRedactionExcerpt(afterFull);
-      items.push({
-        label: a.label || b.label || "内容",
-        role: a.role || b.role || "",
-        beforeText: beforeExcerpt,
-        afterText: afterExcerpt,
-        beforeLength: beforeFull.length,
-        afterLength: afterFull.length,
-        beforeTruncated: beforeExcerpt !== beforeFull,
-        afterTruncated: afterExcerpt !== afterFull,
-        redactedHits: (afterFull.match(/\[REDACTED_[A-Z0-9_]+\]/g) || []).length
-      });
-    }
-    let bytes = 0;
-    try {
-      bytes = JSON.stringify(safeBody).length;
-    } catch {
-      bytes = 0;
-    }
-    const rawModel = String((safeCtx && safeCtx.model) || safeBody.model || "").trim();
-    const provider = parseModelRoute(safeBody, safeCtx).provider;
-    return {
-      capturedAt: now,
-      provider,
-      path: safeCtx && typeof safeCtx.path === "string" ? safeCtx.path : "",
-      model: rawModel,
-      stream: Boolean(safeCtx && typeof safeCtx.stream === "boolean" ? safeCtx.stream : safeBody.stream),
-      bytes,
-      itemCount: count,
-      changedItemCount: items.length,
-      items,
-      omittedItems: 0,
-      changed: Boolean(safePreview.changed),
-      redactedTotal: Number(safePreview.total) || 0,
-      redactedCounts: safePreview.counts ? { ...safePreview.counts } : {}
-    };
-  } catch {
-    return null;
-  }
-}
-
-/**
- * 记录一次“发前脱敏预演”结果（钩子在网关中间件之前运行，看到的是原始请求体）。
- * 只有真正会发给 pirten 且会被中间件处理的请求才计入；与中间件同一套 gate 条件。
- * 返回值中的 requestPreview 仅用于前端快照（不写入 state.json）。
+ * 记录一次“发前脱敏预演”的结果（钩子在网关中间件之前运行，看到的是原始请求体）。
+ * 只有真正会发给所选供应商且会被中间件处理的请求才计入；与中间件同一套 gate 条件。
+ * 只累计脱敏次数与分类计数，不保存请求正文、脱敏前后副本或差异片段。
  */
 export function recordRedactionPreview(state, body = {}, ctx = {}, rawOptions = {}, now = Date.now()) {
   try {
@@ -428,7 +224,7 @@ export function recordRedactionPreview(state, body = {}, ctx = {}, rawOptions = 
       return { recorded: false, changed: false, total: 0 };
     }
 
-    const preview = previewPirtenRedaction(body, { includeBodies: true });
+    const preview = previewPirtenRedaction(body);
     if (!state.redaction) state.redaction = createInitialRedactionState();
     const r = state.redaction;
     const dayKey = localDayKey(now);
@@ -449,8 +245,7 @@ export function recordRedactionPreview(state, body = {}, ctx = {}, rawOptions = 
       r.redactedEntries += preview.total;
       r.lastRedactedAt = now;
     }
-    const requestPreview = buildPirtenRequestPreview(body, preview, ctx, now);
-    return { recorded: true, changed: preview.changed, total: preview.total, requestPreview };
+    return { recorded: true, changed: preview.changed, total: preview.total };
   } catch {
     return { recorded: false, changed: false, total: 0 };
   }
@@ -971,7 +766,7 @@ export function isTaskUserPrompt(prompt = "") {
 }
 
 /**
- * 用户指令摘要专用脱敏：先走与请求预览完全一致的 previewPirtenRedaction 规则，再截断并做二次兜底。
+ * 用户指令摘要专用脱敏：先走与请求中间件完全一致的 previewPirtenRedaction 规则，再截断并做二次兜底。
  * 任何写入 state.json 或前端快照的用户文本片段都必须经过此函数，绝不落盘原始凭证。
  */
 export function buildRedactedSummary(rawText = "", maxChars = 120) {

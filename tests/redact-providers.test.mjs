@@ -55,7 +55,7 @@ test("脱敏预演与面板状态跟随 redactProviders：记录请求来自哪�
   // 勾选 shu：记录，并带上 provider
   const res = recordRedactionPreview(state, shuBody, shuCtx, { redactProviders: ["pirten", "shu"] }, 2000);
   assert.equal(res.recorded, true);
-  assert.equal(res.requestPreview.provider, "shu");
+  assert.equal(Object.prototype.hasOwnProperty.call(res, "requestPreview"), false);
   assert.equal(state.redaction.lastProvider, "shu");
   assert.equal(state.redaction.redactedRequests, 1);
   // 取消勾选 pirten：pirten 请求不再记录
@@ -76,7 +76,7 @@ test("脱敏预演与面板状态跟随 redactProviders：记录请求来自哪�
   assert.deepEqual(vmDefault.redaction.providers, ["pirten"]);
 });
 
-test("端到端钩子：勾选多个供应商后，各自的请求都会生成预览并写进快照", async (t) => {
+test("端到端钩子：勾选多个供应商后，各自的请求都会累计脱敏次数并写进快照", async (t) => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-redact-providers-"));
   t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
   const rt = createPirtenHooksRuntime({
@@ -109,15 +109,18 @@ test("端到端钩子：勾选多个供应商后，各自的请求都会生成�
   vm.runInContext(fs.readFileSync(path.join(tempRoot, "ui", "live-state.js"), "utf8"), sandboxWindow);
   vm.runInContext(fs.readFileSync(path.join(PROJECT_ROOT, "ui", "shared-ui.js"), "utf8"), sandboxWindow);
   const snap = sandboxWindow.__PIRTEN_LIVE_STATE__;
-  assert.equal(snap.recentRequests.length, 2);
-  assert.deepEqual(Array.from(snap.recentRequests.map((r) => r.provider)), ["pirten", "shu"]);
+  assert.equal(snap.redaction.checkedRequests, 2);
+  assert.equal(snap.redaction.redactedRequests, 2);
+  assert.equal(snap.redaction.lastProvider, "pirten");
   assert.deepEqual(Array.from(snap.options.redactProviders), ["pirten", "shu"]);
   assert.deepEqual(Array.from(snap.redaction.providers), ["pirten", "shu"]);
   assert.doesNotMatch(JSON.stringify(snap), /synthetic-only/);
+  assert.equal(Object.prototype.hasOwnProperty.call(snap, "recentRequests"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(snap, "lastRequest"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(snap, "requestStrings"), false);
 
   const projected = sandboxWindow.PirtenSharedUI.projectViewModelWithOptions(snap, {});
-  assert.equal(projected.recentRequests[0].provider, "pirten");
-  assert.equal(projected.recentRequests[1].provider, "shu");
+  assert.equal(projected.redaction.redactedRequests, 2);
   assert.deepEqual(Array.from(projected.redaction.providers), ["pirten", "shu"]);
   // 面板选项覆盖快照选项时，redaction.providers 跟随面板勾选
   const projected2 = sandboxWindow.PirtenSharedUI.projectViewModelWithOptions(snap, { redactProviders: ["shu"] });
@@ -139,13 +142,12 @@ test("面板结构：脱敏供应商只在主面板保留一组多选，设置�
   assert.doesNotMatch(html, /id="redactProviderStatus"/);
   assert.doesNotMatch(html, /id="btnReloadProviders"/);
   assert.match(html, /id="optPirtenRedaction"/);
-  // 设置抽屉紧跟在顶栏之后，避免被长长的请求数据对比面板挤到页面底部
+  // 设置抽屉紧跟在顶栏之后，位于总览区上方；请求数据对比面板已移除
   const drawerAt = html.indexOf('id="settingsDrawer"');
   const ledgerAt = html.indexOf('class="ledger-strip"');
-  const requestPanelAt = html.indexOf('id="requestPanel"');
   const headerEndAt = html.indexOf("</header>");
   assert.ok(headerEndAt >= 0 && drawerAt > headerEndAt && drawerAt < ledgerAt, "设置抽屉应位于顶栏与总览区之间");
-  assert.ok(drawerAt < requestPanelAt, "设置抽屉应在请求数据对比面板之前");
+  assert.equal(html.includes('id="requestPanel"'), false);
 
   const app = fs.readFileSync(path.join(PROJECT_ROOT, "ui", "app.js"), "utf8");
   assert.match(app, /read\("providers:list"\)/);
