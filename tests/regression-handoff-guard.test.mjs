@@ -261,12 +261,16 @@ test("多实例并存防并发：两个 manager 实例同时 tick 同一达线�
 
 test("催写次数封顶：累计真实催写 nudgeAttempts >= 2 的失败不再自动重试，手动允许重试也绝不先停原会话", async t => {
   const f = managerFixture(t);
+  const lockAt = f.now - 180_000;
+  // 模拟失败时项目里已有的旧 HANDOFF.md（mtime 早于失败前），失败后原会话并未再写出新的合规 HANDOFF
+  const old = new Date(lockAt - 60_000);
+  fs.utimesSync(path.join(f.project, "HANDOFF.md"), old, old);
   fs.mkdirSync(path.join(f.root, "data"), { recursive: true });
   fs.writeFileSync(path.join(f.root, "data", "auto-handoff-locks.json"), JSON.stringify({
     version: 1,
     sessions: {
       [OLD_ID]: {
-        candidateId: "c1", status: "failed", at: f.now - 180_000, backend: "desktop",
+        candidateId: "c1", status: "failed", at: lockAt, backend: "desktop",
         oldThreadId: OLD_ID, error: "上次催写超时", stage: "nudge", nudgeSent: true,
         nudgeAttempts: 2, nudgeCountVersion: 2, retryCount: 1
       }
@@ -408,6 +412,172 @@ test("催写次数只统计真正发进原会话的催写：预检失败不扣�
   assert.match(candidate.reason, /已累计发送 2 次催写/);
   assert.match(candidate.reason, /未打断原会话、未发送任何指令/);
   assert.equal(readLock().nudgeAttempts, 2);
+});
+
+test("催写已发出但交接 worker 被重启杀掉：等待窗口内不重复催写/打断，原会话写出 HANDOFF.md 后自动复用续接", async t => {
+  const f = managerFixture(t);
+  const dataDir = path.join(f.root, "data");
+  fs.mkdirSync(dataDir, { recursive: true });
+  const lockAt = f.now - 30_000;
+  const handoffPath = path.join(f.project, "HANDOFF.md");
+  // 失败/催写之前项目里已有的旧 HANDOFF.md
+  const oldTime = new Date(lockAt - 300_000);
+  fs.utimesSync(handoffPath, oldTime, oldTime);
+  fs.writeFileSync(path.join(dataDir, "auto-handoff-locks.json"), JSON.stringify({
+    version: 1,
+    sessions: {
+      [OLD_ID]: {
+        candidateId: "c-grace", status: "starting", at: lockAt, backend: "desktop", oldThreadId: OLD_ID,
+        ownerToken: "dead-old-instance", ownerPid: 99999998, nudgeCountVersion: 2, nudgeAttempts: 0
+      }
+    }
+  }));
+  const runDir = path.join(dataDir, "auto-handoff-runs", "run-nudge-inflight");
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.writeFileSync(path.join(runDir, "request.json"), JSON.stringify({ backend: "desktop", oldThreadId: OLD_ID }), "utf8");
+  fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({
+    status: "nudge-started", stage: "nudge", oldThreadId: OLD_ID, nudgeSent: true, threadCreated: false, at: lockAt + 3000
+  }), "utf8");
+  fs.writeFileSync(path.join(runDir, "worker.json"), JSON.stringify({ pid: 99999999, runId: "run-nudge-inflight", startedAt: lockAt }), "utf8");
+
+  let nowMs = f.now;
+  const calls = [];
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => nowMs, home: f.home, codexHome: f.codexHome,
+    executor: async command => { calls.push(command); return { accepted: true, threadId: NEW_ID, handoffMode: "reused-handoff", nudgeSent: false }; }
+  });
+  t.after(() => manager.dispose());
+  const opts = normalizeOptions({
+    autoHandoffMode: "auto", autoHandoffBackend: "desktop", autoHandoffProjects: [f.project],
+    autoHandoffCodexPath: f.codexExe, monitorProviders: ["pirten"], warnCalls: 70
+  });
+  manager.configure(opts, f.state);
+  await manager.drain();
+
+  assert.equal(calls.length, 0, "催写已真实发出且模型可能仍在写 HANDOFF：等待窗口内不得重复启动催写/打断原会话");
+  let candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "starting");
+  assert.match(candidate.reason, /等待原会话写出 HANDOFF\.md/);
+  assert.match(candidate.reason, /不会重复催写或打断原会话/);
+  let lock = JSON.parse(fs.readFileSync(path.join(dataDir, "auto-handoff-locks.json"), "utf8")).sessions[OLD_ID];
+  assert.equal(lock.status, "starting");
+  assert.equal(lock.ownerToken, "dead-old-instance", "等待期间不得改写锁或消耗新的催写次数");
+
+  // 模型随后在原会话里写完合规 HANDOFF.md（mtime 晚于锁创建时间）
+  fs.writeFileSync(handoffPath, HANDOFF, "utf8");
+  const writtenAt = new Date(f.now + 5000);
+  fs.utimesSync(handoffPath, writtenAt, writtenAt);
+  nowMs = f.now + 10_000;
+  manager.tick(f.state);
+  await manager.drain();
+
+  assert.equal(calls.length, 1, "HANDOFF.md 写好后应自动接管续接一次");
+  assert.equal(calls[0].resumeFromExistingHandoff, true, "直接复用已写好的 HANDOFF.md，不再催写原会话");
+  lock = JSON.parse(fs.readFileSync(path.join(dataDir, "auto-handoff-locks.json"), "utf8")).sessions[OLD_ID];
+  assert.equal(lock.status, "launched");
+  assert.equal(lock.nudgeAttempts, 1, "只计入之前真实发出的那 1 次催写，本次复用不再增加次数");
+  candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "launched");
+});
+
+test("等待窗口到期仍没有合规 HANDOFF.md：按 2 次封顶失败且不启动新的催写/不打断原会话", async t => {
+  const f = managerFixture(t);
+  const dataDir = path.join(f.root, "data");
+  fs.mkdirSync(dataDir, { recursive: true });
+  const lockAt = f.now - 30_000;
+  const handoffPath = path.join(f.project, "HANDOFF.md");
+  const oldTime = new Date(lockAt - 300_000);
+  fs.utimesSync(handoffPath, oldTime, oldTime);
+  fs.writeFileSync(path.join(dataDir, "auto-handoff-locks.json"), JSON.stringify({
+    version: 1,
+    sessions: {
+      [OLD_ID]: {
+        candidateId: "c-expire", status: "starting", at: lockAt, backend: "desktop", oldThreadId: OLD_ID,
+        ownerToken: "dead-old-instance", ownerPid: 99999998, nudgeCountVersion: 2, nudgeAttempts: 1
+      }
+    }
+  }));
+  const runDir = path.join(dataDir, "auto-handoff-runs", "run-nudge-inflight-expire");
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.writeFileSync(path.join(runDir, "request.json"), JSON.stringify({ backend: "desktop", oldThreadId: OLD_ID }), "utf8");
+  fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({
+    status: "nudge-started", stage: "nudge", oldThreadId: OLD_ID, nudgeSent: true, threadCreated: false, at: lockAt + 3000
+  }), "utf8");
+  fs.writeFileSync(path.join(runDir, "worker.json"), JSON.stringify({ pid: 99999999, runId: "run-nudge-inflight-expire", startedAt: lockAt }), "utf8");
+
+  let nowMs = f.now;
+  const calls = [];
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => nowMs, home: f.home, codexHome: f.codexHome,
+    executor: async command => { calls.push(command); return { accepted: true, threadId: NEW_ID }; }
+  });
+  t.after(() => manager.dispose());
+  manager.configure(normalizeOptions({
+    autoHandoffMode: "auto", autoHandoffBackend: "desktop", autoHandoffProjects: [f.project],
+    autoHandoffCodexPath: f.codexExe, monitorProviders: ["pirten"], warnCalls: 70
+  }), f.state);
+  await manager.drain();
+  assert.equal(calls.length, 0);
+
+  nowMs = f.now + 9 * 60_000;
+  manager.tick(f.state);
+  await manager.drain();
+  assert.equal(calls.length, 0, "等待超时后已满 2 次催写：必须直接失败，不能再启动 worker 催写/打断原会话");
+  const candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "failed");
+  assert.match(candidate.reason, /已累计发送 2 次催写/);
+  const lock = JSON.parse(fs.readFileSync(path.join(dataDir, "auto-handoff-locks.json"), "utf8")).sessions[OLD_ID];
+  assert.equal(lock.status, "failed");
+  assert.equal(lock.nudgeAttempts, 2, "补记已真实发出的第 2 次催写");
+});
+
+test("手动允许重试：失败后原会话补写出合规 HANDOFF.md，即使已达 2 次封顶也直接复用续接而不是再催写", async t => {
+  const f = managerFixture(t);
+  fs.mkdirSync(path.join(f.root, "data"), { recursive: true });
+  const lockAt = f.now - 120_000;
+  const handoffPath = path.join(f.project, "HANDOFF.md");
+  // 失败时项目里是旧 HANDOFF；失败后模型补写出了新的合规 HANDOFF.md（mtime 晚于失败锁时刻）
+  const oldTime = new Date(lockAt - 60_000);
+  fs.utimesSync(handoffPath, oldTime, oldTime);
+  fs.writeFileSync(path.join(f.root, "data", "auto-handoff-locks.json"), JSON.stringify({
+    version: 1,
+    sessions: {
+      [OLD_ID]: {
+        candidateId: "c-manual", status: "failed", at: lockAt, backend: "desktop", oldThreadId: OLD_ID,
+        stage: "preflight", nudgeSent: false, nudgeAttempts: 2, nudgeCountVersion: 2, retryable: false, retryCount: 0,
+        error: "已禁用插件兜底续接提示词，未自动新建会话（该会话已累计发送 2 次催写仍未完成交接，本次未再催写：未打断原会话、未发送任何指令；请手动处理该会话）"
+      }
+    }
+  }));
+  const freshTime = new Date(lockAt + 60_000);
+  fs.utimesSync(handoffPath, freshTime, freshTime);
+
+  const seen = [];
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => f.now, home: f.home, codexHome: f.codexHome,
+    executor: async command => { seen.push(command); return { accepted: true, threadId: NEW_ID, handoffMode: "reused-handoff", nudgeSent: false }; }
+  });
+  t.after(() => manager.dispose());
+  const opts = normalizeOptions({
+    autoHandoffMode: "auto", autoHandoffBackend: "desktop", autoHandoffProjects: [f.project],
+    autoHandoffCodexPath: f.codexExe, monitorProviders: ["pirten"], warnCalls: 70
+  });
+  manager.configure(opts, f.state);
+  await manager.drain();
+  assert.equal(seen.length, 0, "失败锁本身不会自动重试");
+  let candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "failed");
+
+  manager.configure({ ...opts, autoHandoffResetId: `${candidate.id}:${f.now + 1}` }, f.state);
+  await manager.drain();
+  assert.equal(seen.length, 1, "检测到失败后新写出的合规 HANDOFF.md 应允许手动重试并直接复用续接");
+  assert.equal(seen[0].resumeFromExistingHandoff, true, "复用现有 HANDOFF.md，不再发催写指令");
+  assert.equal(seen[0].nudgeFirst, false, "已达 2 次封顶后也不得再催写");
+  candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "launched");
+  const lock = JSON.parse(fs.readFileSync(path.join(f.root, "data", "auto-handoff-locks.json"), "utf8")).sessions[OLD_ID];
+  assert.equal(lock.status, "launched");
+  assert.equal(lock.nudgeAttempts, 2, "复用现有 HANDOFF 不得增加催写次数");
 });
 
 test("前端 normalizeUiOptions 与后端同步：上限放开到 100，旧默认 75/56 迁移到 70", async () => {

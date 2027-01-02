@@ -22,6 +22,7 @@ export const HANDOFF_RESUME_MESSAGE = "请先阅读项目根目录的 HANDOFF.md
 const DEFAULT_WORKER_PATH = fileURLToPath(new URL("./auto-handoff-worker.mjs", import.meta.url));
 const MAX_PROFILE_BYTES = 256_000;
 const PROJECT_HANDOFF_COOLDOWN_MS = 60_000;
+const HANDOFF_RECOVERY_NUDGE_WAIT_MS = 8 * 60_000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HANDOFF_PROGRESS = Object.freeze({
   "starting": "正在准备交接（先让原会话执行催写并写好 HANDOFF.md）",
@@ -836,6 +837,9 @@ export function createAutoHandoffManager(config = {}) {
   const runId = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
   const instanceToken = crypto.randomUUID();
   const recoveringSessions = new Set();
+  // 催写已真实发出、但交接 worker 在等待期间因插件重载/退出而中断时，Orca/桌面原会话里的模型仍在继续干活。
+  // 给这段在途催写一个等待窗口（不重复催写、不打断原会话），等原会话把 HANDOFF.md 写出来后再直接复用续接。
+  const nudgeRecoveryWaits = new Map();
   const runLookupCache = new Map();
   let options = {};
   let state = { sessions: {}, rawToRoot: {} };
@@ -1007,6 +1011,29 @@ export function createAutoHandoffManager(config = {}) {
     const info = inspectHandoffFile(handoffFile);
     const handoffReady = Boolean(info.readable && info.mtimeMs >= Number(previousLock.at || 0) - 10_000 && validateHandoffText(info.text).ok);
     const mode = normalizeAutoHandoffMode(options.autoHandoffMode);
+
+    // 2.5) 原会话已收到催写（status.nudgeSent=true），交接 worker 却死在等待 HANDOFF 的过程中：
+    // 模型仍在原会话/终端里继续执行，此时立刻按「已用一次催写」重试会重复打断/重复催写，达到上限还会直接报失败。
+    // 先按最后状态时间给 8 分钟等待窗口（重启也不重置锚点）；期间 HANDOFF.md 写好后由下方正常接管复用。
+    if (status?.nudgeSent === true && !handoffReady && !["failed", "canceled"].includes(String(status?.status || ""))) {
+      const waitAnchor = Math.max(Number(status?.at || 0), Number(previousLock.at || 0), 0);
+      const waitUntil = Math.max(now, waitAnchor) + HANDOFF_RECOVERY_NUDGE_WAIT_MS;
+      const existing = nudgeRecoveryWaits.get(sessionId);
+      const until = existing ? Math.min(existing.until, waitUntil) : waitUntil;
+      if (existing) existing.until = until;
+      else nudgeRecoveryWaits.set(sessionId, { until });
+      if (now < until) {
+        const remain = Math.max(1, Math.ceil((until - now) / 1000));
+        candidate.status = "starting";
+        candidate.canApprove = false;
+        candidate.reason = `原会话已收到催写，交接进程在等待期间中断；正在等待原会话写出 HANDOFF.md（不会重复催写或打断原会话，剩余约 ${remain} 秒）`;
+        notify();
+        return "handled";
+      }
+      nudgeRecoveryWaits.delete(sessionId);
+    } else if (handoffReady) {
+      nudgeRecoveryWaits.delete(sessionId);
+    }
 
     recoveringSessions.add(sessionId);
     // 催写次数只统计「已真实发进原会话」的催写：新锁只在状态文件确认 nudgeSent===true 时补记一次，
@@ -1258,6 +1285,7 @@ export function createAutoHandoffManager(config = {}) {
         }
         return;
       } else if (previousLock.status === "launched") {
+        nudgeRecoveryWaits.delete(candidate.sessionId);
         candidate.status = "launched";
         candidate.canApprove = false;
         const newShort = previousLock.newThreadId ? String(previousLock.newThreadId).slice(0, 8) : "";
@@ -1727,6 +1755,7 @@ export function createAutoHandoffManager(config = {}) {
         error: message, stage: failureStage, nudgeSent: failureNudgeSent, newThreadId: ""
       });
       if (candidate.sessionId) {
+        const failHandoff = inspectHandoffFile(path.join(entry.project, "HANDOFF.md"));
         locks.sessions[candidate.sessionId] = {
           candidateId: candidate.id, status: "failed", at: clock(), backend: candidate.backend,
           oldThreadId: candidate.clientSessionId || candidate.sessionId || "", orcaSessionId: candidate.orcaSessionId || "",
@@ -1735,11 +1764,14 @@ export function createAutoHandoffManager(config = {}) {
           nudgeSent: failureNudgeSent,
           nudgeAttempts: Number(candidate.nudgeAttempts || 0),
           nudgeCountVersion: 2,
+          handoffHash: failHandoff.readable ? failHandoff.hash : "",
+          handoffMtime: Number(failHandoff.mtimeMs || 0),
           retryable,
           retryCount: Number(candidate.retryCount || 0)
         };
         try { saveLocks(); } catch { /* 保留内存失败状态 */ }
       }
+      candidate.resumeFromExistingHandoff = false;
       candidate.status = "failed";
       candidate.canApprove = false;
       candidate.reason = (retryable ? "交接失败：" : "交接失败，不会自动重试：") + message;
@@ -1921,9 +1953,23 @@ export function createAutoHandoffManager(config = {}) {
             const { active } = findProjectMatches(resetEntry.project);
             const match = active.find(item => item.session.id === sessionId) || null;
             const fileInfo = inspectHandoffFile(resetCandidate.file || path.join(resetEntry.project, "HANDOFF.md"));
+            // 失败之后原会话可能仍把 HANDOFF.md 写好了（例如 worker 在插件重载时退出、模型继续完成收尾）：
+            // 只要 HANDOFF.md 合规且相对失败时快照有更新，就无需再催写/消耗催写次数，直接走复用续接（即使已达 2 次封顶）。
+            const validHandoff = Boolean(fileInfo?.readable && validateHandoffText(fileInfo.text).ok);
+            const lockHash = typeof resetLock.handoffHash === "string" ? resetLock.handoffHash : "";
+            const lockHandoffMtime = Number(resetLock.handoffMtime || 0);
+            const handoffUpdated = validHandoff && (lockHash
+              ? fileInfo.hash !== lockHash
+              : (lockHandoffMtime > 0
+                ? Number(fileInfo.mtimeMs || 0) > lockHandoffMtime
+                : Number(fileInfo.mtimeMs || 0) > Number(resetLock.at || 0)));
+            resetCandidate.resumeFromExistingHandoff = handoffUpdated;
+            nudgeRecoveryWaits.delete(sessionId);
             validateCandidate(resetEntry, resetCandidate, match, fileInfo);
             if (resetCandidate.status === "ready") {
-              setAction("reset-running", "已手动触发该会话重试（仅本次，其他失败会话不会自动重试）");
+              setAction("reset-running", handoffUpdated
+                ? "已手动触发该会话重试：检测到新的合规 HANDOFF.md，直接复用续接（不再催写）"
+                : "已手动触发该会话重试（仅本次，其他失败会话不会自动重试）");
               track(executeCandidate(resetEntry, resetCandidate, false));
             } else {
               notify();
