@@ -91,6 +91,31 @@ export function normalizeAutoHandoffProjects(value) {
   return out.slice(0, 16);
 }
 
+export function normalizeAutoHandoffDisabledSessions(value) {
+  const source = Array.isArray(value) ? value : (typeof value === "string" ? [value] : []);
+  const seen = new Set();
+  const out = [];
+  for (const item of source) {
+    const id = typeof item === "string" ? item.trim() : "";
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out.slice(0, 256);
+}
+
+function autoHandoffDisabledSet(opts) {
+  return new Set(normalizeAutoHandoffDisabledSessions(opts && opts.autoHandoffDisabledSessions));
+}
+
+function isCandidateAutoHandoffDisabled(candidate, disabledSet) {
+  if (!candidate) return false;
+  const ids = [candidate.sessionId, candidate.clientSessionId, candidate.threadId].filter(Boolean).map(String);
+  return ids.some(id => disabledSet.has(id));
+}
+
+const AUTO_HANDOFF_DISABLED_REASON = "已关闭此对话的自动交接（不会自动催写、重试或新建会话；可点“恢复自动交接”重新启用）";
+
 function existingFile(candidate) {
   if (!candidate || !path.isAbsolute(candidate)) return "";
   try {
@@ -1113,6 +1138,15 @@ export function createAutoHandoffManager(config = {}) {
       return;
     }
     attachSession(candidate, match);
+    candidate.autoHandoffDisabled = false;
+    if (isCandidateAutoHandoffDisabled(candidate, autoHandoffDisabledSet(options))) {
+      candidate.autoHandoffDisabled = true;
+      candidate.status = "disabled";
+      candidate.waitingKind = "user-disabled";
+      candidate.canApprove = false;
+      candidate.reason = AUTO_HANDOFF_DISABLED_REASON;
+      return;
+    }
     const previousLock = locks.sessions[candidate.sessionId];
     if (previousLock) {
       // 锁里记录了真实执行/尝试的后端，必须用它覆盖单值配置初值，避免实际走了 desktop 却显示 orca。
@@ -1380,6 +1414,15 @@ export function createAutoHandoffManager(config = {}) {
   async function executeCandidateInner(entry, candidate, automatic = false, overrides = {}) {
     const mode = normalizeAutoHandoffMode(options.autoHandoffMode);
     if (mode === "preview" || (automatic && mode !== "auto")) return false;
+    if (candidate.autoHandoffDisabled || isCandidateAutoHandoffDisabled(candidate, autoHandoffDisabledSet(options))) {
+      candidate.autoHandoffDisabled = true;
+      candidate.status = "disabled";
+      candidate.waitingKind = "user-disabled";
+      candidate.canApprove = false;
+      candidate.reason = AUTO_HANDOFF_DISABLED_REASON;
+      notify();
+      return false;
+    }
     if (candidate.status !== "ready") return false;
     const previousLock = locks.sessions[candidate.sessionId];
     if (previousLock) return false;
@@ -1552,7 +1595,8 @@ export function createAutoHandoffManager(config = {}) {
       warnCalls: Number(options.warnCalls) || 75,
       warnTokens: Number(options.warnTokens) || 220000,
       triggerCalls: options.autoHandoffTriggerCalls !== false,
-      triggerTokens: options.autoHandoffTriggerTokens !== false
+      triggerTokens: options.autoHandoffTriggerTokens !== false,
+      disabledSessions: normalizeAutoHandoffDisabledSessions(options.autoHandoffDisabledSessions).sort().join(",")
     });
     for (const [project, entry] of watchers) {
       if (selected.has(project)) continue;
@@ -1681,6 +1725,8 @@ export function createAutoHandoffManager(config = {}) {
           return {
           id: candidate.id,
           threadId,
+          sessionId: candidate.sessionId || "",
+          clientSessionId: candidate.clientSessionId || "",
           session: shortId(candidate.sessionId),
           sessionShortId: shortId(candidate.sessionId),
           sessionTitle: candidate.sessionTitle || "",
@@ -1709,6 +1755,7 @@ export function createAutoHandoffManager(config = {}) {
           } : null,
           status: candidate.status,
           waitingKind: candidate.waitingKind || "",
+          autoHandoffDisabled: candidate.autoHandoffDisabled === true,
           reason: candidate.reason,
           canApprove: candidate.canApprove === true,
           isNew: candidate.isNew === true,

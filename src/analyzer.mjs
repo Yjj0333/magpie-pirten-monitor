@@ -44,6 +44,7 @@ export const DEFAULT_OPTIONS = Object.freeze({
   autoHandoffOrcaSurface: "auto",
   autoHandoffApproveId: "",
   autoHandoffResetId: "",
+  autoHandoffDisabledSessions: [],
   autoHandoffSessionLabels: {},
   pirtenRedactionEnabled: true,
   redactProviders: ["pirten"]
@@ -133,6 +134,9 @@ export function normalizeOptions(raw = {}) {
       ? String(raw.autoHandoffOrcaSurface || "auto").trim().toLowerCase() : "auto",
     autoHandoffApproveId: typeof raw.autoHandoffApproveId === "string" ? raw.autoHandoffApproveId.trim() : "",
     autoHandoffResetId: typeof raw.autoHandoffResetId === "string" ? raw.autoHandoffResetId.trim() : "",
+    autoHandoffDisabledSessions: Array.isArray(raw.autoHandoffDisabledSessions)
+      ? [...new Set(raw.autoHandoffDisabledSessions.map(item => String(item || "").trim()).filter(Boolean))].slice(0, 256)
+      : [],
     autoHandoffSessionLabels: normalizeSessionLabels(raw.autoHandoffSessionLabels),
     pirtenRedactionEnabled: raw.pirtenRedactionEnabled !== false,
     redactProviders: normalizeRedactProviders(raw.redactProviders),
@@ -1862,6 +1866,7 @@ export function buildDashboardViewModel(state, rawOptions = {}, now = Date.now()
       autoMergeSubagents: opts.autoMergeSubagents,
       autoHandoffMode: opts.autoHandoffMode,
       autoHandoffProjects: opts.autoHandoffProjects.slice(),
+      autoHandoffDisabledSessions: opts.autoHandoffDisabledSessions.slice(),
       autoHandoffCodexPath: opts.autoHandoffCodexPath,
       autoHandoffOrcaPath: opts.autoHandoffOrcaPath,
       pirtenRedactionEnabled: opts.pirtenRedactionEnabled,

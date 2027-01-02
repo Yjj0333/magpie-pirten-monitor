@@ -824,6 +824,95 @@ test("全自动下失败会话可手动单次重试，其他失败锁不受影�
 });
 const NEW_THREAD_ID_FOR_TEST = "22222222-2222-4222-8222-222222222222";
 
+test("可单独关闭某个对话的自动交接，其他对话不受影响，恢复后才重新参与", async t => {
+  const f = fixture(t);
+  const secondId = NEW_THREAD_ID_FOR_TEST;
+  const secondProject = path.join(f.root, "project2");
+  fs.mkdirSync(secondProject, { recursive: true });
+  fs.writeFileSync(path.join(secondProject, "HANDOFF.md"), HANDOFF);
+  const req = recordGatewayRequest(f.state,
+    { model: "pirten/gpt-6.3-astra", input: "第二个项目继续执行" },
+    { session: secondId, provider: "pirten" }, {}, f.now + 2000);
+  recordGatewayResponse(f.state, { output: [{ type: "message", role: "assistant", content: "继续处理" }] },
+    { session: secondId, provider: "pirten", status: 200 }, {}, f.now + 2500, req.requestId);
+  const second = f.state.sessions[secondId];
+  second.totalCalls = 67;
+  second.strictTurns = 56;
+  second.countSource = "client_history";
+  const day = path.join(f.codexHome, "sessions", "2027", "01", "01");
+  fs.writeFileSync(path.join(day, `rollout-test-${secondId}.jsonl`), [
+    JSON.stringify({ type: "session_meta", payload: { id: secondId, cwd: secondProject } }),
+    JSON.stringify({ type: "turn_context", payload: { cwd: secondProject, model: "pirten/gpt-6.3-astra", sandbox_policy: { type: "workspace-write" }, approval_policy: "never", effort: "high" } })
+  ].join("\n"));
+
+  const calls = [];
+  const manager = managerFor(f, calls);
+  t.after(() => manager.dispose());
+  manager.configure(normalizeOptions({
+    ...f.options,
+    autoHandoffMode: "auto",
+    autoHandoffProjects: [f.project, secondProject],
+    autoHandoffDisabledSessions: [SESSION_ID]
+  }), f.state);
+  await manager.drain();
+  const view = manager.getView();
+  const firstProject = view.projects.find(p => p.project === f.project);
+  const otherProject = view.projects.find(p => p.project === secondProject);
+  assert.equal(firstProject.candidate.status, "disabled");
+  assert.equal(firstProject.candidate.waitingKind, "user-disabled");
+  assert.equal(firstProject.candidate.autoHandoffDisabled, true);
+  assert.equal(firstProject.candidate.canApprove, false);
+  assert.match(firstProject.candidate.reason, /已关闭此对话的自动交接/);
+  assert.equal(otherProject.candidate.status, "launched", "已有会话被关闭自动交接时，另一个对话仍可正常自动交接");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].oldThreadId, secondId);
+
+  manager.configure(normalizeOptions({
+    ...f.options,
+    autoHandoffMode: "auto",
+    autoHandoffProjects: [f.project, secondProject],
+    autoHandoffDisabledSessions: []
+  }), f.state);
+  await manager.drain();
+  const reenabled = manager.getView().projects.find(p => p.project === f.project).candidate;
+  assert.equal(reenabled.status, "launched", "恢复后该对话重新参与自动交接");
+  assert.equal(reenabled.autoHandoffDisabled, false);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].oldThreadId, SESSION_ID);
+});
+
+test("关闭单个对话自动交接后，失败锁冷却到期也不会自动重试", async t => {
+  const f = fixture(t);
+  let now = f.now + 5000;
+  let calls = 0;
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => now, home: f.home, codexHome: f.codexHome,
+    env: { LOCALAPPDATA: f.localAppData, PATH: "" },
+    executor: async () => { calls += 1; throw new Error("synthetic-dispatch-failure"); }
+  });
+  t.after(() => manager.dispose());
+  manager.configure(normalizeOptions({ ...f.options, autoHandoffMode: "auto" }), f.state);
+  await manager.drain();
+  assert.equal(calls, 1);
+  assert.equal(manager.getView().projects[0].candidate.status, "failed");
+
+  now += 61_000;
+  manager.configure(normalizeOptions({
+    ...f.options,
+    autoHandoffMode: "auto",
+    autoHandoffDisabledSessions: [SESSION_ID]
+  }), f.state);
+  await manager.drain();
+  manager.tick(f.state);
+  await manager.drain();
+  const candidate = manager.getView().projects[0].candidate;
+  assert.equal(calls, 1, "关闭自动交接后，即使失败锁已超过 60 秒冷却期也不得自动重试");
+  assert.equal(candidate.status, "disabled");
+  assert.equal(candidate.autoHandoffDisabled, true);
+  const locks = JSON.parse(fs.readFileSync(path.join(f.root, "data", "auto-handoff-locks.json"), "utf8"));
+  assert.equal(locks.sessions[SESSION_ID].status, "failed", "禁用时不应删除原有失败锁");
+});
+
 test("桌面后端不依赖 Windows Terminal，半自动仍只执行一次", async t => {
   const f = fixture(t);
   fs.rmSync(f.wtPath);
@@ -925,7 +1014,12 @@ test("面板仅有一组三档控件，默认预演且危险动作需要二次�
   assert.ok(app.includes('+ ":" + candidateId + ":" + Date.now()'), "半自动确认应带点击时间以避免跨运行上下文误判旧确认");
   assert.ok(app.includes("autoHandoffSessionLabels"), "应支持给同项目并行会话设置备注名");
   assert.ok(app.includes("handoff-candidate-alias"), "面板应提供备注名输入框");
+  assert.ok(app.includes("autoHandoffDisabledSessions"), "应支持按单个对话关闭自动交接");
+  assert.ok(app.includes("data-toggle-handoff-session"), "自动交接候选行应提供单个对话开关");
+  assert.ok(app.includes("关闭此对话自动交接") && app.includes("恢复自动交接"), "会话卡片与候选行应可关闭/恢复自动交接");
   assert.equal(pkg.magpie.options.autoHandoffSessionLabels && typeof pkg.magpie.options.autoHandoffSessionLabels, "object");
+  assert.deepEqual(pkg.magpie.options.autoHandoffDisabledSessions, []);
+  assert.deepEqual(normalizeOptions({ autoHandoffDisabledSessions: ["  a  ", "a", "", 3] }).autoHandoffDisabledSessions, ["a", "3"]);
   assert.equal(pkg.main, "./server.js");
   assert.equal(pkg.magpie.options.autoHandoffMode, "preview");
   assert.equal(pkg.magpie.options.autoHandoffBackend, "desktop");

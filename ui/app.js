@@ -66,6 +66,52 @@
     return false;
   }
 
+  // 单个对话自动交接开关：同时记录 state session id、clientSessionId、threadId 与候选 id，兼容同一对话在不同记录里的标识。
+  function autoHandoffDisabledKeysFor(obj) {
+    const keys = [];
+    ["id", "sessionId", "clientSessionId", "threadId"].forEach(function (field) {
+      const value = obj && typeof obj[field] === "string" ? obj[field].trim() : "";
+      if (value && keys.indexOf(value) === -1) keys.push(value);
+    });
+    return keys;
+  }
+
+  function autoHandoffDisabledSetFromOptions() {
+    let list = [];
+    if (Object.prototype.hasOwnProperty.call(userOptions, "autoHandoffDisabledSessions")) {
+      list = userOptions.autoHandoffDisabledSessions;
+    } else if (currentViewModel && currentViewModel.options && Array.isArray(currentViewModel.options.autoHandoffDisabledSessions)) {
+      list = currentViewModel.options.autoHandoffDisabledSessions;
+    }
+    return new Set(Array.isArray(list) ? list.map(item => String(item || "").trim()).filter(Boolean) : []);
+  }
+
+  function isAutoHandoffDisabled(obj) {
+    const disabledSet = autoHandoffDisabledSetFromOptions();
+    return autoHandoffDisabledKeysFor(obj).some(key => disabledSet.has(key));
+  }
+
+  async function toggleAutoHandoffForSession(obj) {
+    if (handoffActionSaving) return;
+    const keys = autoHandoffDisabledKeysFor(obj);
+    if (!keys.length) return;
+    const next = autoHandoffDisabledSetFromOptions();
+    const wasDisabled = keys.some(key => next.has(key));
+    keys.forEach(function (key) {
+      if (wasDisabled) next.delete(key);
+      else next.add(key);
+    });
+    handoffActionSaving = true;
+    const ok = await persistOptionsAndRender({ autoHandoffDisabledSessions: Array.from(next) });
+    handoffActionSaving = false;
+    handoffLocalNotice = ok
+      ? (wasDisabled
+        ? "已恢复该对话的自动交接；达到红线后会重新参与自动交接。"
+        : "已关闭该对话的自动交接；不会自动催写、重试或新建会话，其他对话不受影响。")
+      : "自动交接开关保存失败，已回退为原状态。";
+    if (currentViewModel) renderDashboard();
+  }
+
   // 与中间件、shared-ui 同一套规范化：非数组回退 ["pirten"]；显式空数组表示不脱敏任何供应商
   function normalizeRedactProviderList(value) {
     if (!Array.isArray(value)) return ["pirten"];
@@ -468,6 +514,7 @@
     const labelsMap = userOptions.autoHandoffSessionLabels && typeof userOptions.autoHandoffSessionLabels === "object"
       ? userOptions.autoHandoffSessionLabels : {};
     const threadId = session.clientSessionId || session.id;
+    const handoffDisabled = isAutoHandoffDisabled({ id: session.id, clientSessionId: session.clientSessionId, threadId });
     const alias = String(labelsMap[threadId] || labelsMap[session.id] || "").replace(/[\r\n\t]+/g, " ").trim();
     const projectName = String(session.projectName || "").trim();
     const lastPrompt = String(session.lastUserPrompt || "").replace(/\s+/g, " ").trim();
@@ -516,6 +563,13 @@
       hoTag.className = "readonly-tag";
       hoTag.textContent = "HANDOFF 续接窗口";
       titleWrap.appendChild(hoTag);
+    }
+
+    if (handoffDisabled) {
+      const disabledTag = document.createElement("span");
+      disabledTag.className = "readonly-tag";
+      disabledTag.textContent = "自动交接已关闭";
+      titleWrap.appendChild(disabledTag);
     }
 
     left.appendChild(titleWrap);
@@ -646,6 +700,20 @@
       actions.appendChild(parentSelect);
       actions.appendChild(mergeBtn);
     }
+
+    const toggleAutoBtn = document.createElement("button");
+    toggleAutoBtn.type = "button";
+    toggleAutoBtn.className = "btn btn-small" + (handoffDisabled ? " btn-amber" : "");
+    toggleAutoBtn.textContent = handoffDisabled ? "恢复自动交接" : "关闭此对话自动交接";
+    toggleAutoBtn.title = handoffDisabled
+      ? "重新允许这个对话参与自动交接"
+      : "只关闭这个对话的自动交接，不影响其他对话；关闭后不会自动催写、重试或新建会话";
+    toggleAutoBtn.setAttribute("aria-pressed", handoffDisabled ? "true" : "false");
+    toggleAutoBtn.disabled = handoffActionSaving;
+    toggleAutoBtn.addEventListener("click", function () {
+      toggleAutoHandoffForSession({ id: session.id, clientSessionId: session.clientSessionId, threadId });
+    });
+    actions.appendChild(toggleAutoBtn);
 
     const archiveBtn = document.createElement("button");
     archiveBtn.type = "button";
@@ -1394,7 +1462,7 @@
       empty.textContent = "尚未监听项目。点击“项目与启动设置”，每行填写一个项目绝对路径；留空时不会监听任何项目。";
       list.appendChild(empty);
     }
-    const statusLabels = { none: "等待文件", waiting: "未达预警", ready: "可以交接", starting: "正在交接", launching: "正在交接", launched: "已发起续接", failed: "交接失败", blocked: "已阻止" };
+    const statusLabels = { none: "等待文件", waiting: "未达预警", ready: "可以交接", starting: "正在交接", launching: "正在交接", launched: "已发起续接", failed: "交接失败", blocked: "已阻止", disabled: "自动交接已关闭" };
     const aliasMap = userOptions.autoHandoffSessionLabels && typeof userOptions.autoHandoffSessionLabels === "object"
       ? userOptions.autoHandoffSessionLabels : {};
     for (const project of projects) {
@@ -1483,7 +1551,10 @@
         }
         const reasonLine = document.createElement("div");
         reasonLine.className = "auto-handoff-candidate-reason";
-        reasonLine.textContent = candidate.reason || "检查项目 HANDOFF.md 与监控预警中";
+        const candidateDisabled = isAutoHandoffDisabled(candidate);
+        reasonLine.textContent = candidateDisabled
+          ? "已关闭此对话的自动交接；不会自动催写、重试或新建会话，其他对话不受影响。"
+          : (candidate.reason || "检查项目 HANDOFF.md 与监控预警中");
         main.appendChild(reasonLine);
         if (candidate.sessionShortId) {
           const aliasInput = document.createElement("input");
@@ -1524,7 +1595,7 @@
         const side = document.createElement("div");
         side.className = "auto-handoff-project-side";
         const status = document.createElement("span");
-        const statusName = candidate.status || "none";
+        const statusName = candidateDisabled ? "disabled" : (candidate.status || "none");
         status.className = "handoff-candidate-status " + statusName;
         let statusText = statusLabels[statusName] || statusName;
         if (statusName === "waiting") {
@@ -1535,7 +1606,19 @@
         }
         status.textContent = statusText;
         side.appendChild(status);
-        if (candidate.canApprove && mode === "semi" && candidate.status === "ready") {
+        if (candidate.id && (candidate.sessionShortId || candidate.sessionId || candidate.threadId)) {
+          const toggleDisabled = document.createElement("button");
+          toggleDisabled.type = "button";
+          toggleDisabled.className = "btn btn-small" + (candidateDisabled ? " btn-amber" : "");
+          toggleDisabled.setAttribute("data-toggle-handoff-session", candidate.id);
+          toggleDisabled.textContent = candidateDisabled ? "恢复自动交接" : "关闭自动交接";
+          toggleDisabled.title = candidateDisabled
+            ? "重新允许这个对话参与自动交接"
+            : "只关闭这个对话的自动交接，不影响其他对话；关闭后不会自动催写、重试或新建会话";
+          toggleDisabled.disabled = handoffActionSaving;
+          side.appendChild(toggleDisabled);
+        }
+        if (!candidateDisabled && candidate.canApprove && mode === "semi" && candidate.status === "ready") {
           const approve = document.createElement("button");
           approve.type = "button";
           approve.className = "btn btn-small btn-primary";
@@ -1546,7 +1629,7 @@
           approve.disabled = handoffActionSaving;
           side.appendChild(approve);
         }
-        if (candidate.status === "failed" && candidate.sessionShortId) {
+        if (!candidateDisabled && candidate.status === "failed" && candidate.sessionShortId) {
           const reset = document.createElement("button");
           reset.type = "button";
           reset.className = "btn btn-small";
@@ -1815,7 +1898,19 @@
         return;
       }
       const resetButton = event.target.closest("[data-reset-handoff]");
-      if (resetButton) resetAutoHandoff(resetButton.getAttribute("data-reset-handoff"));
+      if (resetButton) {
+        resetAutoHandoff(resetButton.getAttribute("data-reset-handoff"));
+        return;
+      }
+      const toggleButton = event.target.closest("[data-toggle-handoff-session]");
+      if (toggleButton && currentViewModel) {
+        const candidateId = toggleButton.getAttribute("data-toggle-handoff-session");
+        const candidate = (currentViewModel.autoHandoff.projects || []).reduce(function (all, p) {
+          const list = Array.isArray(p.candidates) && p.candidates.length > 0 ? p.candidates : (p.candidate ? [p.candidate] : []);
+          return all.concat(list);
+        }, []).find(function (c) { return c && c.id === candidateId; });
+        if (candidate) toggleAutoHandoffForSession(candidate);
+      }
     });
     el("btnAutoHandoffSettings").addEventListener("click", function () {
       const drawer = el("settingsDrawer");
@@ -1879,6 +1974,7 @@
         autoHandoffOrcaPath: "",
         autoHandoffOrcaSurface: "auto",
         autoHandoffApproveId: "",
+        autoHandoffDisabledSessions: [],
         pirtenRedactionEnabled: true,
         redactProviders: ["pirten"]
       };

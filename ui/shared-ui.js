@@ -58,6 +58,7 @@
     autoHandoffOrcaSurface: "auto",
     autoHandoffApproveId: "",
     autoHandoffResetId: "",
+    autoHandoffDisabledSessions: [],
     autoHandoffSessionLabels: {},
     pirtenRedactionEnabled: true,
     redactProviders: ["pirten"],
@@ -138,6 +139,9 @@
     opts.autoHandoffOrcaSurface = ["auto", "chat", "terminal"].includes(orcaSurface) ? orcaSurface : "auto";
     opts.autoHandoffApproveId = typeof opts.autoHandoffApproveId === "string" ? opts.autoHandoffApproveId.trim() : "";
     opts.autoHandoffResetId = typeof opts.autoHandoffResetId === "string" ? opts.autoHandoffResetId.trim() : "";
+    opts.autoHandoffDisabledSessions = Array.isArray(opts.autoHandoffDisabledSessions)
+      ? Array.from(new Set(opts.autoHandoffDisabledSessions.map(item => String(item || "").trim()).filter(Boolean))).slice(0, 256)
+      : [];
     const rawLabels = opts.autoHandoffSessionLabels;
     if (rawLabels && typeof rawLabels === "object" && !Array.isArray(rawLabels)) {
       const labels = {};
