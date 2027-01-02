@@ -57,7 +57,11 @@ export function loadPersistedState(customRoot = PLUGIN_ROOT, now = Date.now()) {
   parsed.inFlightRequests = {};
   for (const session of Object.values(parsed.sessions)) {
     session.inFlightCount = 0;
-    session.kind = session.kind || classifySessionKind(session.title);
+    // 旧版本把 Codex 内部的 brief catch-up 摘要请求当作普通会话保存；加载时按标题重新归类，
+    // 已判定为 background_memory 的历史记录保持原样。
+    if (!session.kind || session.kind === "conversation") {
+      session.kind = classifySessionKind(session.title);
+    }
     session.countSource = session.countSource || "unverified";
     session.alerts = (session.alerts || []).filter(alert => alert.code !== "COMPACTION_SUSPECTED");
   }

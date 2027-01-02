@@ -1035,7 +1035,13 @@ export function detectSubagentCharacteristics(parsedPayload, body = {}, ctx = {}
 }
 
 export function classifySessionKind(prompt = "") {
-  return /^Consolidate the supplied rollo/i.test(prompt.trim()) ? "background_memory" : "conversation";
+  const text = String(prompt ?? "").trim();
+  // Codex 桌面端的内部后台调用（记忆归并、返回会话时的 brief catch-up 摘要）不是用户会话，
+  // 不参与用户进度、短会话判定或待跟进提醒。catch-up 文案在旧状态里可能只留下截断标题，
+  // 因此同时匹配前缀，store.mjs 加载时也会按同一规则迁移旧记录。
+  if (/^Consolidate the supplied rollo/i.test(text)) return "background_memory";
+  if (/^Write a brief catch-up for a\b/i.test(text)) return "background_memory";
+  return "conversation";
 }
 
 /**

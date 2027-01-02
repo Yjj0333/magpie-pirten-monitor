@@ -163,17 +163,31 @@ test("只有明确父 ID 才自动归并；通用代理工具说明不改变独�
 
 test("后台记忆单列，不计入用户进度或待跟进；未归档不等于请求中", () => {
   const state = createInitialState(1000);
-  for (const [id, input] of [["user", "修复分页错误"], ["memory", "Consolidate the supplied rollouts into durable memory."]]) {
+  for (const [id, input] of [
+    ["user", "修复分页错误"],
+    ["memory", "Consolidate the supplied rollouts into durable memory."],
+    ["catchup", "Write a brief catch-up for a user returning to a Codex session."]
+  ]) {
     const req = recordGatewayRequest(state, { model, input }, { session: id }, {}, 1000);
     recordGatewayResponse(state, message, { session: id }, {}, 2000, req.requestId);
   }
   const view = buildDashboardViewModel(state, {}, 30 * 60_000);
   assert.equal(view.activeSessions.length, 1);
-  assert.equal(view.backgroundSessions.length, 1);
+  assert.equal(view.backgroundSessions.length, 2);
   assert.equal(view.summary.todayTotal, 1);
   assert.equal(view.summary.runningCount, 0);
   assert.equal(view.summary.rescueCount, 1);
-  assert.equal(view.backgroundSessions[0].status.needsFollowUp, false);
+  assert.ok(view.backgroundSessions.every(item => item.status.needsFollowUp === false));
+});
+
+test("旧的 brief catch-up 会话在加载时迁移为后台任务，不再显示为短会话", t => {
+  const root = temporaryRoot(t);
+  const state = createInitialState(1000);
+  recordGatewayRequest(state, { model, input: "Write a brief catch-up for a user returning to their session." }, { session: "catchup" }, {}, 1000);
+  state.sessions.catchup.kind = "conversation";
+  persistStateAndSnapshot(state, {}, root, 2000);
+  const restored = loadPersistedState(root, 3000);
+  assert.equal(restored.sessions.catchup.kind, "background_memory");
 });
 
 test("同名模型的其他供应商不计为 Pirten 新会话", () => {
