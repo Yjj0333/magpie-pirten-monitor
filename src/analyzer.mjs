@@ -44,6 +44,7 @@ export const DEFAULT_OPTIONS = Object.freeze({
   autoHandoffOrcaSurface: "auto",
   autoHandoffApproveId: "",
   autoHandoffResetId: "",
+  autoHandoffStopId: "",
   autoHandoffDisabledSessions: [],
   autoHandoffSessionLabels: {},
   pirtenRedactionEnabled: true,
@@ -134,6 +135,7 @@ export function normalizeOptions(raw = {}) {
       ? String(raw.autoHandoffOrcaSurface || "auto").trim().toLowerCase() : "auto",
     autoHandoffApproveId: typeof raw.autoHandoffApproveId === "string" ? raw.autoHandoffApproveId.trim() : "",
     autoHandoffResetId: typeof raw.autoHandoffResetId === "string" ? raw.autoHandoffResetId.trim() : "",
+    autoHandoffStopId: typeof raw.autoHandoffStopId === "string" ? raw.autoHandoffStopId.trim() : "",
     autoHandoffDisabledSessions: Array.isArray(raw.autoHandoffDisabledSessions)
       ? [...new Set(raw.autoHandoffDisabledSessions.map(item => String(item || "").trim()).filter(Boolean))].slice(0, 256)
       : [],

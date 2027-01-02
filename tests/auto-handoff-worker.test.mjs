@@ -711,3 +711,49 @@ test("续接会话命名：只把真正有区分度的原会话标题带过去�
   const fallback = buildContinuationThreadName(OLD_THREAD_ID, "F:\\Noval\\");
   assert.match(fallback, /^续接·Noval·\d{2}:\d{2}·接1111$/);
 });
+
+test("工作进程在启动前检测到终止标记时以 canceled 结束，不催写也不新建会话", async t => {
+  const f = fixture(t);
+  fs.writeFileSync(path.join(path.dirname(f.statusFile), "cancel.flag"), JSON.stringify({ at: Date.now() }), "utf8");
+  let spawned = 0;
+  let stopped = 0;
+  const deps = makeNudgeDeps(f, "write-handoff", {
+    spawnImpl: (...args) => { spawned += 1; return f.spawnImpl(...args); },
+    stopDesktopThread: async () => { stopped += 1; return { stopped: true, lastState: "idle" }; },
+    nudgeViaDesktopUi: async () => { throw new Error("终止后不应再发送催写"); }
+  });
+  const result = await runDesktopHandoff(f.request, deps);
+  assert.equal(result.ok, false);
+  assert.equal(result.canceled, true);
+  assert.equal(result.threadId, "");
+  assert.equal(spawned, 0);
+  assert.equal(stopped, 0);
+  const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
+  assert.equal(status.status, "canceled");
+  assert.equal(status.canceled, true);
+  assert.equal(status.threadCreated, false);
+});
+
+test("催写发送后检测到终止标记会先停住原会话，再以 canceled 结束且不创建新会话", async t => {
+  const f = fixture(t);
+  const cancelFile = path.join(path.dirname(f.statusFile), "cancel.flag");
+  let spawned = 0;
+  let stopped = 0;
+  const deps = makeNudgeDeps(f, "write-handoff", {
+    spawnImpl: (...args) => { spawned += 1; return f.spawnImpl(...args); },
+    stopDesktopThread: async () => { stopped += 1; return { stopped: true, lastState: "idle" }; },
+    nudgeViaDesktopUi: async () => {
+      fs.writeFileSync(cancelFile, JSON.stringify({ at: Date.now() }), "utf8");
+      return { ok: true, method: "mock-desktop-uia-input" };
+    }
+  });
+  const result = await runDesktopHandoff(f.request, deps);
+  assert.equal(result.ok, false);
+  assert.equal(result.canceled, true);
+  assert.equal(result.threadId, "");
+  assert.equal(spawned, 0, "终止后不得启动 app-server 或创建新会话");
+  assert.ok(stopped >= 2, "应停住原会话（初始停止 + 取消时停止）");
+  const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
+  assert.equal(status.status, "canceled");
+  assert.equal(status.threadId, "");
+});

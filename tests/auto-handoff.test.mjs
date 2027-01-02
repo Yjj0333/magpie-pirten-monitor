@@ -862,7 +862,7 @@ test("可单独关闭某个对话的自动交接，其他对话不受影响，�
   assert.equal(firstProject.candidate.waitingKind, "user-disabled");
   assert.equal(firstProject.candidate.autoHandoffDisabled, true);
   assert.equal(firstProject.candidate.canApprove, false);
-  assert.match(firstProject.candidate.reason, /已关闭此对话的自动交接/);
+  assert.match(firstProject.candidate.reason, /已终止该对话的自动交接/);
   assert.equal(otherProject.candidate.status, "launched", "已有会话被关闭自动交接时，另一个对话仍可正常自动交接");
   assert.equal(calls.length, 1);
   assert.equal(calls[0].oldThreadId, secondId);
@@ -911,6 +911,111 @@ test("关闭单个对话自动交接后，失败锁冷却到期也不会自动�
   assert.equal(candidate.autoHandoffDisabled, true);
   const locks = JSON.parse(fs.readFileSync(path.join(f.root, "data", "auto-handoff-locks.json"), "utf8"));
   assert.equal(locks.sessions[SESSION_ID].status, "failed", "禁用时不应删除原有失败锁");
+});
+
+test("终止交接会立即中止正在运行的交接任务、清除锁，并关闭该对话的后续自动交接", async t => {
+  const f = fixture(t);
+  let calls = 0;
+  let aborted = false;
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => f.now + 5000, home: f.home, codexHome: f.codexHome,
+    env: { LOCALAPPDATA: f.localAppData, PATH: "" },
+    executor: (command) => new Promise((resolve, reject) => {
+      calls += 1;
+      command.signal?.addEventListener("abort", () => {
+        aborted = true;
+        reject(Object.assign(new Error("用户已终止交接"), { code: "AUTO_HANDOFF_CANCELED" }));
+      }, { once: true });
+    })
+  });
+  t.after(() => manager.dispose());
+  manager.configure(normalizeOptions({ ...f.options, autoHandoffMode: "auto" }), f.state);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  let candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "starting", "自动交接应处于运行中状态");
+  assert.equal(calls, 1);
+
+  manager.configure(normalizeOptions({
+    ...f.options,
+    autoHandoffMode: "auto",
+    autoHandoffDisabledSessions: [SESSION_ID],
+    autoHandoffStopId: `${candidate.id}:${f.now + 6000}`
+  }), f.state);
+  await manager.drain();
+  candidate = manager.getView().projects[0].candidate;
+  assert.equal(aborted, true, "终止交接必须中止正在等待的交接任务");
+  assert.equal(calls, 1);
+  assert.equal(candidate.status, "disabled");
+  assert.equal(candidate.waitingKind, "user-disabled");
+  assert.match(candidate.reason, /已终止该对话的交接/);
+  const locks = JSON.parse(fs.readFileSync(path.join(f.root, "data", "auto-handoff-locks.json"), "utf8"));
+  assert.equal(locks.sessions[SESSION_ID], undefined, "终止交接后应清除该对话的进行中锁");
+  assert.match(String(manager.getView().lastAction?.message || ""), /终止.*交接/);
+  manager.tick(f.state);
+  await manager.drain();
+  assert.equal(calls, 1, "终止后不再自动催写、重试或新建会话");
+});
+
+test("终止交接会清除失败锁，即使后来恢复自动交接也不会拿旧失败锁自动重试", async t => {
+  const f = fixture(t);
+  let now = f.now + 5000;
+  let calls = 0;
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => now, home: f.home, codexHome: f.codexHome,
+    env: { LOCALAPPDATA: f.localAppData, PATH: "" },
+    executor: async () => { calls += 1; throw new Error("synthetic-dispatch-failure"); }
+  });
+  t.after(() => manager.dispose());
+  manager.configure(normalizeOptions({ ...f.options, autoHandoffMode: "auto" }), f.state);
+  await manager.drain();
+  assert.equal(calls, 1);
+  const failed = manager.getView().projects[0].candidate;
+  assert.equal(failed.status, "failed");
+
+  manager.configure(normalizeOptions({
+    ...f.options,
+    autoHandoffMode: "auto",
+    autoHandoffDisabledSessions: [SESSION_ID],
+    autoHandoffStopId: `${failed.id}:${now + 1000}`
+  }), f.state);
+  await manager.drain();
+  const locksPath = path.join(f.root, "data", "auto-handoff-locks.json");
+  assert.equal(JSON.parse(fs.readFileSync(locksPath, "utf8")).sessions[SESSION_ID], undefined);
+  assert.equal(manager.getView().projects[0].candidate.status, "disabled");
+
+  now += 120_000;
+  manager.tick(f.state);
+  await manager.drain();
+  assert.equal(calls, 1, "原失败锁已清除，冷却时间再长也不会自动重试");
+});
+
+test("终止已发起续接的对话只关闭后续自动交接，不删除已创建新会话的锁", async t => {
+  const f = fixture(t);
+  const calls = [];
+  const manager = managerFor(f, calls);
+  t.after(() => manager.dispose());
+  manager.configure(normalizeOptions({ ...f.options, autoHandoffMode: "auto" }), f.state);
+  await manager.drain();
+  assert.equal(calls.length, 1);
+  let candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "launched");
+  const locksPath = path.join(f.root, "data", "auto-handoff-locks.json");
+  assert.equal(JSON.parse(fs.readFileSync(locksPath, "utf8")).sessions[SESSION_ID].status, "launched");
+
+  manager.configure(normalizeOptions({
+    ...f.options,
+    autoHandoffMode: "auto",
+    autoHandoffDisabledSessions: [SESSION_ID],
+    autoHandoffStopId: `${candidate.id}:${f.now + 9000}`
+  }), f.state);
+  await manager.drain();
+  candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "disabled");
+  assert.match(candidate.reason, /已创建续接会话.*无法撤回/);
+  assert.equal(JSON.parse(fs.readFileSync(locksPath, "utf8")).sessions[SESSION_ID].status, "launched", "不得删除已创建新会话的 launched 锁，避免恢复后重复新建");
+  manager.tick(f.state);
+  await manager.drain();
+  assert.equal(calls.length, 1, "关闭后不得再次自动交接");
 });
 
 test("桌面后端不依赖 Windows Terminal，半自动仍只执行一次", async t => {
@@ -1015,8 +1120,12 @@ test("面板仅有一组三档控件，默认预演且危险动作需要二次�
   assert.ok(app.includes("autoHandoffSessionLabels"), "应支持给同项目并行会话设置备注名");
   assert.ok(app.includes("handoff-candidate-alias"), "面板应提供备注名输入框");
   assert.ok(app.includes("autoHandoffDisabledSessions"), "应支持按单个对话关闭自动交接");
-  assert.ok(app.includes("data-toggle-handoff-session"), "自动交接候选行应提供单个对话开关");
-  assert.ok(app.includes("关闭此对话自动交接") && app.includes("恢复自动交接"), "会话卡片与候选行应可关闭/恢复自动交接");
+  assert.ok(app.includes("autoHandoffStopId"), "应支持终止进行中的交接任务");
+  assert.ok(app.includes("data-toggle-handoff-session"), "已终止的对话应可恢复自动交接");
+  assert.ok(app.includes("data-terminate-handoff"), "自动交接候选行应提供终止交接按钮");
+  assert.ok(app.includes("\"终止交接\"") && app.includes("\"恢复自动交接\""), "会话卡片与候选行应可终止/恢复自动交接");
+  assert.equal(pkg.magpie.options.autoHandoffStopId, "");
+  assert.equal(pkg.magpie.options.autoHandoffDisabledSessions && typeof pkg.magpie.options.autoHandoffDisabledSessions, "object");
   assert.equal(pkg.magpie.options.autoHandoffSessionLabels && typeof pkg.magpie.options.autoHandoffSessionLabels, "object");
   assert.deepEqual(pkg.magpie.options.autoHandoffDisabledSessions, []);
   assert.deepEqual(normalizeOptions({ autoHandoffDisabledSessions: ["  a  ", "a", "", 3] }).autoHandoffDisabledSessions, ["a", "3"]);

@@ -58,6 +58,7 @@
     autoHandoffOrcaSurface: "auto",
     autoHandoffApproveId: "",
     autoHandoffResetId: "",
+    autoHandoffStopId: "",
     autoHandoffDisabledSessions: [],
     autoHandoffSessionLabels: {},
     pirtenRedactionEnabled: true,
@@ -139,6 +140,7 @@
     opts.autoHandoffOrcaSurface = ["auto", "chat", "terminal"].includes(orcaSurface) ? orcaSurface : "auto";
     opts.autoHandoffApproveId = typeof opts.autoHandoffApproveId === "string" ? opts.autoHandoffApproveId.trim() : "";
     opts.autoHandoffResetId = typeof opts.autoHandoffResetId === "string" ? opts.autoHandoffResetId.trim() : "";
+    opts.autoHandoffStopId = typeof opts.autoHandoffStopId === "string" ? opts.autoHandoffStopId.trim() : "";
     opts.autoHandoffDisabledSessions = Array.isArray(opts.autoHandoffDisabledSessions)
       ? Array.from(new Set(opts.autoHandoffDisabledSessions.map(item => String(item || "").trim()).filter(Boolean))).slice(0, 256)
       : [];

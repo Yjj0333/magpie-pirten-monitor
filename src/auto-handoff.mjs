@@ -114,7 +114,7 @@ function isCandidateAutoHandoffDisabled(candidate, disabledSet) {
   return ids.some(id => disabledSet.has(id));
 }
 
-const AUTO_HANDOFF_DISABLED_REASON = "已关闭此对话的自动交接（不会自动催写、重试或新建会话；可点“恢复自动交接”重新启用）";
+const AUTO_HANDOFF_DISABLED_REASON = "已终止该对话的自动交接（不会自动催写、重试或新建会话；可点“恢复自动交接”重新启用）";
 
 function existingFile(candidate) {
   if (!candidate || !path.isAbsolute(candidate)) return "";
@@ -573,6 +573,7 @@ export async function launchCodexDesktopHandoff(command, spawnImpl = spawn, onPr
 }
 
 async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null) {
+  if (command.signal?.aborted) throw createHandoffCanceledError();
   const runId = crypto.randomUUID();
   const runDir = path.join(command.rootDir, "data", "auto-handoff-runs", runId);
   const requestFile = path.join(runDir, "request.json");
@@ -642,7 +643,21 @@ async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null
   const deadline = Date.now() + DESKTOP_HANDOFF_TIMEOUT_MS;
   const backend = command.backend === "orca" ? "orca" : "desktop";
   const workerPid = Number(child?.pid || 0);
+  const signal = command.signal || null;
+  let canceledByUser = false;
+  const onAbort = () => {
+    canceledByUser = true;
+    if (workerPid > 0) terminateProcessTree(workerPid);
+    try { child?.kill?.(); } catch { /* 已退出 */ }
+  };
+  if (signal) {
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
+  const cleanupSignal = () => signal?.removeEventListener?.("abort", onAbort);
+  try {
   while (Date.now() < deadline) {
+    if (signal?.aborted || canceledByUser) throw createHandoffCanceledError();
     // 主动探活真实子进程 PID（Bun detached+unref 下 exit 回调可能不触发，不能只靠内存 exited 变量空等 25 分钟）。
     const nowMs = Date.now();
     if (!exited && workerPid > 0 && nowMs - startedAtMs > 5000 && nowMs - lastPidCheckAt >= 2000) {
@@ -654,6 +669,9 @@ async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null
     if (status?.status && HANDOFF_PROGRESS[status.status] && status.status !== lastProgress) {
       lastProgress = status.status;
       try { onProgress?.(status.status, status); } catch { /* 进度回调失败不影响执行 */ }
+    }
+    if (status?.status === "canceled") {
+      throw createHandoffCanceledError();
     }
     if (status?.status === "started" || status?.status === "completed" || status?.status === "turn-ended") {
       return { accepted: true, backend, threadId: status.threadId || "", statusFile, handoffMode: status.handoffMode || "", turnStatus: status.turnStatus || "", originalStopped: status.originalStopped !== false };
@@ -681,6 +699,9 @@ async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null
     return { accepted: true, backend, uncertain: true, statusFile };
   }
   throw new Error("交接等待超时且未确认创建新会话");
+  } finally {
+    cleanupSignal();
+  }
 }
 
 export function launchAutoHandoff(command, onProgress = null, spawnImpl = spawn) {
@@ -720,6 +741,25 @@ function isPidAlive(pid) {
   }
 }
 
+function createHandoffCanceledError() {
+  const error = new Error("用户已终止交接");
+  error.code = "AUTO_HANDOFF_CANCELED";
+  return error;
+}
+
+function terminateProcessTree(pid) {
+  const n = Number(pid || 0);
+  if (!Number.isInteger(n) || n <= 0) return;
+  try { process.kill(n, "SIGTERM"); } catch { /* 已退出 */ }
+  if (process.platform === "win32") {
+    try {
+      const killer = spawn("taskkill", ["/PID", String(n), "/T", "/F"], { stdio: "ignore", windowsHide: true, shell: false });
+      killer.once("error", () => {});
+      killer.unref?.();
+    } catch { /* 忽略 */ }
+  }
+}
+
 function atomicWrite(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
@@ -741,9 +781,12 @@ export function createAutoHandoffManager(config = {}) {
   const watchers = new Map();
   const consumedApprovals = new Set();
   const consumedResets = new Set();
+  const consumedStops = new Set();
   const pending = new Set();
   // 当前实例内存里正在真实执行的任务集合：锁上的 ownerToken 匹配但集合里没有它，说明执行链已断（僵尸锁），不能豁免恢复。
   const activeLocalRuns = new Set();
+  const activeRunControllers = new Map();
+  const canceledSessions = new Set();
   // 每次插件运行生成新标识；半自动确认必须带本次 runId，重启后遗留的旧确认自动失效。
   const runId = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
   const instanceToken = crypto.randomUUID();
@@ -827,10 +870,10 @@ export function createAutoHandoffManager(config = {}) {
   }
 
   // 查找某个原会话最近一次交接 run 目录的 request/status/worker 元数据（2 秒短缓存避免频繁扫盘）。
-  function findLatestRunForSession(sessionId, lockAt = 0) {
+  function findLatestRunForSession(sessionId, lockAt = 0, bypassCache = false) {
     const cached = runLookupCache.get(sessionId);
     const now = clock();
-    if (cached && now - cached.at < 2000) return cached.value;
+    if (!bypassCache && cached && now - cached.at < 2000) return cached.value;
     let best = null;
     const runsDir = path.join(rootDir, "data", "auto-handoff-runs");
     try {
@@ -1407,6 +1450,8 @@ export function createAutoHandoffManager(config = {}) {
       return await executeCandidateInner(entry, candidate, automatic, overrides);
     } finally {
       activeLocalRuns.delete(candidate.sessionId);
+      activeRunControllers.delete(candidate.sessionId);
+      canceledSessions.delete(candidate.sessionId);
       releaseSessionExecLock(execLock);
     }
   }
@@ -1508,7 +1553,30 @@ export function createAutoHandoffManager(config = {}) {
         setAction("starting", message);
         notify();
       };
-      const launchResult = await executor(command, onProgress);
+      const controller = new AbortController();
+      activeRunControllers.set(candidate.sessionId, controller);
+      command.signal = controller.signal;
+      let launchResult;
+      try {
+        launchResult = await new Promise((resolve, reject) => {
+          const onCancel = () => reject(createHandoffCanceledError());
+          controller.signal.addEventListener("abort", onCancel, { once: true });
+          Promise.resolve(executor(command, onProgress)).then(
+            value => {
+              controller.signal.removeEventListener("abort", onCancel);
+              resolve(value);
+            },
+            error => {
+              controller.signal.removeEventListener("abort", onCancel);
+              reject(error);
+            }
+          );
+        });
+      } finally {
+        if (activeRunControllers.get(candidate.sessionId) === controller) {
+          activeRunControllers.delete(candidate.sessionId);
+        }
+      }
       locks.sessions[candidate.sessionId] = {
         candidateId: candidate.id, status: "launched", at: clock(), backend: command.backend,
         oldThreadId: command.oldThreadId, orcaSessionId: command.orcaSessionId || "",
@@ -1522,6 +1590,17 @@ export function createAutoHandoffManager(config = {}) {
       };
       saveLocks();
       entry.cooldownUntil = clock() + PROJECT_HANDOFF_COOLDOWN_MS;
+      if (isCandidateAutoHandoffDisabled(candidate, autoHandoffDisabledSet(options))) {
+        candidate.autoHandoffDisabled = true;
+        candidate.status = "disabled";
+        candidate.waitingKind = "user-disabled";
+        candidate.canApprove = false;
+        candidate.isNew = false;
+        candidate.reason = "该对话已关闭自动交接；但此前启动的交接已创建续接会话，无法撤回，请到桌面端核对新会话";
+        setAction("canceled", candidate.reason);
+        notify();
+        return true;
+      }
       candidate.status = "launched";
       candidate.isNew = false;
       if (launchResult?.uncertain) {
@@ -1556,6 +1635,22 @@ export function createAutoHandoffManager(config = {}) {
       notify();
       return true;
     } catch (error) {
+      const wasCanceled = error?.code === "AUTO_HANDOFF_CANCELED" || canceledSessions.has(candidate.sessionId);
+      if (wasCanceled) {
+        canceledSessions.delete(candidate.sessionId);
+        if (candidate.sessionId) {
+          delete locks.sessions[candidate.sessionId];
+          try { saveLocks(); } catch { /* 保留内存清理状态 */ }
+        }
+        candidate.autoHandoffDisabled = isCandidateAutoHandoffDisabled(candidate, autoHandoffDisabledSet(options));
+        candidate.status = "disabled";
+        candidate.waitingKind = "user-disabled";
+        candidate.canApprove = false;
+        candidate.reason = "已终止该对话的交接；不会自动催写、重试或新建会话";
+        setAction("canceled", "已按你的操作终止该对话的交接并停止后台交接进程");
+        notify();
+        return false;
+      }
       const message = String(error?.message || "unknown").replace(/[\r\n]+/g, " ").slice(0, 180);
       if (candidate.sessionId) {
         locks.sessions[candidate.sessionId] = {
@@ -1573,6 +1668,96 @@ export function createAutoHandoffManager(config = {}) {
       notify();
       return false;
     }
+  }
+
+  function findCandidateForAction(actionId) {
+    const key = String(actionId || "").trim();
+    if (!key) return null;
+    for (const entry of watchers.values()) {
+      for (const candidate of entry.candidates?.values() || []) {
+        if (candidate.id === key || candidate.sessionId === key || candidate.clientSessionId === key) {
+          return { entry, candidate };
+        }
+      }
+    }
+    return null;
+  }
+
+  function terminateCandidateHandoff(entry, candidate) {
+    const sessionId = candidate?.sessionId || "";
+    if (!entry || !candidate || !sessionId) {
+      setAction("cancel-skipped", "没有找到可终止的交接对话");
+      return false;
+    }
+    reloadLocksFromDisk();
+    const previousLock = locks.sessions[sessionId] || null;
+    const runInfo = findLatestRunForSession(sessionId, previousLock?.at || 0, true);
+    const runStatus = runInfo?.status || null;
+    const createdByRun = Boolean(runStatus && (
+      runStatus.threadCreated ||
+      ["thread-created", "started", "completed", "turn-ended", "uncertain"].includes(String(runStatus.status || ""))
+    ));
+    const alreadyCreated = previousLock?.status === "launched" || createdByRun;
+    const now = clock();
+    const disabled = isCandidateAutoHandoffDisabled(candidate, autoHandoffDisabledSet(options));
+    if (alreadyCreated) {
+      if (!previousLock || previousLock.status === "starting") {
+        locks.sessions[sessionId] = {
+          ...(previousLock || {}),
+          candidateId: previousLock?.candidateId || candidate.id,
+          status: "launched",
+          at: previousLock?.at || now,
+          backend: previousLock?.backend || runStatus?.backend || candidate.backend || "",
+          oldThreadId: previousLock?.oldThreadId || sessionId,
+          orcaSessionId: previousLock?.orcaSessionId || runStatus?.orcaSessionId || "",
+          orcaModality: previousLock?.orcaModality || runStatus?.orcaModality || "",
+          newThreadId: runStatus?.threadId || previousLock?.newThreadId || "",
+          recovered: true
+        };
+        try { saveLocks(); } catch { /* 保留内存同步状态 */ }
+      }
+      candidate.autoHandoffDisabled = disabled;
+      candidate.status = "disabled";
+      candidate.waitingKind = "user-disabled";
+      candidate.canApprove = false;
+      candidate.reason = "该对话已创建续接会话，无法撤回新会话；已关闭后续自动交接";
+      setAction("canceled", "该对话已创建续接会话，无法撤回；已关闭后续自动交接");
+      notify();
+      return false;
+    }
+    const controller = activeRunControllers.get(sessionId) || null;
+    const workerPid = Number(runInfo?.worker?.pid || 0);
+    let stoppedWorker = false;
+    if (runInfo?.dir) {
+      try {
+        fs.writeFileSync(path.join(runInfo.dir, "cancel.flag"), JSON.stringify({ at: now, candidateId: candidate.id, sessionId }), { encoding: "utf8" });
+      } catch { /* 新 worker 会读取取消标记；读不到时仍会走进程终止 */ }
+    }
+    if (controller) {
+      canceledSessions.add(sessionId);
+      activeRunControllers.delete(sessionId);
+      try { controller.abort(); } catch { /* 已终止 */ }
+      stoppedWorker = true;
+    } else if (previousLock?.status === "starting" && workerPid > 0 && isPidAlive(workerPid)) {
+      // 仅终止锁文件关联的本次交接 worker 进程树，避免遗留进程继续催写或新建会话。
+      terminateProcessTree(workerPid);
+      stoppedWorker = true;
+    }
+    if (previousLock && previousLock.status !== "launched") {
+      delete locks.sessions[sessionId];
+      try { saveLocks(); } catch { /* 内存中已删除 */ }
+    }
+    runLookupCache.delete(sessionId);
+    candidate.autoHandoffDisabled = disabled;
+    candidate.status = "disabled";
+    candidate.waitingKind = "user-disabled";
+    candidate.canApprove = false;
+    candidate.reason = "已终止该对话的交接；不会自动催写、重试或新建会话";
+    setAction("canceled", stoppedWorker
+      ? "已终止该对话的交接，并停止后台交接进程"
+      : "已终止该对话的自动交接；后续不会自动催写、重试或新建会话");
+    notify();
+    return true;
   }
 
   function configure(rawOptions = {}, nextState = state) {
@@ -1629,6 +1814,14 @@ export function createAutoHandoffManager(config = {}) {
       for (const entry of watchers.values()) scanProject(entry, false);
     }
     lastWatcherSignature = signature;
+    const stopRequest = typeof options.autoHandoffStopId === "string" ? options.autoHandoffStopId.trim() : "";
+    if (stopRequest && !consumedStops.has(stopRequest)) {
+      consumedStops.add(stopRequest);
+      const stopKey = stopRequest.split(":")[0] || "";
+      const target = findCandidateForAction(stopKey);
+      if (target) terminateCandidateHandoff(target.entry, target.candidate);
+      else setAction("cancel-skipped", "没有找到可终止的交接对话");
+    }
     const resetRequest = typeof options.autoHandoffResetId === "string" ? options.autoHandoffResetId.trim() : "";
     if (resetRequest && !consumedResets.has(resetRequest)) {
       consumedResets.add(resetRequest);
