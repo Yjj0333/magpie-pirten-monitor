@@ -110,7 +110,7 @@
               <option value="terminal">终端 CLI 模式（Codex 命令行终端）</option>
             </select>
           </label>
-          <p class="session-meta handoff-settings-note">修改后自动保存。默认流程：达到交接红线后（运行中会先打断当前回合），先向原会话发送「写好 5 节 HANDOFF.md 并立即停下」的催写指令，等它写好并校验通过后再新建会话读 HANDOFF.md 续接；只有原会话已报错（如上游 100 次上限 HTTP 400）或超时写不出来时，才自动用本地最新会话记录兜底新建。仅工具条目多而请求次数未达线时不会误触发。</p>
+          <p class="session-meta handoff-settings-note">修改后自动保存。默认流程：达到交接红线后（运行中会先打断当前回合），先向原会话发送「写好 5 节 HANDOFF.md 并立即停下」的催写指令，等它写好并校验通过后再新建会话读 HANDOFF.md 续接。<strong>插件已禁用兜底续接提示词</strong>：未写出合规 HANDOFF.md 时不会自动新建会话，直接报错停在原会话，由你手动处理。仅工具条目多而请求次数未达线时不会误触发。</p>
         </div>
         <div class="checkbox-row">
           <label>

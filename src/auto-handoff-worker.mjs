@@ -4,7 +4,6 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { inspectHandoffFile, validateHandoffText } from "./handoff-file.mjs";
-import { writeFallbackContext, buildFallbackResumePrompt, findRolloutFile } from "./handoff-fallback.mjs";
 import { stopDesktopThreadTurn, sendDesktopNudgePrompt, probeDesktopThreadIdle } from "./desktop-stop.mjs";
 
 const CLIENT_NAME = "magpie-pirten-monitor";
@@ -141,35 +140,9 @@ export function normalizeDesktopHandoffRequest(raw = {}) {
 
 function prepareLocalFallback(request, reason) {
   const fallbackReason = String(reason || "会话变红直接打断交接").replace(/\s+/g, " ").slice(0, 200);
-  try {
-    const written = writeFallbackContext({
-      project: request.project,
-      oldThreadId: request.oldThreadId,
-      codexHome: request.codexHome,
-      title: request.sessionTitle,
-      totalCalls: request.totalCalls,
-      reason: fallbackReason
-    });
-    return {
-      contextFile: written.contextFile,
-      prompt: buildFallbackResumePrompt(written.contextFile, fallbackReason, {
-        project: request.project,
-        oldThreadId: request.oldThreadId,
-        latestUserMessage: written.latestUserMessage,
-        firstUserMessage: written.firstUserMessage
-      })
-    };
-  } catch (error) {
-    const rolloutFile = findRolloutFile(request.codexHome, request.oldThreadId);
-    const prompt = [
-      `请立即接手原会话未完成的任务（原会话已按红色预警直接中断：${fallbackReason}）。`,
-      "请依次执行：",
-      `1. 阅读项目根目录的 HANDOFF.md（如存在，作为背景参考，注意可能不是最新进度）。${rolloutFile ? `并用只读方式查看原会话本地记录末尾（最后约 300 行）以了解最新指令、改动与卡点：${rolloutFile}` : "并运行 git log -5 与 git diff 了解最近进展。"}`,
-      "2. 运行 git status 与 git diff --stat 核对当前工作区实际进度，分清已完成和未完成的改动。",
-      "3. 直接从中断处继续完成剩余任务，不要重复已完成的修改；仅执行原任务授权范围内的工作，需要用户确认时再停下说明。"
-    ].join("\n");
-    return { contextFile: "", prompt, fallbackError: cleanError(error) };
-  }
+  // 用户明确禁止插件自造“兜底续接提示词”（如“继续处理…优先响应我最后提出的要求…”/“请立即接手…”）去自动开新会话。
+  // 未产出合规 HANDOFF.md 时宁可明确失败停在原会话，也不注入插件模板污染新会话（旧兜底上下文实现已停用）。
+  throw new Error(`已禁用插件兜底续接提示词，未自动新建会话（${fallbackReason}）`);
 }
 
 function createAppServerClient(child) {

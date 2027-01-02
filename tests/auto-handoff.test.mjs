@@ -818,7 +818,7 @@ test("全自动下失败会话可手动单次重试，其他失败锁不受影�
   await manager.drain();
   assert.equal(calls, 2, "手动确认重试后立即对该会话再执行一次");
   assert.equal(manager.getView().projects[0].candidate.status, "launched");
-  assert.match(manager.getView().projects[0].candidate.reason, /最新本地.*记录|本地最新.*记录/);
+  assert.match(manager.getView().projects[0].candidate.reason, /不生成兜底续接提示词/);
   await manager.drain();
   assert.equal(calls, 2, "重试后不会继续自动重试");
 });

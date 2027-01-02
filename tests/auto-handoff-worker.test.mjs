@@ -194,30 +194,29 @@ test("桌面两段式真催写：先通过桌面原生输入框向原会话发�
   assert.equal(status.nudgeMethod, "desktop-uia-input");
 });
 
-test("催写已发进原会话但 HANDOFF.md 未变化时，确认原会话停止后自动用本地上下文兜底续接并如实标记", async t => {
+test("催写已发进原会话但 HANDOFF.md 未变化时，禁止插件兜底续接提示词，不新建会话", async t => {
   const f = fixture(t, "no-change");
-  let openCalls = 0;
-  const deps = makeNudgeDeps(f, "no-change", { openThread: () => { openCalls += 1; return true; } });
+  const deps = makeNudgeDeps(f, "no-change");
   const result = await runDesktopHandoff(f.request, deps);
-  assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.handoffMode, "fallback");
-  assert.equal(result.threadId, NEW_THREAD_ID);
-  assert.equal(openCalls, 1);
-  const requests = JSON.parse(fs.readFileSync(f.requestLog, "utf8"));
-  assert.deepEqual(requests.map(item => item.method), ["initialize", "project/list", "thread/start", "turn/start"]);
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.threadId, "");
+  assert.match(result.error, /已禁用插件兜底续接提示词/);
+  assert.equal(fs.existsSync(f.requestLog), false, "禁止兜底提示词后绝不启动 app-server 新建会话");
   const fallbackFiles = fs.readdirSync(f.project).filter(name => name.startsWith("HANDOFF-FALLBACK-"));
-  assert.equal(fallbackFiles.length, 1);
+  assert.equal(fallbackFiles.length, 0, "不再生成兜底上下文文件");
   const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
-  assert.equal(status.handoffMode, "fallback");
-  assert.equal(status.nudgeSent, true, "兜底场景必须如实记录催写已发进原会话");
-  assert.ok(status.nudgeError, "状态里如实记录未写全原因");
+  assert.equal(status.status, "failed");
+  assert.equal(status.threadCreated, false);
+  assert.equal(status.nudgeSent, true, "必须如实记录催写已发进原会话");
 });
 
-test("催写后缺小节自动兜底续接，但含敏感凭据时严格阻止新建会话", async t => {
+test("催写后缺小节不再兜底新建会话；含敏感凭据时仍严格阻止新建会话", async t => {
   const missing = fixture(t, "missing-sections");
   const missingResult = await runDesktopHandoff(missing.request, makeNudgeDeps(missing, "missing-sections"));
-  assert.equal(missingResult.ok, true, "缺小节不阻塞本地兜底续接");
-  assert.equal(missingResult.handoffMode, "fallback");
+  assert.equal(missingResult.ok, false, "缺小节不再本地兜底新建会话");
+  assert.equal(missingResult.threadId, "");
+  assert.match(missingResult.error, /已禁用插件兜底续接提示词/);
+  assert.equal(fs.existsSync(missing.requestLog), false);
 
   const secret = fixture(t, "secret");
   const secretResult = await runDesktopHandoff(secret.request, makeNudgeDeps(secret, "secret"));
@@ -246,18 +245,16 @@ test("核心安全红线：催写未能真实发送进桌面原会话（草稿�
   }
 });
 
-test("催写已真实发送进原会话但模型中断未完成时，确认原会话停止后自动本地兜底", async t => {
+test("催写已真实发送进原会话但模型中断未完成时，禁止兜底提示词，不新建会话", async t => {
   const f = fixture(t, "interrupted");
   const result = await runDesktopHandoff(f.request, makeNudgeDeps(f, "interrupted"));
-  assert.equal(result.ok, true);
-  assert.equal(result.handoffMode, "fallback");
-  assert.equal(result.threadId, NEW_THREAD_ID);
-  const requests = JSON.parse(fs.readFileSync(f.requestLog, "utf8"));
-  assert.deepEqual(requests.map(item => item.method), ["initialize", "project/list", "thread/start", "turn/start"]);
-  assert.match(requests[3].params.input[0].text, /HANDOFF-FALLBACK-/);
+  assert.equal(result.ok, false);
+  assert.equal(result.threadId, "");
+  assert.match(result.error, /已禁用插件兜底续接提示词/);
+  assert.equal(fs.existsSync(f.requestLog), false);
 });
 
-test("桌面显式指定 nudgeFirst:false 时：先确认原会话停止，不调用催写输入框，直接用本地上下文新建", async t => {
+test("桌面显式指定 nudgeFirst:false 时：不再生成插件兜底提示词新建会话", async t => {
   const f = fixture(t);
   const request = { ...f.request, nudgeFirst: false };
   const stoppedIds = [];
@@ -266,13 +263,11 @@ test("桌面显式指定 nudgeFirst:false 时：先确认原会话停止，不�
     nudgeViaDesktopUi: async () => { throw new Error("nudgeFirst:false 绝不应调用催写"); }
   });
   const result = await runDesktopHandoff(request, deps);
-  assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.handoffMode, "fallback");
-  assert.equal(result.threadId, NEW_THREAD_ID);
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.threadId, "");
+  assert.match(result.error, /已禁用插件兜底续接提示词/);
   assert.ok(stoppedIds.includes(OLD_THREAD_ID), "必须先确认原会话停止");
-  const secondRequests = JSON.parse(fs.readFileSync(f.requestLog, "utf8"));
-  assert.deepEqual(secondRequests.map(item => item.method), ["initialize", "project/list", "thread/start", "turn/start"]);
-  assert.match(secondRequests[3].params.input[0].text, /HANDOFF-FALLBACK-/);
+  assert.equal(fs.existsSync(f.requestLog), false, "不得启动 app-server 新建会话");
 });
 
 test("桌面 App 占用原会话 active writer 时不再走外部 thread/resume，直接通过桌面原生输入框催写成功并交接", async t => {
@@ -436,7 +431,7 @@ test("Orca 两段式交接：agent show/send/wait 催写并校验 HANDOFF 后 ag
   assert.equal(launchArgs[launchArgs.indexOf("--prompt") + 1], HANDOFF_RESUME_MESSAGE);
 });
 
-test("Orca 原会话触发上游 100 次 HTTP 400 时催写失败自动本地兜底新建续接", async t => {
+test("Orca 原会话触发上游 100 次 HTTP 400 时催写失败不自动兜底新建会话（插件提示词已禁用）", async t => {
   const f = orcaFixture(t);
   const calls = [];
   const runOrcaCli = async (_exe, args) => {
@@ -456,14 +451,13 @@ test("Orca 原会话触发上游 100 次 HTTP 400 时催写失败自动本地兜
     throw new Error("不应调用：" + args.join(" "));
   };
   const result = await runOrcaHandoff(f.request, { runOrcaCli });
-  assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.handoffMode, "fallback");
-  assert.equal(result.threadId, NEW_THREAD_ID);
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.threadId, "");
+  assert.match(result.error, /已禁用插件兜底续接提示词/);
   const sends = calls.filter(args => args[0] === "agent" && args[1] === "send");
   assert.equal(sends.length, 1, "催写失败后绝不重发给已 400 的原会话");
   const launches = calls.filter(args => args[0] === "agent" && args[1] === "launch");
-  assert.equal(launches.length, 1);
-  assert.match(launches[0][launches[0].indexOf("--prompt") + 1], /HANDOFF-FALLBACK-/);
+  assert.equal(launches.length, 0, "禁止兜底提示词后绝不新建续接会话");
 });
 
 test("Orca 新建聊天失败时保留已催写事实，不伪装成无副作用", async t => {
@@ -642,29 +636,17 @@ test("Orca 默认模式（nudgeFirst:false 显式指定）：纯直接打断用�
     throw new Error("不应调用：" + args.join(" "));
   };
   const result = await runOrcaHandoff({ ...f.request, nudgeFirst: false, modality: "terminal", totalCalls: 105 }, { runOrcaCli });
-  assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.handoffMode, "fallback");
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.threadId, "");
+  assert.match(result.error, /已禁用插件兜底续接提示词/);
 
   const sends = calls.filter(args => args[0] === "terminal" && args[1] === "send");
   assert.ok(sends.length >= 1, "至少向原终端发送一次中断");
   assert.ok(sends.every(args => args.includes("--interrupt") && !args.includes("--text")), "只发送中断，绝不向运行中原终端输入文字");
   assert.equal(calls.some(args => args[0] === "agent" && args[1] === "send"), false, "不走聊天催写");
   assert.equal(calls.some(args => args[0] === "agent" && args[1] === "wait"), false, "不等待原会话完成");
-
-  const contextFiles = fs.readdirSync(f.project).filter(name => name.startsWith("HANDOFF-FALLBACK-"));
-  assert.equal(contextFiles.length, 1);
-  const contextText = fs.readFileSync(path.join(f.project, contextFiles[0]), "utf8");
-  assert.ok(contextText.includes("修复剩余两个 P0 问题并补齐回归测试"), "包含最初真实任务目标");
-  assert.ok(!contextText.includes("environment_context"), "剥离系统注入包装");
-  assert.ok(contextText.includes("src/client.rs"), "包含补丁涉及的文件");
-  assert.ok(contextText.includes("Rust 223 项测试通过"), "包含最近助手进展");
-  assert.ok(!contextText.includes("supersecretvalue"), "敏感凭据必须被脱敏");
-
-  const launches = calls.filter(args => args[0] === "agent" && args[1] === "launch");
-  assert.equal(launches.length, 1);
-  const prompt = launches[0][launches[0].indexOf("--prompt") + 1];
-  assert.ok(prompt.includes(contextFiles[0]));
-  assert.ok(launches[0][launches[0].indexOf("--surface") + 1] === "terminal");
+  assert.equal(fs.readdirSync(f.project).filter(name => name.startsWith("HANDOFF-FALLBACK-")).length, 0, "不再生成兜底上下文或提示词");
+  assert.equal(calls.some(args => args[0] === "agent" && args[1] === "launch"), false, "禁止兜底提示词后不新建会话");
 });
 
 test("Orca 请求在启动前校验请求 ID 与 Orca 会话 ID", t => {
@@ -680,7 +662,7 @@ test("Orca 请求在启动前校验请求 ID 与 Orca 会话 ID", t => {
 });
 
 
-test("Orca 套娃防护：剔除上一代交接 prompt、优先响应用户最新指令，并支持强制新建聊天 Chat", async t => {
+test("Orca 禁用兜底续接提示词：即使旧记录里有历代交接提示词，也不再拼兜底提示词新建聊天", async t => {
   const f = orcaFixture(t);
   const rolloutDir = path.join(f.codexHome, "sessions", "2027", "01", "01");
   const rolloutFile = path.join(rolloutDir, `rollout-2027-01-01T10-00-00-${OLD_THREAD_ID}.jsonl`);
@@ -712,19 +694,11 @@ test("Orca 套娃防护：剔除上一代交接 prompt、优先响应用户最�
     { ...f.request, nudgeFirst: false, modality: "terminal", orcaTargetSurface: "chat", totalCalls: 61 },
     { runOrcaCli }
   );
-  assert.equal(result.ok, true, JSON.stringify(result));
-  const launch = calls.find(args => args[0] === "agent" && args[1] === "launch");
-  assert.equal(launch[launch.indexOf("--surface") + 1], "chat", "配置强制聊天时即使原会话是终端也应新建聊天");
-  const prompt = launch[launch.indexOf("--prompt") + 1];
-  assert.ok(!prompt.includes("请立即接手原会话未完成的任务"), "首句不再重复上一代机器人交接指令");
-  assert.ok(prompt.includes("最高优先级：我最后输入的最新要求"), "prompt 显式突出用户最后输入的要求");
-  assert.ok(prompt.includes("$plan:plan 我感觉现在的rust端操作感觉很重"), "prompt 直接携带用户最新的 $plan:plan 指令");
-
-  const contextFile = fs.readdirSync(f.project).find(name => name.startsWith("HANDOFF-FALLBACK-"));
-  const contextText = fs.readFileSync(path.join(f.project, contextFile), "utf8");
-  assert.ok(contextText.includes("修复剩余两个 P0 问题并补齐回归测试"), "最初真实人类任务不被上一代交接 prompt 覆盖");
-  assert.ok(!contextText.includes("HANDOFF-FALLBACK-prev.md"), "上一代交接 prompt 被从用户指令列表中剔除");
-  assert.ok(contextText.includes("用户最新一条真实指令") && contextText.includes("$plan:plan"), "上下文摘要单列最新真实指令");
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.threadId, "");
+  assert.match(result.error, /已禁用插件兜底续接提示词/);
+  assert.equal(calls.some(args => args[0] === "agent" && args[1] === "launch"), false, "不得新建聊天或注入兜底提示词");
+  assert.equal(fs.readdirSync(f.project).filter(name => name.startsWith("HANDOFF-FALLBACK-")).length, 0, "不得再生成兜底上下文/提示词");
 });
 
 test("续接会话命名：只把真正有区分度的原会话标题带过去，脏标点的 HANDOFF 模板句走兜底名字", () => {

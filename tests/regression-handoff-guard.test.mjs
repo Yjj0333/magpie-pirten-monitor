@@ -173,7 +173,7 @@ test("桌面安全门禁：原会话未确认停止（active writer 且 UIA 未�
   assert.equal(reqs.some(r => r.method === "thread/start"), false, "原会话没停就 thread/start 会导致新旧会话并发写同一项目");
 });
 
-test("桌面催写请求增量超预算：立即通过桌面原生停止打断催写并改用本地最新记录兜底续接", async t => {
+test("桌面催写请求增量超预算：立即打断催写，且禁止兜底续接提示词不新建会话", async t => {
   const f = makeMockAppServer(t, { hangNudge: true });
   let stopCallsAfterNudge = 0;
   let nudgeSent = false;
@@ -192,14 +192,14 @@ test("桌面催写请求增量超预算：立即通过桌面原生停止打断�
     nudgeMaxTurnMs: 30_000,
     openThread: () => true
   });
-  assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.handoffMode, "fallback", "催写超预算后应中断催写并用最新本地上下文兜底");
-  assert.match(result.nudgeError || "", /超过安全上限/);
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.threadId, "");
+  assert.match(result.error, /已禁用插件兜底续接提示词/);
   assert.ok(stopCallsAfterNudge >= 1, "超预算后必须先通过桌面原生停止按钮停住原会话催写");
-  const reqs = JSON.parse(fs.readFileSync(f.logFile, "utf8"));
+  const reqs = fs.existsSync(f.logFile) ? JSON.parse(fs.readFileSync(f.logFile, "utf8")) : [];
   assert.equal(reqs.some(r => r.method === "thread/resume"), false, "外部 app-server 绝不 resume 原会话");
   assert.equal(reqs.some(r => r.method === "turn/start" && r.params.threadId === OLD_ID), false, "外部 app-server 绝不向原会话发 turn/start");
-  assert.ok(reqs.some(r => r.method === "thread/start"), "确认原会话停住后正常新建会话兜底");
+  assert.equal(reqs.some(r => r.method === "thread/start"), false, "禁止兜底提示词后绝不新建会话");
 });
 
 // ---------- 4. 多实例防重复催写与 nudgeAttempts 封顶 ----------

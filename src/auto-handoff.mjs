@@ -922,7 +922,7 @@ export function createAutoHandoffManager(config = {}) {
 
     const handoffNote = handoffReady
       ? "原会话 HANDOFF.md 已写好，断点接管直接复用新建续接（不重复催写、不重复打断）"
-      : "正在重新催写原会话并续接（写不出则本地兜底）";
+      : "正在重新催写原会话并续接（未写出合规 HANDOFF.md 时停止并报错，不生成兜底续接提示词）";
     candidate.reason = `断点恢复：${handoffNote}`;
 
     if (candidate.status !== "ready" || (mode === "preview" || mode === "semi")) {
@@ -1243,7 +1243,7 @@ export function createAutoHandoffManager(config = {}) {
           const actionPhrase = candidate.orcaModality === "terminal" ? "一旦变红打断原终端代理当前回合（空闲则直接）并发送" : "一旦变红立即接管原会话并发送";
           candidate.status = "ready";
           candidate.canApprove = options.autoHandoffMode === "semi";
-          candidate.reason = `校验通过：${actionPhrase}催写指令，让它写好并校验 5 节 HANDOFF.md 后在 Orca 新建${targetLabel}续接（若原会话已无法写入则自动用本地最新记录兜底）`;
+          candidate.reason = `校验通过：${actionPhrase}催写指令，让它写好并校验 5 节 HANDOFF.md 后在 Orca 新建${targetLabel}续接（未写出合规 HANDOFF.md 时不会生成兜底续接提示词）`;
         }
       }
     } else if (backend !== "desktop") {
@@ -1259,7 +1259,7 @@ export function createAutoHandoffManager(config = {}) {
     } else {
       candidate.status = "ready";
       candidate.canApprove = options.autoHandoffMode === "semi";
-      candidate.reason = "校验通过：达到交接红线后先向桌面原会话发送催写并校验 5 节 HANDOFF.md，再新建桌面会话续接（若原会话无法写入则本地兜底）";
+      candidate.reason = "校验通过：达到交接红线后先向桌面原会话发送催写并校验 5 节 HANDOFF.md，再新建桌面会话续接（未写出合规 HANDOFF.md 时不会生成兜底续接提示词）";
     }
   }
 
@@ -1453,10 +1453,10 @@ export function createAutoHandoffManager(config = {}) {
       setAction("starting", command.resumeFromExistingHandoff
         ? "正在断点恢复：复用已写好的 HANDOFF.md 直接新建续接会话（不重复催写）"
         : (command.nudgeFirst === false
-          ? "正在确认原会话停止，随后用最新本地对话记录生成上下文并新建续接会话"
+          ? "正在确认原会话停止并尝试交接（插件不生成兜底续接提示词，未写出合规 HANDOFF.md 会直接报错）"
           : (command.backend === "desktop"
             ? "正在通过桌面输入框向原会话真实发送 70/70/220K 催写，等待模型写好 HANDOFF.md 并停下后再新建会话"
-            : "正在向原会话发送催写并等待生成 HANDOFF.md（若原会话已无法写入将自动用本地记录兜底续接）")));
+            : "正在向原会话发送催写并等待生成 HANDOFF.md（未写出合规文件时不会用兜底续接提示词新建会话）")));
       notify();
       const onProgress = (stage) => {
         const message = HANDOFF_PROGRESS[stage];
@@ -1492,10 +1492,8 @@ export function createAutoHandoffManager(config = {}) {
           ? `（首轮状态 ${launchResult.turnStatus}，未完整结束可在新会话发「继续」）` : "";
         if (directLocal) {
           candidate.reason = (command.backend === "orca"
-            ? `已确认原会话停止并用本地最新记录生成上下文，在 Orca 新建${(command.orcaTargetSurface || command.modality) === "terminal" ? "终端代理（CLI）" : "聊天（Chat）"}发送续接任务`
-            : (command.nudgeFirst !== false
-              ? "已在原会话真实发送催写但未完整写出 HANDOFF.md，确认原会话停止后用最新本地对话记录兜底新建桌面会话续接"
-              : "已确认原会话停止并用最新本地对话记录新建桌面会话续接")) + newSuffix + turnNote;
+            ? `已确认原会话停止（插件不生成兜底续接提示词，未自动创建 Orca ${(command.orcaTargetSurface || command.modality) === "terminal" ? "终端代理（CLI）" : "聊天（Chat）"}会话）`
+            : "已确认原会话停止（插件不生成兜底续接提示词，未自动创建桌面会话）") + newSuffix + turnNote;
         } else if (command.backend === "orca") {
           candidate.reason = ((command.orcaTargetSurface || command.modality) === "terminal"
             ? "已通过 Orca 先向原会话发送催写并校验新的 HANDOFF.md，再在 Orca 新建终端代理（CLI）会话发送续接任务"
