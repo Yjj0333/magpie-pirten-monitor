@@ -32,6 +32,23 @@ const HANDOFF_PROGRESS = Object.freeze({
   "thread-created": "新会话已创建，正在发送续接任务"
 });
 
+// 只有「还没接触原会话」的早夭失败才允许全自动模式冷却后重试。
+// 一旦 worker 进入停止/催写/续接阶段后失败，或报错来自发送未确认 / HANDOFF 校验 / 禁用兜底提示词，
+// 都可能已经在原会话里留下动作，自动重试会重复催写；必须停下来等用户点击“允许重试”。
+export function isAutoRetryableHandoffFailure(lock = {}) {
+  if (!lock || typeof lock !== "object") return true;
+  if (lock.newThreadId) return false;
+  if (lock.retryable === false) return false;
+  const stage = String(lock.stage || "").trim().toLowerCase();
+  if (stage && stage !== "init") return false;
+  if (lock.nudgeSent === true) return false;
+  const message = String(lock.error || "");
+  if (/已禁用插件兜底续接提示词|未完整产出 HANDOFF\.md|未写出更新的 HANDOFF\.md|send-unconfirmed|未能真实发送进桌面原会话|未确认消息已提交|按配置直接以本地最新记录续接|催写/.test(message)) {
+    return false;
+  }
+  return true;
+}
+
 export function normalizeAutoHandoffMode(value) {
   const mode = String(value || "preview").trim().toLowerCase();
   return AUTO_HANDOFF_MODES.includes(mode) ? mode : "preview";
@@ -680,7 +697,10 @@ async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null
       return { accepted: true, backend, uncertain: true, threadId: status.threadId || "", statusFile };
     }
     if (status?.status === "failed") {
-      throw new Error(String(status.error || (backend === "orca" ? "orca-handoff-failed" : "desktop-handoff-failed")).slice(0, 240));
+      const failure = new Error(String(status.error || (backend === "orca" ? "orca-handoff-failed" : "desktop-handoff-failed")).slice(0, 240));
+      failure.handoffStage = String(status.stage || "");
+      failure.handoffNudgeSent = status.nudgeSent === true;
+      throw failure;
     }
     if (spawnError) throw spawnError;
     if (exited) {
@@ -1228,11 +1248,11 @@ export function createAutoHandoffManager(config = {}) {
         }
         return;
       } else {
-        // 未创建新会话的失败（worker 早夭、催写未完成、CLI 临时异常等）在全自动模式下允许冷却后有限重试（最多 3 次）；
-        // 已创建过新会话（newThreadId 非空）绝不自动重试，防止重复建会话。
+        // 未创建新会话的失败仅在「完全没接触原会话」时允许冷却后有限重试（最多 3 次）；
+        // 已创建过新会话、或已进入停止/催写阶段（包括发送未确认、HANDOFF 未更新、兜底提示词被禁用）绝不自动重试，避免重复催写。
         const retryCount = Number(previousLock.retryCount || 0);
         const canAutoRetry = options.autoHandoffMode === "auto" &&
-          !previousLock.newThreadId &&
+          isAutoRetryableHandoffFailure(previousLock) &&
           retryCount < 3 &&
           clock() - Number(previousLock.at || 0) >= 60_000;
         if (canAutoRetry) {
@@ -1242,6 +1262,8 @@ export function createAutoHandoffManager(config = {}) {
           candidate.nudgeAttempts = Number(previousLock.nudgeAttempts || candidate.nudgeAttempts || 0);
           // 不 return，继续走下方红线与后端检查
         } else {
+          // 保留已发生的催写次数，避免用户稍后手动点“允许重试”时丢失封顶计数、又重复催写。
+          candidate.nudgeAttempts = Number(previousLock.nudgeAttempts || candidate.nudgeAttempts || 0);
           candidate.status = "failed";
           candidate.reason = "该原会话上次交接未完成，不会自动重试" + (previousLock.error ? `：${previousLock.error}` : "");
           return;
@@ -1652,19 +1674,28 @@ export function createAutoHandoffManager(config = {}) {
         return false;
       }
       const message = String(error?.message || "unknown").replace(/[\r\n]+/g, " ").slice(0, 180);
+      const failureStage = String(error?.handoffStage || "");
+      const failureNudgeSent = error?.handoffNudgeSent === true;
+      const retryable = isAutoRetryableHandoffFailure({
+        error: message, stage: failureStage, nudgeSent: failureNudgeSent, newThreadId: ""
+      });
       if (candidate.sessionId) {
         locks.sessions[candidate.sessionId] = {
           candidateId: candidate.id, status: "failed", at: clock(), backend: candidate.backend,
           oldThreadId: candidate.clientSessionId || candidate.sessionId || "", orcaSessionId: candidate.orcaSessionId || "",
           error: message,
+          stage: failureStage,
+          nudgeSent: failureNudgeSent,
+          nudgeAttempts: Number(candidate.nudgeAttempts || 0),
+          retryable,
           retryCount: Number(candidate.retryCount || 0)
         };
         try { saveLocks(); } catch { /* 保留内存失败状态 */ }
       }
       candidate.status = "failed";
       candidate.canApprove = false;
-      candidate.reason = `交接失败，未自动重试：${message}`;
-      setAction("failed", "交接失败，未自动重试：" + message.slice(0, 120));
+      candidate.reason = (retryable ? "交接失败：" : "交接失败，不会自动重试：") + message;
+      setAction("failed", (retryable ? "交接失败：" : "交接失败，不会自动重试：") + message.slice(0, 120));
       notify();
       return false;
     }

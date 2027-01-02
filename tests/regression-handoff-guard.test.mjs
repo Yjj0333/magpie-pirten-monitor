@@ -259,7 +259,7 @@ test("多实例并存防并发：两个 manager 实例同时 tick 同一达线�
   assert.equal(allCalls.length, 1, `多实例并发只能执行一次交接，实际执行了 ${allCalls.length} 次`);
 });
 
-test("催写次数封顶：累计催写 nudgeAttempts >= 2 的自动重试强制关闭催写，直接打断走本地兜底", async t => {
+test("催写次数封顶：累计催写 nudgeAttempts >= 2 的失败不再自动重试，手动允许重试后也强制关闭催写", async t => {
   const f = managerFixture(t);
   fs.mkdirSync(path.join(f.root, "data"), { recursive: true });
   fs.writeFileSync(path.join(f.root, "data", "auto-handoff-locks.json"), JSON.stringify({
@@ -277,12 +277,20 @@ test("催写次数封顶：累计催写 nudgeAttempts >= 2 的自动重试强制
     executor: async (command) => { seen.push(command); return { accepted: true, threadId: NEW_ID }; }
   });
   t.after(() => manager.dispose());
-  manager.configure(normalizeOptions({
+  const opts = normalizeOptions({
     autoHandoffMode: "auto", autoHandoffBackend: "desktop", autoHandoffProjects: [f.project],
     autoHandoffCodexPath: f.codexExe, monitorProviders: ["pirten"], warnCalls: 70
-  }), f.state);
+  });
+  manager.configure(opts, f.state);
   await manager.drain();
-  assert.equal(seen.length, 1);
+  assert.equal(seen.length, 0, "已进入催写的失败绝不再自动重试");
+  const candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "failed");
+  assert.match(candidate.reason, /不会自动重试/);
+
+  manager.configure({ ...opts, autoHandoffResetId: `${candidate.id}:${f.now + 1}` }, f.state);
+  await manager.drain();
+  assert.equal(seen.length, 1, "只有用户手动点击允许重试才会再执行一次");
   assert.equal(seen[0].nudgeFirst, false, "累计催写 >= 2 次的会话重试时绝不再催写，防止把会话烧到 100 次上限");
 });
 

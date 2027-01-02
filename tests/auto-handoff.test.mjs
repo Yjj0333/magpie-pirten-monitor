@@ -11,7 +11,8 @@ import {
   createAutoHandoffManager, findCodexExecutable, findOrcaExecutable, buildWindowsTerminalHandoffCommand,
   buildCodexDesktopHandoffCommand, buildOrcaHandoffCommand, buildAutoHandoffCommand,
   launchCodexDesktopHandoff, launchAutoHandoff,
-  normalizeAutoHandoffMode, normalizeAutoHandoffBackend, HANDOFF_RESUME_MESSAGE, HANDOFF_WRITE_MESSAGE
+  normalizeAutoHandoffMode, normalizeAutoHandoffBackend, isAutoRetryableHandoffFailure,
+  HANDOFF_RESUME_MESSAGE, HANDOFF_WRITE_MESSAGE
 } from "../src/auto-handoff.mjs";
 import { createPirtenHooksRuntime } from "../pirten.hooks.mjs";
 
@@ -1551,4 +1552,50 @@ test("失败锁持久化 retryCount：auto 模式自动重试最多 3 次后彻�
   manager.tick(f.state);
   await manager.drain();
   assert.equal(calls, 4, "超过重试上限后即使再过 10 分钟也绝不自动新建会话");
+});
+
+test("催写阶段失败/发送未确认/禁用兜底提示词绝不自动重试，避免同一会话被重复催写", async t => {
+  assert.equal(isAutoRetryableHandoffFailure({
+    error: "催写未能真实发送进桌面原会话（send-unconfirmed），未创建新会话", retryCount: 0
+  }), false, "send-unconfirmed 可能已延迟提交，不能自动重发");
+  assert.equal(isAutoRetryableHandoffFailure({
+    error: "已禁用插件兜底续接提示词，未自动新建会话（已向原会话发送交接催写但未完整产出 HANDOFF.md）", retryCount: 0
+  }), false, "旧失败锁即使没有 stage，禁用兜底/HANDOFF 未产出也不得自动重试");
+  assert.equal(isAutoRetryableHandoffFailure({
+    error: "synthetic-crash", stage: "nudge", retryCount: 0
+  }), false, "进入催写阶段后的失败不得自动重试");
+  assert.equal(isAutoRetryableHandoffFailure({
+    error: "synthetic-crash", stage: "init", retryCount: 0
+  }), true, "仅未接触原会话的初始失败允许有限重试");
+
+  const f = fixture(t);
+  let nowMs = f.now + 5000;
+  let calls = 0;
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => nowMs, home: f.home, codexHome: f.codexHome,
+    env: { LOCALAPPDATA: f.localAppData, PATH: "" },
+    executor: async () => {
+      calls += 1;
+      const err = new Error("催写未能真实发送进桌面原会话（send-unconfirmed），未创建新会话");
+      err.handoffStage = "nudge";
+      throw err;
+    }
+  });
+  t.after(() => manager.dispose());
+  manager.configure({ ...f.options, autoHandoffMode: "auto" }, f.state);
+  await manager.drain();
+  assert.equal(calls, 1);
+  const locksFile = path.join(f.root, "data", "auto-handoff-locks.json");
+  const lock = JSON.parse(fs.readFileSync(locksFile, "utf8")).sessions[SESSION_ID];
+  assert.equal(lock.status, "failed");
+  assert.equal(lock.stage, "nudge");
+  assert.equal(lock.retryable, false);
+  assert.match(manager.getView().projects[0].candidate.reason, /不会自动重试/);
+  for (let i = 0; i < 4; i++) {
+    nowMs += 65_000;
+    manager.tick(f.state);
+    await manager.drain();
+  }
+  assert.equal(calls, 1, "催写失败后冷却期再长也不得自动再次发送催写");
+  assert.equal(JSON.parse(fs.readFileSync(locksFile, "utf8")).sessions[SESSION_ID].retryCount, 0);
 });
