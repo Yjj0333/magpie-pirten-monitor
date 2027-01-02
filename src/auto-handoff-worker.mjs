@@ -21,11 +21,19 @@ const HANDOFF_WRITE_PROMPT = "当前会话已达到建议交接条件（70 轮 /
   "写完 `HANDOFF.md` 后请立即停下并告知我开新会话续接，不要再继续执行后续步骤。";
 const HANDOFF_RESUME_PROMPT = "请先阅读项目根目录的 HANDOFF.md，核对当前代码与进度后，直接从「下一步」继续完成剩余任务。仅执行原任务授权范围内的工作，遇到需要用户确认的操作请停下说明。";
 const MAX_HANDOFF_TURN_MS = 8 * 60_000;
-// 催写只用于让原会话把当前进展写进 HANDOFF.md 并停下：最长等 180 秒。
-// 若超过 180 秒仍未写出合格 HANDOFF，先通过桌面原生停止按钮停住原会话，再如实记录原因并走本地最新记录兜底。
-const MAX_NUDGE_TURN_MS = 180_000;
+// 催写只用于让原会话把当前进展写进 HANDOFF.md 并停下：
+// 连续 180 秒没有任何进展（没有新请求且 HANDOFF.md 未更新）才判定卡死并停止；
+// 只要模型仍在持续进展就允许继续等待，但总时长不超过 8 分钟，且催写增量请求数受预算封顶。
+const MAX_NUDGE_IDLE_MS = 180_000;
+const MAX_NUDGE_ACTIVE_MS = 8 * 60_000;
 // 催写期间允许新增的最大模型请求次数：防止模型收到催写后继续干杂活，把已到预警线（70 次）的会话一路烧到 100 次硬上限。
-const MAX_NUDGE_REQUESTS = 8;
+// 默认在 12 次以内按「100 次硬上限 - 当前已用次数 - 2 次余量」动态收紧。
+const MAX_NUDGE_REQUESTS = 12;
+
+export function computeMaxNudgeRequests(totalCalls, maxCalls = 100, cap = MAX_NUDGE_REQUESTS) {
+  const remaining = Math.max(0, (Number(maxCalls) || 100) - (Number(totalCalls) || 0));
+  return Math.max(2, Math.min(Number(cap) || MAX_NUDGE_REQUESTS, remaining - 2));
+}
 
 function isHandoffCancelRequested(request) {
   try { return fs.existsSync(path.join(path.dirname(request.statusFile), "cancel.flag")); } catch { return false; }
@@ -144,7 +152,8 @@ export function normalizeDesktopHandoffRequest(raw = {}) {
     resumeFromExistingHandoff: Boolean(raw.resumeFromExistingHandoff),
     codexHome: typeof raw.codexHome === "string" ? raw.codexHome.trim() : "",
     sessionTitle: typeof raw.sessionTitle === "string" ? raw.sessionTitle.slice(0, 160) : "",
-    totalCalls: Number(raw.totalCalls) || 0
+    totalCalls: Number(raw.totalCalls) || 0,
+    maxCalls: Math.min(100, Math.max(1, Number(raw.maxCalls) || 100))
   };
 }
 
@@ -479,8 +488,11 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
   const now = dependencies.now || (() => Date.now());
   const handoffFile = path.join(request.project, "HANDOFF.md");
   const maxTurnMs = dependencies.maxTurnMs || MAX_HANDOFF_TURN_MS;
-  const nudgeMaxTurnMs = dependencies.nudgeMaxTurnMs || MAX_NUDGE_TURN_MS;
-  const maxNudgeRequests = dependencies.maxNudgeRequests || MAX_NUDGE_REQUESTS;
+  const nudgeIdleTimeoutMs = dependencies.nudgeIdleTimeoutMs || dependencies.nudgeMaxTurnMs || MAX_NUDGE_IDLE_MS;
+  const nudgeTotalMs = dependencies.nudgeMaxActiveMs || Math.max(Number(nudgeIdleTimeoutMs) || MAX_NUDGE_IDLE_MS, MAX_NUDGE_ACTIVE_MS);
+  const maxNudgeRequests = Number(dependencies.maxNudgeRequests || 0) > 0 ? Number(dependencies.maxNudgeRequests) : computeMaxNudgeRequests(request.totalCalls, request.maxCalls);
+  const waitNow = dependencies.waitNow || (() => Date.now());
+  const waitSleep = dependencies.waitSleep || ((ms) => new Promise(resolve => setTimeout(resolve, ms)));
   const pollIntervalMs = Math.max(10, Number(dependencies.pollIntervalMs ?? 2_000));
   const countRequests = dependencies.countSessionRequests || ((tid, since) => countSessionUsageRequests(tid, since));
   // 线上通过桌面 App 原生「停止」按钮真正打断当前回合；单测注入 mock spawnImpl 时绝不触碰真实桌面。
@@ -599,23 +611,41 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
         throw new Error(`催写未能真实发送进桌面原会话（${nudgeRes?.code || "send-failed"}），未创建新会话${nudgeRes?.reason ? "：" + nudgeRes.reason : ""}`);
       }
       nudgeSent = true;
-      const nudgeStartMs = Date.now();
+      const nudgeStartMs = waitNow();
       nudgeTurnId = `ui-${nudgeStartMs}`;
       writeStatus("starting", { stage: "nudge-waiting", handoffMode: "nudge-sent", originalStopped: true });
 
-      const deadline = Date.now() + nudgeMaxTurnMs;
       let handoffOk = false;
-      let lastReason = "催写等待超时（180 秒内未写出完整 HANDOFF.md）";
+      let lastReason = `催写等待超时（${Math.round(Number(nudgeTotalMs) / 1000)} 秒内未写出完整 HANDOFF.md）`;
       let idleWithoutFileStreak = 0;
       let handoffReadySince = 0;
-      while (Date.now() < deadline) {
-        await new Promise(r => setTimeout(r, pollIntervalMs));
+      // 进展感知：只要模型还在产生新请求或更新 HANDOFF.md 就续期；连续 nudgeIdleTimeoutMs 无进展才判卡死；
+      // 总等待不超过 nudgeTotalMs，并始终受催写增量请求预算封顶。
+      let lastProgressAt = nudgeStartMs;
+      let lastRequestCount = 0;
+      let lastHandoffSig = baseline.readable ? `${baseline.hash}:${baseline.mtimeMs}` : "";
+      const nudgeCutoff = nudgeStartMs + Number(nudgeTotalMs);
+      while (true) {
+        const loopNow = waitNow();
+        if (loopNow >= nudgeCutoff) {
+          lastReason = `催写等待超时（超过 ${Math.round(Number(nudgeTotalMs) / 1000)} 秒仍未写出完整 HANDOFF.md）`;
+          break;
+        }
+        if (loopNow - lastProgressAt >= Number(nudgeIdleTimeoutMs)) {
+          lastReason = `催写等待无进展超时（连续 ${Math.round(Number(nudgeIdleTimeoutMs) / 1000)} 秒没有新请求且未更新 HANDOFF.md）`;
+          break;
+        }
+        await waitSleep(pollIntervalMs);
         if (isHandoffCancelRequested(request)) {
           try { await stopViaUia(request.oldThreadId); } catch { /* 尽力停止原会话 */ }
           throw createHandoffCanceledError();
         }
         const after = inspectHandoffFile(handoffFile);
         const changed = after.readable && (!baseline.readable || after.hash !== baseline.hash || after.mtimeMs > baseline.mtimeMs + 1);
+        if (after.readable) {
+          const sig = `${after.hash}:${after.mtimeMs}`;
+          if (sig !== lastHandoffSig) { lastHandoffSig = sig; lastProgressAt = waitNow(); }
+        }
         const p = await probeIdle();
         const idleState = p?.state || "unknown";
         const isIdle = idleState === "idle" || idleState === "no-window";
@@ -630,8 +660,8 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
               break;
             }
             // 文件已写好但模型还在输出收尾语：最多再给 20 秒自然停下，仍未停则点原生停止确认
-            if (!handoffReadySince) handoffReadySince = Date.now();
-            if (Date.now() - handoffReadySince >= 20_000) {
+            if (!handoffReadySince) handoffReadySince = waitNow();
+            if (waitNow() - handoffReadySince >= 20_000) {
               const s = await stopViaUia(request.oldThreadId);
               if (!s?.stopped) throw new Error("HANDOFF.md 已写好但原会话未能确认停止，拒绝新建聊天");
               handoffOk = true;
@@ -644,13 +674,17 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
           lastReason = "原会话已停止但未写出更新的 HANDOFF.md（可能触发上游报错或直接回复了文字）";
         }
         // 模型已经停下（说明催写回合已结束），但 HANDOFF 未写好或缺小节：连续 2 次确认空闲后收敛，不干等超时
-        if (isIdle && Date.now() - nudgeStartMs >= Math.min(5_000, pollIntervalMs * 3)) {
+        if (isIdle && waitNow() - nudgeStartMs >= Math.min(5_000, pollIntervalMs * 3)) {
           idleWithoutFileStreak += 1;
           if (idleWithoutFileStreak >= 2) break;
         } else {
           idleWithoutFileStreak = 0;
         }
         const delta = countRequests(request.oldThreadId, nudgeStartMs);
+        if (delta > lastRequestCount) {
+          lastRequestCount = delta;
+          lastProgressAt = waitNow();
+        }
         if (delta > maxNudgeRequests) {
           lastReason = `催写新增请求次数超过安全上限（${delta} > ${maxNudgeRequests}）`;
           break;
@@ -809,7 +843,8 @@ export function normalizeOrcaHandoffRequest(raw = {}) {
     resumeFromExistingHandoff: Boolean(raw.resumeFromExistingHandoff),
     codexHome: typeof raw.codexHome === "string" ? raw.codexHome.trim() : "",
     sessionTitle: typeof raw.sessionTitle === "string" ? raw.sessionTitle.slice(0, 160) : "",
-    totalCalls: Number(raw.totalCalls) || 0
+    totalCalls: Number(raw.totalCalls) || 0,
+    maxCalls: Math.min(100, Math.max(1, Number(raw.maxCalls) || 100))
   };
 }
 
@@ -952,12 +987,19 @@ async function waitForOrcaTurn(runCli, orcaPath, requestId, deadline, cancelChec
   throw new Error("原会话催写超时，未创建新会话");
 }
 
-async function waitForOrcaTerminalTurn(runCli, orcaPath, orcaSessionId, terminalHandle, handoffFile, baseline, deadline, onHeartbeat = null, budgetCheck = null, cancelCheck = null) {
-  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function waitForOrcaTerminalTurn(runCli, orcaPath, orcaSessionId, terminalHandle, handoffFile, baseline, deadline, onHeartbeat = null, budgetCheck = null, cancelCheck = null, options = {}) {
+  const now = typeof options.now === "function" ? options.now : () => Date.now();
+  const sleep = typeof options.sleep === "function" ? options.sleep : (ms => new Promise(resolve => setTimeout(resolve, ms)));
+  const idleTimeoutMs = Math.max(1_000, Number(options.idleTimeoutMs ?? MAX_NUDGE_IDLE_MS));
+  const requestCount = typeof options.requestCount === "function" ? options.requestCount : () => 0;
   const beat = () => { try { onHeartbeat?.(); } catch { /* 心跳失败不影响轮询 */ } };
   const handoffChanged = () => {
     const current = inspectHandoffFile(handoffFile);
     return current.readable && (!baseline.readable || current.hash !== baseline.hash || current.mtimeMs > baseline.mtimeMs + 1);
+  };
+  const currentHandoffSig = () => {
+    const current = inspectHandoffFile(handoffFile);
+    return current.readable ? `${current.hash}:${current.mtimeMs}` : "";
   };
   const showTerminalPlace = async () => {
     const response = await runCli(orcaPath, ["agent", "show", orcaSessionId, "--json"], { timeoutMs: 15_000 });
@@ -969,10 +1011,25 @@ async function waitForOrcaTerminalTurn(runCli, orcaPath, orcaSessionId, terminal
   };
   const isWorking = place => ORCA_BUSY_RE.test(String(place?.state || ""));
 
+  // 进展感知：只要模型还在持续发起新请求或更新 HANDOFF.md 就续期；
+  // 连续 idleTimeoutMs 没有任何进展才判定卡死；总等待不超过 deadline（默认 8 分钟）。
+  let lastProgressAt = now();
+  let lastRequestCount = Math.max(0, Number(requestCount() || 0));
+  let lastHandoffSig = currentHandoffSig();
+  const noteProgress = () => {
+    let progressed = false;
+    const count = Math.max(0, Number(requestCount() || 0));
+    if (count > lastRequestCount) { lastRequestCount = count; progressed = true; }
+    const sig = currentHandoffSig();
+    if (sig && sig !== lastHandoffSig) { lastHandoffSig = sig; progressed = true; }
+    if (progressed) lastProgressAt = now();
+    return progressed;
+  };
+
   // terminal send 的 wait-submit 只负责确认输入已提交；先观察代理进入 working 或 HANDOFF 已开始更新，再等待空闲。
-  const startDeadline = Math.min(deadline, Date.now() + 30_000);
+  const startDeadline = Math.min(deadline, now() + 30_000);
   let started = false;
-  while (Date.now() < startDeadline) {
+  while (now() < startDeadline) {
     if (cancelCheck?.()) throw createHandoffCanceledError();
     beat();
     if (handoffChanged()) { started = true; break; }
@@ -983,17 +1040,24 @@ async function waitForOrcaTerminalTurn(runCli, orcaPath, orcaSessionId, terminal
   if (!started && !handoffChanged()) {
     throw new Error("Orca 终端代理未开始处理催写指令，未创建新会话");
   }
+  lastProgressAt = now();
 
   let idleUpdatedChecks = 0;
-  while (Date.now() < deadline) {
+  while (true) {
     if (cancelCheck?.()) throw createHandoffCanceledError();
     beat();
+    const loopNow = now();
+    if (loopNow >= deadline) throw new Error("原会话催写超时，未创建新会话");
+    if (loopNow - lastProgressAt >= idleTimeoutMs) {
+      throw new Error(`原会话催写长时间无进展（连续 ${Math.round(idleTimeoutMs / 1000)} 秒没有新请求且未更新 HANDOFF.md），未创建新会话`);
+    }
+    noteProgress();
     let exceededBudget = false;
     try { exceededBudget = Boolean(budgetCheck?.()); } catch { exceededBudget = false; }
     if (exceededBudget) throw new Error("催写期间新增模型请求超过安全上限仍未写好 HANDOFF.md，已中断催写");
-    // 单次 tui-idle 等待最多阻塞 4 秒，确保按时检查总超时 deadline 并上报心跳。
-    const remainingBudget = Math.max(1000, deadline - Date.now());
-    const sliceMs = Math.min(4_000, remainingBudget);
+    // 单次 tui-idle 等待最多阻塞 4 秒，确保按时检查总超时、无进展超时并上报心跳。
+    const remainingBudget = Math.max(1000, Math.min(4_000, deadline - now(), idleTimeoutMs - (now() - lastProgressAt)));
+    const sliceMs = Math.max(1000, remainingBudget);
     const waitResponse = await runCli(orcaPath, [
       "terminal", "wait", "--terminal", terminalHandle, "--for", "tui-idle",
       "--timeout-ms", String(sliceMs), "--json"
@@ -1008,6 +1072,7 @@ async function waitForOrcaTerminalTurn(runCli, orcaPath, orcaSessionId, terminal
     }
     await sleep(300);
     const place = await showTerminalPlace();
+    noteProgress();
     if (!isWorking(place)) {
       if (!isWaitTimeout) return;
       if (handoffChanged()) {
@@ -1020,7 +1085,6 @@ async function waitForOrcaTerminalTurn(runCli, orcaPath, orcaSessionId, terminal
       idleUpdatedChecks = 0;
     }
   }
-  throw new Error("原会话催写超时，未创建新会话");
 }
 
 export async function runOrcaHandoff(rawRequest, dependencies = {}) {
@@ -1031,8 +1095,11 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
   const now = dependencies.now || (() => Date.now());
   const handoffFile = path.join(request.project, "HANDOFF.md");
   const maxTurnMs = dependencies.maxTurnMs || MAX_HANDOFF_TURN_MS;
-  const nudgeMaxTurnMs = dependencies.nudgeMaxTurnMs || MAX_NUDGE_TURN_MS;
-  const maxNudgeRequests = dependencies.maxNudgeRequests || MAX_NUDGE_REQUESTS;
+  const nudgeIdleTimeoutMs = dependencies.nudgeIdleTimeoutMs || dependencies.nudgeMaxTurnMs || MAX_NUDGE_IDLE_MS;
+  const nudgeTotalMs = dependencies.nudgeMaxActiveMs || Math.max(Number(nudgeIdleTimeoutMs) || MAX_NUDGE_IDLE_MS, MAX_NUDGE_ACTIVE_MS);
+  const maxNudgeRequests = Number(dependencies.maxNudgeRequests || 0) > 0 ? Number(dependencies.maxNudgeRequests) : computeMaxNudgeRequests(request.totalCalls, request.maxCalls);
+  const waitNow = dependencies.waitNow || (() => Date.now());
+  const waitSleep = dependencies.waitSleep || ((ms) => new Promise(resolve => setTimeout(resolve, ms)));
   const countRequests = dependencies.countSessionRequests || ((tid, since) => countSessionUsageRequests(tid, since));
   let nudgeStartedAtMs = 0;
   let newSessionId = "";
@@ -1142,7 +1209,8 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
           }
           stage = "nudge";
           throwIfCanceled();
-          nudgeStartedAtMs = Date.now();
+          nudgeStartedAtMs = waitNow();
+          const nudgeRequestCount = () => countRequests(request.oldThreadId, nudgeStartedAtMs);
           const terminalSend = await runCli(request.orcaPath, [
             "terminal", "send", "--terminal", terminalHandle,
             "--text", request.nudgePrompt, "--enter", "--wait-submit", "30", "--json"
@@ -1159,10 +1227,11 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
           writeStatus("nudge-started", { orcaTerminalHandle: terminalHandle });
           await waitForOrcaTerminalTurn(
             runCli, request.orcaPath, request.orcaSessionId, terminalHandle,
-            handoffFile, baseline, Date.now() + nudgeMaxTurnMs,
+            handoffFile, baseline, waitNow() + Number(nudgeTotalMs),
             () => writeStatus("nudge-started", { orcaTerminalHandle: terminalHandle }),
-            () => countRequests(request.oldThreadId, nudgeStartedAtMs) > maxNudgeRequests,
-            () => isHandoffCancelRequested(request)
+            () => nudgeRequestCount() > maxNudgeRequests,
+            () => isHandoffCancelRequested(request),
+            { now: waitNow, sleep: waitSleep, idleTimeoutMs: Number(nudgeIdleTimeoutMs), requestCount: nudgeRequestCount }
           );
         } else {
           const place = places.find(item => item && item.kind === "chat");
@@ -1178,7 +1247,7 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
           if (!orcaRequestId) throw new Error("Orca 未返回发送请求 ID");
           nudgeSent = true;
           writeStatus("nudge-started", { orcaRequestId });
-          await waitForOrcaTurn(runCli, request.orcaPath, orcaRequestId, Date.now() + nudgeMaxTurnMs, () => isHandoffCancelRequested(request));
+          await waitForOrcaTurn(runCli, request.orcaPath, orcaRequestId, waitNow() + Number(nudgeIdleTimeoutMs), () => isHandoffCancelRequested(request));
         }
         // 模型嘴上写完了 HANDOFF 也可能继续扩展干活：新会话启动前先确保原会话已停下。
         await ensureOriginalTerminalStopped();

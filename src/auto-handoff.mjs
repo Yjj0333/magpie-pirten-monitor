@@ -541,6 +541,7 @@ export function buildCodexDesktopHandoffCommand(candidate, dependencies = {}) {
     codexHome: dependencies.codexHome || "",
     sessionTitle: String(candidate.sessionTitle || ""),
     totalCalls: Number(candidate.totalCalls) || 0,
+    maxCalls: Math.min(100, Math.max(1, Number(dependencies.maxCalls) || 100)),
     candidateId: String(candidate.id || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64)
   };
 }
@@ -577,6 +578,7 @@ export function buildOrcaHandoffCommand(candidate, dependencies = {}) {
     codexHome: dependencies.codexHome || "",
     sessionTitle: String(candidate.sessionTitle || ""),
     totalCalls: Number(candidate.totalCalls) || 0,
+    maxCalls: Math.min(100, Math.max(1, Number(dependencies.maxCalls) || 100)),
     candidateId: String(candidate.id || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64)
   };
 }
@@ -624,6 +626,7 @@ async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null
     codexHome: command.codexHome || "",
     sessionTitle: command.sessionTitle || "",
     totalCalls: Number(command.totalCalls) || 0,
+    maxCalls: Math.min(100, Math.max(1, Number(command.maxCalls) || 100)),
     statusFile
   } : {
     codexPath: command.codexPath,
@@ -641,6 +644,7 @@ async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null
     codexHome: command.codexHome || "",
     sessionTitle: command.sessionTitle || "",
     totalCalls: Number(command.totalCalls) || 0,
+    maxCalls: Math.min(100, Math.max(1, Number(command.maxCalls) || 100)),
     openDesktop: command.openDesktop === true,
     statusFile
   };
@@ -988,7 +992,7 @@ export function createAutoHandoffManager(config = {}) {
     }
 
     // 2) 判断旧 worker 进程是否还在运行：只要 worker 还活着就绝不强杀、绝不并发接管。
-    // （催写超时已收紧到 90 秒且有请求增量封顶，worker 会自行收尾；强杀活着的 worker 曾导致连环重复催写。）
+    // （worker 的催写等待按进展感知：连续 180 秒无新请求且 HANDOFF 未更新才判无进展超时，总等待封顶 8 分钟，且催写增量请求有动态封顶，worker 会自行收尾；强杀活着的 worker 曾导致连环重复催写。）
     const workerPid = Number(runInfo?.worker?.pid || 0);
     const lockAgeMs = now - Number(previousLock.at || 0);
     if (workerPid > 0 && isPidAlive(workerPid)) {
@@ -1070,6 +1074,7 @@ export function createAutoHandoffManager(config = {}) {
       orcaPath: findOrcaExecutable({ explicitPath: options.autoHandoffOrcaPath, home: config.home, env }),
       orcaSessionLookup,
       backend: normalizeAutoHandoffBackend(options.autoHandoffBackend),
+      maxCalls: Math.min(100, Math.max(1, Number(options.maxCalls) || 100)),
       rootDir,
       workerPath: DEFAULT_WORKER_PATH,
       nodePath: process.execPath,

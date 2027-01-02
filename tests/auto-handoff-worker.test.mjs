@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { runDesktopHandoff, runOrcaHandoff, normalizeOrcaHandoffRequest, normalizeDesktopHandoffRequest, openCodexDesktopThread, continuationThreadNameFromTitle, buildContinuationThreadName, matchingProjectId, readDesktopThreadProjectId, resolveDesktopProjectAssignment } from "../src/auto-handoff-worker.mjs";
+import { runDesktopHandoff, runOrcaHandoff, normalizeOrcaHandoffRequest, normalizeDesktopHandoffRequest, openCodexDesktopThread, continuationThreadNameFromTitle, buildContinuationThreadName, matchingProjectId, readDesktopThreadProjectId, resolveDesktopProjectAssignment, computeMaxNudgeRequests } from "../src/auto-handoff-worker.mjs";
 import { HANDOFF_WRITE_MESSAGE, HANDOFF_RESUME_MESSAGE } from "../src/auto-handoff.mjs";
 
 const OLD_THREAD_ID = "11111111-1111-4111-8111-111111111111";
@@ -700,6 +700,165 @@ test("Orca 断点恢复时 HANDOFF.md 不合规：不打断原终端直接失败
   assert.match(result.error, /未打断原会话/);
   assert.equal(calls.length, 0, "HANDOFF 不合规时不调用 ensureOriginalTerminalStopped 发 --interrupt");
   assert.equal(result.nudgeSent, false);
+});
+
+test("Orca 终端催写按进展等待：持续有新请求时超过 180 秒也不误打断，写完 HANDOFF 后正常续接", async t => {
+  const f = orcaFixture(t);
+  const terminalHandle = "term_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  let fakeNow = 1_700_000_000_000;
+  let requestCount = 0;
+  let nudgeSent = false;
+  let handoffWritten = false;
+  let waitCalls = 0;
+  const calls = [];
+  const runOrcaCli = async (_exe, args) => {
+    calls.push(args);
+    const command = `${args[0]} ${args[1]}`;
+    if (command === "agent show") {
+      const state = !nudgeSent ? "done" : (handoffWritten ? "done" : "working");
+      return { code: 0, json: { ok: true, result: { places: [{ kind: "terminal", state, terminalHandle }] } } };
+    }
+    if (command === "terminal send") {
+      assert.equal(args.includes("--interrupt"), false, "有进展的催写不得被 --interrupt 打断");
+      nudgeSent = true;
+      return { code: 0, json: { ok: true, result: { stage: "submitted" } } };
+    }
+    if (command === "terminal wait") {
+      waitCalls += 1;
+      fakeNow += 40_000;
+      requestCount += 1;
+      if (requestCount >= 6 && !handoffWritten) {
+        handoffWritten = true;
+        fs.writeFileSync(path.join(f.project, "HANDOFF.md"), FRESH_HANDOFF);
+      }
+      return { code: 0, json: { ok: true, result: { status: "timed_out" } } };
+    }
+    if (command === "agent launch") {
+      return { code: 0, json: { ok: true, result: { launch: { outcome: { kind: "terminal", handle: "term_bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" }, prompt: { outcome: "journaled" } } } } };
+    }
+    throw new Error("unexpected " + command);
+  };
+  const startNow = fakeNow;
+  const result = await runOrcaHandoff({ ...f.request, modality: "terminal", totalCalls: 70, maxCalls: 100 }, {
+    runOrcaCli,
+    now: () => 123456,
+    waitNow: () => fakeNow,
+    waitSleep: async (ms) => { fakeNow += ms; },
+    countSessionRequests: () => requestCount,
+    nudgeMaxTurnMs: 180_000,
+    nudgeMaxActiveMs: 480_000
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.nudgeSent, true);
+  assert.equal(result.handoffMode, "nudged");
+  assert.ok(fakeNow - startNow > 180_000, `催写等待应超过旧版 180 秒硬超时（实际 ${fakeNow - startNow}ms）`);
+  assert.ok(waitCalls >= 7);
+  const interruptCalls = calls.filter(args => args[0] === "terminal" && args[1] === "send" && args.includes("--interrupt"));
+  assert.equal(interruptCalls.length, 0, "模型持续有进展时全程不得打断原会话");
+  const sends = calls.filter(args => args[0] === "terminal" && args[1] === "send");
+  assert.equal(sends.length, 1, "只发送一次催写原文");
+  assert.ok(sends[0].includes("--text"));
+  assert.equal(calls.some(args => args[0] === "agent" && args[1] === "launch"), true);
+  const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
+  assert.equal(status.status, "started");
+  assert.equal(status.nudgeSent, true);
+});
+
+test("Orca 终端催写长时间无任何进展（无新请求且 HANDOFF 未更新）仍会打断并如实失败", async t => {
+  const f = orcaFixture(t);
+  const terminalHandle = "term_cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  let fakeNow = 1_700_000_000_000;
+  let nudgeSent = false;
+  let interrupted = false;
+  const calls = [];
+  const runOrcaCli = async (_exe, args) => {
+    calls.push(args);
+    const command = `${args[0]} ${args[1]}`;
+    if (command === "agent show") {
+      const state = interrupted ? "done" : (nudgeSent ? "working" : "done");
+      return { code: 0, json: { ok: true, result: { places: [{ kind: "terminal", state, terminalHandle }] } } };
+    }
+    if (command === "terminal send") {
+      if (args.includes("--interrupt")) { interrupted = true; return { code: 0, json: { ok: true, result: { stage: "interrupt_sent" } } }; }
+      nudgeSent = true;
+      return { code: 0, json: { ok: true, result: { stage: "submitted" } } };
+    }
+    if (command === "terminal wait") {
+      fakeNow += 30_000;
+      return { code: 0, json: { ok: true, result: { status: "timed_out" } } };
+    }
+    if (command === "agent launch") throw new Error("不应新建会话");
+    throw new Error("unexpected " + command);
+  };
+  const startNow = fakeNow;
+  const result = await runOrcaHandoff({ ...f.request, modality: "terminal", totalCalls: 70, maxCalls: 100 }, {
+    runOrcaCli, now: () => 123456,
+    waitNow: () => fakeNow, waitSleep: async (ms) => { fakeNow += ms; },
+    countSessionRequests: () => 0,
+    nudgeMaxTurnMs: 180_000, nudgeMaxActiveMs: 480_000
+  });
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.match(result.error, /长时间无进展/);
+  assert.match(result.error, /已禁用插件兜底续接提示词/);
+  assert.equal(result.nudgeSent, true);
+  assert.ok(fakeNow - startNow >= 180_000 && fakeNow - startNow < 480_000, "无进展应在 180 秒无进展阈值处收尾，而不是等满总上限");
+  assert.equal(interrupted, true, "确认无进展卡死后才打断原终端");
+  assert.equal(calls.some(args => args[0] === "agent" && args[1] === "launch"), false);
+  const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
+  assert.equal(status.status, "failed");
+  assert.equal(status.nudgeSent, true);
+});
+
+test("Orca 终端催写持续有进展也受 8 分钟总上限保护", async t => {
+  const f = orcaFixture(t);
+  const terminalHandle = "term_dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  let fakeNow = 1_700_000_000_000;
+  let requestCount = 0;
+  let nudgeSent = false;
+  let interrupted = false;
+  const calls = [];
+  const runOrcaCli = async (_exe, args) => {
+    calls.push(args);
+    const command = `${args[0]} ${args[1]}`;
+    if (command === "agent show") {
+      const state = interrupted ? "done" : (nudgeSent ? "working" : "done");
+      return { code: 0, json: { ok: true, result: { places: [{ kind: "terminal", state, terminalHandle }] } } };
+    }
+    if (command === "terminal send") {
+      if (args.includes("--interrupt")) { interrupted = true; return { code: 0, json: { ok: true, result: { stage: "interrupt_sent" } } }; }
+      nudgeSent = true;
+      return { code: 0, json: { ok: true, result: { stage: "submitted" } } };
+    }
+    if (command === "terminal wait") {
+      fakeNow += 30_000;
+      requestCount += 1;
+      return { code: 0, json: { ok: true, result: { status: "timed_out" } } };
+    }
+    throw new Error("不应调用 " + command);
+  };
+  const startNow = fakeNow;
+  const result = await runOrcaHandoff({ ...f.request, modality: "terminal", totalCalls: 70, maxCalls: 100 }, {
+    runOrcaCli, now: () => 123456,
+    waitNow: () => fakeNow, waitSleep: async (ms) => { fakeNow += ms; },
+    countSessionRequests: () => requestCount,
+    maxNudgeRequests: 100,
+    nudgeMaxTurnMs: 180_000, nudgeMaxActiveMs: 300_000
+  });
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.match(result.error, /原会话催写超时/);
+  assert.match(result.error, /已禁用插件兜底续接提示词/);
+  assert.ok(fakeNow - startNow >= 300_000);
+  assert.equal(interrupted, true);
+  assert.equal(calls.some(args => args[0] === "agent" && args[1] === "launch"), false);
+});
+
+test("催写请求预算：默认最多 12 次并按 100 次硬上限动态收紧", () => {
+  assert.equal(computeMaxNudgeRequests(70, 100), 12);
+  assert.equal(computeMaxNudgeRequests(85, 100), 12);
+  assert.equal(computeMaxNudgeRequests(90, 100), 8);
+  assert.equal(computeMaxNudgeRequests(95, 100), 3);
+  assert.equal(computeMaxNudgeRequests(99, 100), 2);
+  assert.equal(computeMaxNudgeRequests(70, 80), 8);
 });
 
 test("Orca 请求在启动前校验请求 ID 与 Orca 会话 ID", t => {
