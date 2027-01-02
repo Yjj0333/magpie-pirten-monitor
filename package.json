@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-monitor",
-  "version": "0.1.34",
+  "version": "0.1.35",
   "description": "Magpie monitor, handoff automation & optional pre-send redaction for the Pirten Developer Program (gpt-6.3-astra).",
   "type": "module",
   "main": "./server.js",
