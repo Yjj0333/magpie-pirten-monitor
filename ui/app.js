@@ -16,6 +16,16 @@
   let handoffConfirmationTimer = null;
   let handoffActionSaving = false;
   let handoffLocalNotice = "";
+  // 项目下会话列表的折叠状态（按项目路径记住）：多会话项目默认折叠，单会话项目默认展开。
+  const HANDOFF_PROJECT_FOLD_STORAGE_KEY = "pirten-auto-handoff-project-fold-v1";
+  let handoffProjectFold = {};
+  try {
+    const savedFold = JSON.parse(localStorage.getItem(HANDOFF_PROJECT_FOLD_STORAGE_KEY) || "{}");
+    if (savedFold && typeof savedFold === "object" && !Array.isArray(savedFold)) handoffProjectFold = savedFold;
+  } catch { /* 无 localStorage 或数据损坏时用默认折叠规则 */ }
+  function persistHandoffProjectFold() {
+    try { localStorage.setItem(HANDOFF_PROJECT_FOLD_STORAGE_KEY, JSON.stringify(handoffProjectFold)); } catch { /* 忽略持久化失败 */ }
+  }
 
   function el(id) {
     return document.getElementById(id);
@@ -1283,24 +1293,68 @@
       ? userOptions.autoHandoffSessionLabels : {};
     for (const project of projects) {
       const candidates = listCandidates(project);
+      const projectKey = String(project.project || "");
+      const savedFold = handoffProjectFold[projectKey];
+      const collapsedByDefault = candidates.length > 1;
+      let collapsed = savedFold === "collapsed" || (savedFold !== "expanded" && collapsedByDefault);
+      const statusCounts = {};
+      candidates.forEach(function (candidate) {
+        const statusKey = isAutoHandoffDisabled(candidate) ? "disabled" : String((candidate && candidate.status) || "none");
+        statusCounts[statusKey] = (statusCounts[statusKey] || 0) + 1;
+      });
       const row = document.createElement("div");
       row.className = "auto-handoff-project";
-      const head = document.createElement("div");
+      const head = document.createElement("button");
+      head.type = "button";
       head.className = "auto-handoff-project-head";
-      const name = document.createElement("div");
+      head.setAttribute("aria-expanded", collapsed ? "false" : "true");
+      head.title = collapsed ? "展开该项目下的会话" : "折叠该项目下的会话";
+      const chevron = document.createElement("span");
+      chevron.className = "auto-handoff-project-chevron";
+      chevron.setAttribute("aria-hidden", "true");
+      chevron.textContent = collapsed ? "▸" : "▾";
+      head.appendChild(chevron);
+      const headMain = document.createElement("span");
+      headMain.className = "auto-handoff-project-head-main";
+      const name = document.createElement("span");
       name.className = "auto-handoff-project-name";
       name.textContent = project.project;
       name.title = project.project;
-      head.appendChild(name);
-      if (candidates.length > 1) {
+      headMain.appendChild(name);
+      if (candidates.length > 0) {
         const count = document.createElement("span");
         count.className = "auto-handoff-project-count";
-        count.textContent = candidates.length + " 个并行会话";
-        head.appendChild(count);
+        count.textContent = candidates.length + " 个会话";
+        headMain.appendChild(count);
       }
+      head.appendChild(headMain);
+      const badges = document.createElement("span");
+      badges.className = "auto-handoff-project-badges";
+      [
+        ["ready", "可交接"], ["starting", "交接中"], ["failed", "失败"], ["blocked", "已阻止"],
+        ["launched", "已续接"], ["disabled", "已终止"], ["waiting", "监测中"], ["none", "等待文件"]
+      ].forEach(function (spec) {
+        const count = statusCounts[spec[0]] || 0;
+        if (!count) return;
+        const badge = document.createElement("span");
+        badge.className = "auto-handoff-project-badge " + spec[0];
+        badge.textContent = count + " " + spec[1];
+        badges.appendChild(badge);
+      });
+      head.appendChild(badges);
       row.appendChild(head);
       const candidateList = document.createElement("div");
-      candidateList.className = "auto-handoff-candidate-list";
+      candidateList.className = "auto-handoff-candidate-list" + (collapsed ? " hidden" : "");
+      head.addEventListener("click", function () {
+        const nextCollapsed = !candidateList.classList.contains("hidden");
+        collapsed = nextCollapsed;
+        candidateList.classList.toggle("hidden", collapsed);
+        head.setAttribute("aria-expanded", collapsed ? "false" : "true");
+        head.title = collapsed ? "展开该项目下的会话" : "折叠该项目下的会话";
+        chevron.textContent = collapsed ? "▸" : "▾";
+        handoffProjectFold[projectKey] = collapsed ? "collapsed" : "expanded";
+        persistHandoffProjectFold();
+      });
       if (candidates.length === 0) {
         const none = document.createElement("div");
         none.className = "auto-handoff-project-meta";

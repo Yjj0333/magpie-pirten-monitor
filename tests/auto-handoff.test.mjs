@@ -1125,6 +1125,9 @@ test("面板仅有一组三档控件，默认预演且危险动作需要二次�
   assert.ok(app.includes("data-toggle-handoff-session"), "已终止的对话应可恢复自动交接");
   assert.ok(app.includes("data-terminate-handoff"), "自动交接候选行应提供终止交接按钮");
   assert.ok(app.includes("\"终止交接\"") && app.includes("\"恢复自动交接\""), "会话卡片与候选行应可终止/恢复自动交接");
+  assert.ok(app.includes("HANDOFF_PROJECT_FOLD_STORAGE_KEY") && app.includes("handoffProjectFold"), "自动交接项目分组应支持折叠并记住每个项目的展开/折叠状态");
+  assert.ok(app.includes("aria-expanded") && app.includes("auto-handoff-project-chevron"), "项目分组标题应可点击展开/折叠且带有无障碍展开状态");
+  assert.ok(app.includes("auto-handoff-project-badge"), "项目折叠标题应汇总展示可交接、交接中、失败、已续接等会话数量");
   assert.equal(pkg.magpie.options.autoHandoffStopId, "");
   assert.equal(pkg.magpie.options.autoHandoffDisabledSessions && typeof pkg.magpie.options.autoHandoffDisabledSessions, "object");
   assert.equal(pkg.magpie.options.autoHandoffSessionLabels && typeof pkg.magpie.options.autoHandoffSessionLabels, "object");

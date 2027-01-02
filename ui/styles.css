@@ -1081,7 +1081,36 @@ body {
   border-radius: 6px;
   background: var(--bg-canvas);
 }
-.auto-handoff-project-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.auto-handoff-project-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.auto-handoff-project-head:hover .auto-handoff-project-name { text-decoration: underline; text-underline-offset: 2px; }
+.auto-handoff-project-chevron { flex: none; width: 12px; color: var(--ink-secondary); font-size: 12px; line-height: 1; }
+.auto-handoff-project-head-main { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; flex: 1; }
+.auto-handoff-project-badges { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 5px; }
+.auto-handoff-project-badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.auto-handoff-project-badge.ready { background: var(--green-bg); color: var(--green-ink); }
+.auto-handoff-project-badge.starting, .auto-handoff-project-badge.launched { background: var(--amber-bg); color: var(--amber-ink); }
+.auto-handoff-project-badge.failed, .auto-handoff-project-badge.blocked { background: var(--red-bg); color: var(--red-ink); }
 .auto-handoff-project-name { font-size: 12.5px; font-weight: 700; color: var(--ink-primary); overflow-wrap: anywhere; }
 .auto-handoff-project-count { padding: 2px 7px; border-radius: 999px; background: var(--bg-subtle); color: var(--ink-secondary); font-size: 11px; white-space: nowrap; }
 .auto-handoff-candidate-list { display: grid; gap: 6px; }
