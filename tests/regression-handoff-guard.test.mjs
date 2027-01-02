@@ -259,7 +259,7 @@ test("多实例并存防并发：两个 manager 实例同时 tick 同一达线�
   assert.equal(allCalls.length, 1, `多实例并发只能执行一次交接，实际执行了 ${allCalls.length} 次`);
 });
 
-test("催写次数封顶：累计催写 nudgeAttempts >= 2 的失败不再自动重试，手动允许重试后也强制关闭催写", async t => {
+test("催写次数封顶：累计真实催写 nudgeAttempts >= 2 的失败不再自动重试，手动允许重试也绝不先停原会话", async t => {
   const f = managerFixture(t);
   fs.mkdirSync(path.join(f.root, "data"), { recursive: true });
   fs.writeFileSync(path.join(f.root, "data", "auto-handoff-locks.json"), JSON.stringify({
@@ -267,7 +267,8 @@ test("催写次数封顶：累计催写 nudgeAttempts >= 2 的失败不再自动
     sessions: {
       [OLD_ID]: {
         candidateId: "c1", status: "failed", at: f.now - 180_000, backend: "desktop",
-        oldThreadId: OLD_ID, error: "上次催写超时", nudgeAttempts: 2, retryCount: 1
+        oldThreadId: OLD_ID, error: "上次催写超时", stage: "nudge", nudgeSent: true,
+        nudgeAttempts: 2, nudgeCountVersion: 2, retryCount: 1
       }
     }
   }));
@@ -290,8 +291,123 @@ test("催写次数封顶：累计催写 nudgeAttempts >= 2 的失败不再自动
 
   manager.configure({ ...opts, autoHandoffResetId: `${candidate.id}:${f.now + 1}` }, f.state);
   await manager.drain();
-  assert.equal(seen.length, 1, "只有用户手动点击允许重试才会再执行一次");
-  assert.equal(seen[0].nudgeFirst, false, "累计催写 >= 2 次的会话重试时绝不再催写，防止把会话烧到 100 次上限");
+  assert.equal(seen.length, 0, "累计催写 >= 2 次且兜底已禁用：手动重试也绝不启动 worker，更不能先停原会话");
+  const afterReset = manager.getView().projects[0].candidate;
+  assert.equal(afterReset.status, "failed");
+  assert.match(afterReset.reason, /已禁用插件兜底续接提示词/);
+  assert.match(afterReset.reason, /未打断原会话、未发送任何指令/);
+  const lock = JSON.parse(fs.readFileSync(path.join(f.root, "data", "auto-handoff-locks.json"), "utf8")).sessions[OLD_ID];
+  assert.equal(lock.status, "failed");
+  assert.equal(lock.nudgeAttempts, 2, "被拦截的重试不得增加催写次数");
+  assert.equal(lock.nudgeSent, false);
+});
+
+test("旧版失败锁兼容：v0.1.28 把未发出的失败也预加了次数，升级后手动允许重试可继续真实催写一次", async t => {
+  const f = managerFixture(t);
+  fs.mkdirSync(path.join(f.root, "data"), { recursive: true });
+  // 复现用户现场：旧版 worker 先停原会话、预加 1 次，草稿占用/禁用兜底连续两次失败把 nudgeAttempts 耗到 2，但 nudgeSent 始终为 false
+  fs.writeFileSync(path.join(f.root, "data", "auto-handoff-locks.json"), JSON.stringify({
+    version: 1,
+    sessions: {
+      [OLD_ID]: {
+        candidateId: "c1", status: "failed", at: f.now - 180_000, backend: "desktop",
+        oldThreadId: OLD_ID, stage: "interrupt", nudgeSent: false, nudgeAttempts: 2, retryCount: 0,
+        error: "已禁用插件兜底续接提示词，未自动新建会话（已确认原会话停止，按配置直接以本地最新记录续接）"
+      }
+    }
+  }));
+  const seen = [];
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => f.now, home: f.home, codexHome: f.codexHome,
+    executor: async (command) => {
+      seen.push(command);
+      return { accepted: true, threadId: NEW_ID, handoffMode: "nudged", nudgeSent: true };
+    }
+  });
+  t.after(() => manager.dispose());
+  const opts = normalizeOptions({
+    autoHandoffMode: "auto", autoHandoffBackend: "desktop", autoHandoffProjects: [f.project],
+    autoHandoffCodexPath: f.codexExe, monitorProviders: ["pirten"], warnCalls: 70
+  });
+  manager.configure(opts, f.state);
+  await manager.drain();
+  assert.equal(seen.length, 0, "旧失败锁本身不会自动重试");
+  const candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "failed");
+
+  manager.configure({ ...opts, autoHandoffResetId: `${candidate.id}:${f.now + 1}` }, f.state);
+  await manager.drain();
+  assert.equal(seen.length, 1, "旧锁未真实发出过催写：不应因虚假的 2 次计数被永久拦截");
+  assert.equal(seen[0].nudgeFirst, true, "旧锁里的未发出失败不消耗真实催写次数，升级后可再催写");
+  const lock = JSON.parse(fs.readFileSync(path.join(f.root, "data", "auto-handoff-locks.json"), "utf8")).sessions[OLD_ID];
+  assert.equal(lock.status, "launched");
+  assert.equal(lock.nudgeAttempts, 2, "旧锁扣回 1 次虚假预加（2→1），本次真实发出后再 +1");
+  assert.equal(lock.nudgeCountVersion, 2);
+});
+
+test("催写次数只统计真正发进原会话的催写：预检失败不扣次数，真实发送才累加，满 2 次后不再执行", async t => {
+  const f = managerFixture(t);
+  const seen = [];
+  let call = 0;
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => f.now, home: f.home, codexHome: f.codexHome,
+    executor: async (command) => {
+      seen.push(command);
+      call += 1;
+      if (call === 1) {
+        const error = new Error("催写前检查未通过（draft-occupied），未打断原会话、未发送任何指令，也未创建新会话：原会话输入框已有未发送的用户草稿");
+        error.handoffStage = "preflight";
+        error.handoffNudgeSent = false;
+        throw error;
+      }
+      const error = new Error("催写已发进原会话但未完成交接（HANDOFF.md 没有更新），已禁用插件兜底续接提示词，未自动新建会话");
+      error.handoffStage = "nudge";
+      error.handoffNudgeSent = true;
+      throw error;
+    }
+  });
+  t.after(() => manager.dispose());
+  const opts = normalizeOptions({
+    autoHandoffMode: "auto", autoHandoffBackend: "desktop", autoHandoffProjects: [f.project],
+    autoHandoffCodexPath: f.codexExe, monitorProviders: ["pirten"], warnCalls: 70
+  });
+  const readLock = () => JSON.parse(fs.readFileSync(path.join(f.root, "data", "auto-handoff-locks.json"), "utf8")).sessions[OLD_ID];
+  const resetAndDrain = async (id, step) => {
+    manager.configure({ ...opts, autoHandoffResetId: `${id}:${f.now + step}` }, f.state);
+    await manager.drain();
+  };
+
+  manager.configure(opts, f.state);
+  await manager.drain();
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].nudgeFirst, true);
+  assert.equal(readLock().nudgeAttempts, 0, "草稿占用导致催写未发出，不应消耗 2 次封顶额度");
+  assert.equal(readLock().nudgeSent, false);
+  assert.equal(readLock().stage, "preflight");
+  let candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "failed");
+  assert.match(candidate.reason, /不会自动重试/);
+
+  await resetAndDrain(candidate.id, 1);
+  assert.equal(seen.length, 2, "未发出的失败后仍允许手动重试并继续尝试催写");
+  assert.equal(seen[1].nudgeFirst, true);
+  assert.equal(readLock().nudgeAttempts, 1, "第 1 次真实发进原会话的催写计入次数");
+  assert.equal(readLock().nudgeSent, true);
+  candidate = manager.getView().projects[0].candidate;
+
+  await resetAndDrain(candidate.id, 2);
+  assert.equal(seen.length, 3);
+  assert.equal(seen[2].nudgeFirst, true, "累计 1 次催写时仍允许第 2 次催写");
+  assert.equal(readLock().nudgeAttempts, 2, "第 2 次真实发出的催写把累计次数推到 2");
+  candidate = manager.getView().projects[0].candidate;
+
+  await resetAndDrain(candidate.id, 3);
+  assert.equal(seen.length, 3, "累计 2 次后不再启动 worker（不打断原会话、不发指令）");
+  candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "failed");
+  assert.match(candidate.reason, /已累计发送 2 次催写/);
+  assert.match(candidate.reason, /未打断原会话、未发送任何指令/);
+  assert.equal(readLock().nudgeAttempts, 2);
 });
 
 test("前端 normalizeUiOptions 与后端同步：上限放开到 100，旧默认 75/56 迁移到 70", async () => {

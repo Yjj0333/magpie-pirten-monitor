@@ -49,6 +49,19 @@ export function isAutoRetryableHandoffFailure(lock = {}) {
   return true;
 }
 
+// 催写次数只统计「确认已真实发进原会话」的催写。
+// 旧版（v0.1.28 及以前）的锁在启动 worker 前就预加 1 次，导致草稿占用等未发出的失败也被计入。
+// 读取旧锁时扣掉那次预加，并按 nudgeSent 是否确认发出补回真实次数；新锁带 nudgeCountVersion:2，直接采信。
+export function effectiveNudgeAttempts(lock = {}, extraSent = false) {
+  const raw = Math.max(0, Number(lock?.nudgeAttempts || 0));
+  const sent = extraSent === true || lock?.nudgeSent === true;
+  if (Number(lock?.nudgeCountVersion || 0) >= 2) return raw + (extraSent === true ? 1 : 0);
+  if (lock?.status === "starting" || lock?.status === "failed") {
+    return Math.max(0, raw - 1) + (sent ? 1 : 0);
+  }
+  return raw + (extraSent === true ? 1 : 0);
+}
+
 export function normalizeAutoHandoffMode(value) {
   const mode = String(value || "preview").trim().toLowerCase();
   return AUTO_HANDOFF_MODES.includes(mode) ? mode : "preview";
@@ -672,6 +685,7 @@ async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null
     else signal.addEventListener("abort", onAbort, { once: true });
   }
   const cleanupSignal = () => signal?.removeEventListener?.("abort", onAbort);
+  let latestStatus = null;
   try {
   while (Date.now() < deadline) {
     if (signal?.aborted || canceledByUser) throw createHandoffCanceledError();
@@ -683,6 +697,7 @@ async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null
     }
     let status = null;
     try { status = JSON.parse(fs.readFileSync(statusFile, "utf8")); } catch { /* 等待工作进程写入 */ }
+    if (status) latestStatus = status;
     if (status?.status && HANDOFF_PROGRESS[status.status] && status.status !== lastProgress) {
       lastProgress = status.status;
       try { onProgress?.(status.status, status); } catch { /* 进度回调失败不影响执行 */ }
@@ -691,10 +706,10 @@ async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null
       throw createHandoffCanceledError();
     }
     if (status?.status === "started" || status?.status === "completed" || status?.status === "turn-ended") {
-      return { accepted: true, backend, threadId: status.threadId || "", statusFile, handoffMode: status.handoffMode || "", turnStatus: status.turnStatus || "", originalStopped: status.originalStopped !== false };
+      return { accepted: true, backend, threadId: status.threadId || "", statusFile, handoffMode: status.handoffMode || "", turnStatus: status.turnStatus || "", originalStopped: status.originalStopped !== false, nudgeSent: status.nudgeSent === true };
     }
     if (status?.status === "uncertain" || (exited && status?.threadCreated)) {
-      return { accepted: true, backend, uncertain: true, threadId: status.threadId || "", statusFile };
+      return { accepted: true, backend, uncertain: true, threadId: status.threadId || "", statusFile, nudgeSent: status.nudgeSent === true };
     }
     if (status?.status === "failed") {
       const failure = new Error(String(status.error || (backend === "orca" ? "orca-handoff-failed" : "desktop-handoff-failed")).slice(0, 240));
@@ -709,16 +724,22 @@ async function launchHandoffWorker(command, spawnImpl = spawn, onProgress = null
       }
       // 真实子进程已退出且明确未创建新会话（worker 早夭）：立即抛错让外层释放锁并进入可恢复流程，不再空等到超时。
       if (workerPid > 0) {
-        throw new Error("交接工作进程未完成续接即提前退出（未创建新会话）");
+        const exitError = new Error("交接工作进程未完成续接即提前退出（未创建新会话）");
+        exitError.handoffStage = String(latestStatus?.stage || "");
+        exitError.handoffNudgeSent = latestStatus?.nudgeSent === true;
+        throw exitError;
       }
       return { accepted: true, backend, uncertain: true, threadId: status?.threadId || "", statusFile };
     }
     await wait(100);
   }
-  if (status?.threadCreated) {
-    return { accepted: true, backend, uncertain: true, statusFile };
+  if (latestStatus?.threadCreated) {
+    return { accepted: true, backend, uncertain: true, statusFile, nudgeSent: latestStatus.nudgeSent === true };
   }
-  throw new Error("交接等待超时且未确认创建新会话");
+  const timeoutError = new Error("交接等待超时且未确认创建新会话");
+  timeoutError.handoffStage = String(latestStatus?.stage || "");
+  timeoutError.handoffNudgeSent = latestStatus?.nudgeSent === true;
+  throw timeoutError;
   } finally {
     cleanupSignal();
   }
@@ -952,6 +973,8 @@ export function createAutoHandoffManager(config = {}) {
         orcaSessionId: previousLock.orcaSessionId || status.orcaSessionId || "",
         orcaModality: previousLock.orcaModality || status.orcaModality || "",
         newThreadId: status.threadId || "",
+        nudgeCountVersion: 2,
+        nudgeAttempts: effectiveNudgeAttempts(previousLock, status.nudgeSent === true),
         recovered: true
       };
       try { saveLocks(); } catch { /* 保留内存状态 */ }
@@ -982,7 +1005,9 @@ export function createAutoHandoffManager(config = {}) {
     const mode = normalizeAutoHandoffMode(options.autoHandoffMode);
 
     recoveringSessions.add(sessionId);
-    candidate.nudgeAttempts = Number(previousLock.nudgeAttempts || candidate.nudgeAttempts || 0);
+    // 催写次数只统计「已真实发进原会话」的催写：新锁只在状态文件确认 nudgeSent===true 时补记一次，
+    // 旧锁则扣回旧版在启动前预加的那一次；避免未发出的催写也耗光 2 次上限。
+    candidate.nudgeAttempts = effectiveNudgeAttempts(previousLock, status?.nudgeSent === true);
     reloadLocksFromDisk();
     if (locks.sessions[sessionId] && Number(locks.sessions[sessionId].at || 0) > Number(previousLock.at || 0)) {
       recoveringSessions.delete(sessionId);
@@ -1028,8 +1053,7 @@ export function createAutoHandoffManager(config = {}) {
     notify();
     track(
       executeCandidate(entry, candidate, true, {
-        resumeFromExistingHandoff: handoffReady,
-        directLocalFallback: !handoffReady
+        resumeFromExistingHandoff: handoffReady
       }).finally(() => { recoveringSessions.delete(sessionId); })
     );
     return "handled";
@@ -1259,11 +1283,11 @@ export function createAutoHandoffManager(config = {}) {
           delete locks.sessions[candidate.sessionId];
           try { saveLocks(); } catch { /* 忽略落盘失败，内存锁已释放 */ }
           candidate.retryCount = retryCount + 1;
-          candidate.nudgeAttempts = Number(previousLock.nudgeAttempts || candidate.nudgeAttempts || 0);
+          candidate.nudgeAttempts = effectiveNudgeAttempts(previousLock);
           // 不 return，继续走下方红线与后端检查
         } else {
           // 保留已发生的催写次数，避免用户稍后手动点“允许重试”时丢失封顶计数、又重复催写。
-          candidate.nudgeAttempts = Number(previousLock.nudgeAttempts || candidate.nudgeAttempts || 0);
+          candidate.nudgeAttempts = effectiveNudgeAttempts(previousLock);
           candidate.status = "failed";
           candidate.reason = "该原会话上次交接未完成，不会自动重试" + (previousLock.error ? `：${previousLock.error}` : "");
           return;
@@ -1457,7 +1481,7 @@ export function createAutoHandoffManager(config = {}) {
     if (!candidate?.sessionId) return false;
     reloadLocksFromDisk();
     if (activeLocalRuns.has(candidate.sessionId)) return false;
-    if (locks.sessions[candidate.sessionId] && !overrides.resumeFromExistingHandoff && !overrides.directLocalFallback) return false;
+    if (locks.sessions[candidate.sessionId] && !overrides.resumeFromExistingHandoff) return false;
     const execLock = acquireSessionExecLock(candidate.sessionId);
     if (!execLock) {
       candidate.status = "waiting";
@@ -1506,6 +1530,7 @@ export function createAutoHandoffManager(config = {}) {
       notify();
       return false;
     }
+    const priorNudgeAttempts = Number(candidate.nudgeAttempts || previousLock?.nudgeAttempts || 0);
     try {
       const { active } = findProjectMatches(entry.project);
       const match = active.find(item => item.session.id === candidate.sessionId);
@@ -1522,21 +1547,32 @@ export function createAutoHandoffManager(config = {}) {
       }
       candidate.profile = match.profile;
       const command = buildAutoHandoffCommand(candidate, dependencies());
-      const priorNudgeAttempts = Number(candidate.nudgeAttempts || previousLock?.nudgeAttempts || 0);
       // 默认两段式真催写：桌面端通过原生输入框把 70/70/220K 催写原文发进原会话，Orca 通过 Orca CLI 发进原终端/聊天；
-      // 等模型写好 5 节 HANDOFF.md 并停下后再创建新会话。催写未真实发送成功绝不新建聊天。
-      command.nudgeFirst = overrides.directLocalFallback ? false : (options.autoHandoffNudgeFirst !== false);
+      // 等模型写好 5 节 HANDOFF.md 并停下后再创建新会话。催写未真实发送成功绝不新建聊天，也绝不先停掉原会话。
+      command.nudgeFirst = options.autoHandoffNudgeFirst === false ? false : true;
       command.openDesktop = options.autoHandoffOpenDesktop === true;
-      // 催写次数硬上限：累计催写 >= 2 次仍未成功交接的会话，确认原会话停止后用本地最新记录续接，绝不无限催写烧到 100 次上限
-      if (priorNudgeAttempts >= 2) command.nudgeFirst = false;
+      // 催写次数硬上限：累计已真实发出 >= 2 次催写仍未成功交接的会话，不再自动催写。
+      const nudgeCapReached = priorNudgeAttempts >= 2;
+      if (nudgeCapReached) command.nudgeFirst = false;
       if (overrides.resumeFromExistingHandoff || candidate.resumeFromExistingHandoff) {
         command.resumeFromExistingHandoff = true;
       }
       if (!["desktop", "orca"].includes(command.backend)) {
         throw new Error("当前会话需要人工审批或启动方式为终端，无法自动发送催写指令");
       }
+      // 兜底续接提示词已禁用：命令里既没有催写、也没有可复用的 HANDOFF.md 时，没有任何可安全执行的动作。
+      // 绝不启动 worker 先停止原会话再报错（那会变成「对话被停掉却什么指令都没发」且无法恢复）。
+      if (command.nudgeFirst === false && !command.resumeFromExistingHandoff) {
+        const preflightError = new Error(nudgeCapReached
+          ? "已禁用插件兜底续接提示词，未自动新建会话（该会话已累计发送 2 次催写仍未完成交接，本次未再催写：未打断原会话、未发送任何指令；请手动处理该会话）"
+          : "已禁用插件兜底续接提示词，未自动新建会话（已关闭先催写模式，本次未打断原会话、未发送任何指令；请手动处理该会话）");
+        preflightError.handoffStage = "preflight";
+        throw preflightError;
+      }
       candidate.backend = command.backend;
-      candidate.nudgeAttempts = command.nudgeFirst ? priorNudgeAttempts + 1 : priorNudgeAttempts;
+      // 催写次数只在 worker 确认「催写已真实发进原会话」（nudgeSent）或失败状态明确记录已发送后累加；
+      // 启动前不预加，避免草稿占用等根本没发出去的失败把 2 次上限耗光。
+      candidate.nudgeAttempts = priorNudgeAttempts;
       reloadLocksFromDisk();
       if (locks.sessions[candidate.sessionId] && locks.sessions[candidate.sessionId].status !== "failed") return false;
       locks.sessions[candidate.sessionId] = {
@@ -1545,6 +1581,7 @@ export function createAutoHandoffManager(config = {}) {
         orcaSessionId: command.orcaSessionId || "",
         orcaModality: command.modality || "",
         nudgeAttempts: candidate.nudgeAttempts,
+        nudgeCountVersion: 2,
         retryCount: Number(candidate.retryCount || previousLock?.retryCount || 0),
         ownerToken: instanceToken,
         ownerPid: process.pid
@@ -1599,6 +1636,8 @@ export function createAutoHandoffManager(config = {}) {
           activeRunControllers.delete(candidate.sessionId);
         }
       }
+      const nudgeSentNow = launchResult?.nudgeSent === true;
+      candidate.nudgeAttempts = priorNudgeAttempts + (nudgeSentNow ? 1 : 0);
       locks.sessions[candidate.sessionId] = {
         candidateId: candidate.id, status: "launched", at: clock(), backend: command.backend,
         oldThreadId: command.oldThreadId, orcaSessionId: command.orcaSessionId || "",
@@ -1607,7 +1646,9 @@ export function createAutoHandoffManager(config = {}) {
         originalStopped: launchResult?.originalStopped !== false,
         handoffMode: launchResult?.handoffMode || (command.nudgeFirst === false ? "fallback" : ""),
         turnStatus: launchResult?.turnStatus || "completed",
+        nudgeSent: nudgeSentNow,
         nudgeAttempts: candidate.nudgeAttempts,
+        nudgeCountVersion: 2,
         retryCount: Number(candidate.retryCount || previousLock?.retryCount || 0)
       };
       saveLocks();
@@ -1676,6 +1717,7 @@ export function createAutoHandoffManager(config = {}) {
       const message = String(error?.message || "unknown").replace(/[\r\n]+/g, " ").slice(0, 180);
       const failureStage = String(error?.handoffStage || "");
       const failureNudgeSent = error?.handoffNudgeSent === true;
+      candidate.nudgeAttempts = priorNudgeAttempts + (failureNudgeSent ? 1 : 0);
       const retryable = isAutoRetryableHandoffFailure({
         error: message, stage: failureStage, nudgeSent: failureNudgeSent, newThreadId: ""
       });
@@ -1687,6 +1729,7 @@ export function createAutoHandoffManager(config = {}) {
           stage: failureStage,
           nudgeSent: failureNudgeSent,
           nudgeAttempts: Number(candidate.nudgeAttempts || 0),
+          nudgeCountVersion: 2,
           retryable,
           retryCount: Number(candidate.retryCount || 0)
         };

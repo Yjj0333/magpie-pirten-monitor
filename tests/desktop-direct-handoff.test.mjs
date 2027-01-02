@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { stopDesktopThreadTurn, probeDesktopThreadIdle , sendDesktopNudgePrompt } from "../src/desktop-stop.mjs";
+import { stopDesktopThreadTurn, probeDesktopThreadIdle , sendDesktopNudgePrompt, preflightDesktopNudge } from "../src/desktop-stop.mjs";
 import { buildContinuationThreadName, normalizeDesktopHandoffRequest } from "../src/auto-handoff-worker.mjs";
 
 const TID = "11111111-1111-4111-8111-111111111111";
@@ -173,4 +173,74 @@ test("sendDesktopNudgePrompt：找不到发送按钮时如实失败返回", asyn
   });
   assert.equal(r.ok, false);
   assert.equal(r.code, "no-send-button");
+});
+
+test("preflightDesktopNudge：只读判断草稿/无输入框/无窗口/探测失败，绝不调用 stop/fill/send", async () => {
+  for (const [probe, code] of [
+    [{ state: "running", hasInput: true, inputText: "用户的未发送草稿" }, "draft-occupied"],
+    [{ state: "idle", hasInput: true, inputText: "用户的未发送草稿" }, "draft-occupied"],
+    [{ state: "running", hasInput: false }, "no-input"],
+    [{ state: "no-visible-window" }, "no-visible-window"],
+    [{ state: "no-window" }, "no-window"],
+    [{ state: "timeout" }, "timeout"]
+  ]) {
+    const calls = [];
+    const res = await preflightDesktopNudge(NUDGE_TID, {
+      platform: "win32", openThread: () => true, sleepImpl: async () => {},
+      runUia: async (mode) => { calls.push(mode); return probe; }
+    });
+    assert.equal(res.ok, false, code);
+    assert.equal(res.code, code);
+    assert.deepEqual(calls, ["probe"], "只读检查，绝不调用 stop/fill/send");
+  }
+  for (const probe of [
+    { state: "running", hasInput: true, inputText: "" },
+    { state: "running", hasInput: true, inputText: "当前会话已达到建议交接条件（上次残留的催写）" },
+    { state: "idle", hasInput: true, inputText: "" }
+  ]) {
+    const res = await preflightDesktopNudge(NUDGE_TID, {
+      platform: "win32", openThread: () => true, sleepImpl: async () => {},
+      runUia: async () => probe
+    });
+    assert.equal(res.ok, true, JSON.stringify(probe));
+  }
+});
+
+test("sendDesktopNudgePrompt（非 skipPreStop）：运行中原会话有用户草稿时只读拒绝，绝不先点停止按钮", async () => {
+  const mock = makeNudgeUiaMock([
+    { state: "running", hasInput: true, inputText: "我正在手写一半的函数逻辑", buttonName: "停止" }
+  ]);
+  const r = await sendDesktopNudgePrompt(NUDGE_TID, NUDGE_PROMPT_TEXT, {
+    ...mock, platform: "win32"
+  });
+  assert.equal(r.ok, false);
+  assert.equal(r.code, "draft-occupied");
+  assert.deepEqual(mock.calls, ["probe"], "预检发现草稿即返回，绝不能调用 stop 停掉用户正在跑的对话");
+});
+
+test("sendDesktopNudgePrompt（非 skipPreStop）：无草稿时先停止原会话再填入并确认发送", async () => {
+  const calls = [];
+  let stopped = false;
+  let filled = false;
+  let submitted = false;
+  const runUia = async (mode) => {
+    calls.push(mode);
+    if (mode === "probe") {
+      if (!stopped) return { state: "running", hasInput: true, inputText: "", buttonName: "停止" };
+      if (submitted) return { state: "running", hasInput: true, inputText: "" };
+      return { state: "idle", hasInput: true, inputText: filled ? NUDGE_PROMPT_TEXT : "" };
+    }
+    if (mode === "stop") { stopped = true; return { state: "invoked", buttonName: "停止" }; }
+    if (mode === "fill") { filled = true; return { state: "filled", length: NUDGE_PROMPT_TEXT.length }; }
+    if (mode === "send") { submitted = true; return { state: "sent-clicked", buttonName: "发送" }; }
+    return { state: "unknown" };
+  };
+  const r = await sendDesktopNudgePrompt(NUDGE_TID, NUDGE_PROMPT_TEXT, {
+    runUia, sleepImpl: async () => {}, openThread: () => true, platform: "win32"
+  });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const stopIdx = calls.indexOf("stop");
+  const fillIdx = calls.indexOf("fill");
+  assert.ok(stopIdx > 0 && fillIdx > stopIdx, `先只读确认无草稿再停止原会话，最后才填入催写：${calls.join(",")}`);
+  assert.equal(calls[0], "probe", "第一步必须是只读 probe");
 });

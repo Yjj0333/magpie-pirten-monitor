@@ -10,6 +10,48 @@
 import { spawn } from "node:child_process";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const NUDGE_PROMPT_PREFIX = "当前会话已达到建议交接条件";
+
+// 只读取探测结果，判断「此刻能不能安全发送催写」：窗口存在、输入框存在且没有被用户手打草稿占用。
+// 运行中（state=running）本身不阻止催写——确认无草稿后才可以继续执行停止并发送。
+function evaluateNudgeProbe(probe) {
+  const state = String(probe?.state || "unknown");
+  if (state === "no-window" || state === "no-visible-window") {
+    return { ok: false, code: state, reason: "未找到桌面 App 窗口" };
+  }
+  if (state === "error" || state === "timeout" || state === "unknown") {
+    return { ok: false, code: state, reason: `桌面 App 状态探测失败（${state}）` };
+  }
+  if (probe && probe.hasInput === false) {
+    return { ok: false, code: "no-input", reason: "未找到桌面输入框" };
+  }
+  const existing = String(probe?.inputText ?? "").trim();
+  if (existing && !existing.startsWith(NUDGE_PROMPT_PREFIX)) {
+    return { ok: false, code: "draft-occupied", reason: "原会话输入框已有未发送的用户草稿，为避免覆盖草稿未发送催写" };
+  }
+  return { ok: true, state };
+}
+
+/**
+ * 催写前置检查（纯只读，绝不点击停止/发送、绝不修改输入框）。
+ * 必须在停止原会话之前调用：草稿占用 / 无窗口 / 无输入框时直接返回 ok:false，
+ * 让调用方在不打断用户当前对话的前提下失败退出。
+ */
+export async function preflightDesktopNudge(threadId, options = {}) {
+  const id = String(threadId || "").trim();
+  if (!UUID_RE.test(id)) return { ok: false, code: "invalid-id", reason: "threadId 不是有效 UUID" };
+  const platform = options.platform || process.platform;
+  if (platform !== "win32" && !options.runUia) return { ok: false, code: "unsupported", reason: "仅 Windows 桌面端支持原生输入框催写" };
+  const openThread = options.openThread || ((tid) => defaultOpenThread(tid, options.spawnImpl || spawn));
+  const sleep = options.sleepImpl || ((ms) => new Promise(r => setTimeout(r, ms)));
+  const runUia = options.runUia || ((mode, extra = {}) => runPowerShellUia(mode, { ...options, ...extra }));
+  const switchDelayMs = Number(options.switchDelayMs ?? 1_800);
+
+  try { openThread(id); } catch { /* 继续尝试探测 */ }
+  await sleep(switchDelayMs);
+  const probe = await runUia("probe");
+  return evaluateNudgeProbe(probe);
+}
 
 function defaultOpenThread(threadId, spawnImpl = spawn) {
   if (process.platform !== "win32" || !UUID_RE.test(String(threadId || ""))) return false;
@@ -410,6 +452,12 @@ export async function sendDesktopNudgePrompt(threadId, prompt, options = {}) {
   await sleep(switchDelayMs);
 
   if (!options.skipPreStop) {
+    // 关键顺序：先用只读 probe 确认窗口/输入框可用、且没有被用户草稿占用，再决定是否停止原会话。
+    // 绝不能像以前那样先停掉用户正在跑的对话，再发现草稿占用发不出去——那会变成「停了却什么都没发」。
+    const preProbe = await runUia("probe");
+    const preCheck = evaluateNudgeProbe(preProbe);
+    if (!preCheck.ok) return preCheck;
+
     let pre = null;
     try {
       pre = await stopDesktopThreadTurn(id, {
@@ -426,16 +474,8 @@ export async function sendDesktopNudgePrompt(threadId, prompt, options = {}) {
   }
 
   const before = await runUia("probe");
-  if (before?.state === "no-window" || before?.state === "no-visible-window") {
-    return { ok: false, code: before.state, reason: "未找到桌面 App 窗口" };
-  }
-  if (before && before.hasInput === false) {
-    return { ok: false, code: "no-input", reason: "未找到桌面输入框" };
-  }
-  const existing = String(before?.inputText ?? "").trim();
-  if (existing && !existing.startsWith("当前会话已达到建议交接条件")) {
-    return { ok: false, code: "draft-occupied", reason: "原会话输入框已有未发送的用户草稿，为避免覆盖草稿未发送催写" };
-  }
+  const beforeCheck = evaluateNudgeProbe(before);
+  if (!beforeCheck.ok) return beforeCheck;
 
   const filled = await runUia("fill", { prompt: text });
   if (filled?.state !== "filled") {

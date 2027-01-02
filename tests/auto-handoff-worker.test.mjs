@@ -254,20 +254,72 @@ test("催写已真实发送进原会话但模型中断未完成时，禁止兜�
   assert.equal(fs.existsSync(f.requestLog), false);
 });
 
-test("桌面显式指定 nudgeFirst:false 时：不再生成插件兜底提示词新建会话", async t => {
+test("桌面显式指定 nudgeFirst:false 时：不打断原会话、不发送任何指令，直接失败且不新建会话", async t => {
   const f = fixture(t);
   const request = { ...f.request, nudgeFirst: false };
   const stoppedIds = [];
+  let nudgeCalls = 0;
   const deps = makeNudgeDeps(f, "write-handoff", {
     stopDesktopThread: async (tid) => { stoppedIds.push(tid); return { stopped: true, lastState: "idle" }; },
-    nudgeViaDesktopUi: async () => { throw new Error("nudgeFirst:false 绝不应调用催写"); }
+    nudgeViaDesktopUi: async () => { nudgeCalls += 1; throw new Error("nudgeFirst:false 绝不应调用催写"); }
   });
   const result = await runDesktopHandoff(request, deps);
   assert.equal(result.ok, false, JSON.stringify(result));
   assert.equal(result.threadId, "");
   assert.match(result.error, /已禁用插件兜底续接提示词/);
-  assert.ok(stoppedIds.includes(OLD_THREAD_ID), "必须先确认原会话停止");
+  assert.match(result.error, /未打断原会话、未发送任何指令/);
+  assert.equal(stoppedIds.length, 0, "没有任何可发送的指令时绝不能先停止原会话（否则停了却什么都没发）");
+  assert.equal(nudgeCalls, 0);
   assert.equal(fs.existsSync(f.requestLog), false, "不得启动 app-server 新建会话");
+  const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
+  assert.equal(status.status, "failed");
+  assert.equal(status.stage, "preflight");
+  assert.equal(status.nudgeSent, false);
+});
+
+test("桌面催写前检查失败（草稿占用）时不停止原会话、不发送任何指令，也不创建新会话", async t => {
+  const f = fixture(t);
+  const stoppedIds = [];
+  let nudgeCalls = 0;
+  let preflightThread = "";
+  const deps = makeNudgeDeps(f, "write-handoff", {
+    preflightDesktopNudge: async (tid) => {
+      preflightThread = tid;
+      return { ok: false, code: "draft-occupied", reason: "原会话输入框已有未发送的用户草稿，为避免覆盖草稿未发送催写" };
+    },
+    stopDesktopThread: async (tid) => { stoppedIds.push(tid); return { stopped: true, lastState: "idle" }; },
+    nudgeViaDesktopUi: async () => { nudgeCalls += 1; return { ok: true }; }
+  });
+  const result = await runDesktopHandoff(f.request, deps);
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(preflightThread, OLD_THREAD_ID);
+  assert.equal(result.threadId, "");
+  assert.equal(result.nudgeSent, false);
+  assert.match(result.error, /催写前检查未通过（draft-occupied）/);
+  assert.match(result.error, /未打断原会话、未发送任何指令/);
+  assert.equal(stoppedIds.length, 0, "草稿占用导致催写发不出去时，绝不能先停止原会话");
+  assert.equal(nudgeCalls, 0, "预检失败后绝不再尝试填写/发送");
+  assert.equal(fs.existsSync(f.requestLog), false, "不得启动 app-server 新建会话");
+  const status = JSON.parse(fs.readFileSync(f.statusFile, "utf8"));
+  assert.equal(status.status, "failed");
+  assert.equal(status.stage, "preflight");
+  assert.equal(status.nudgeSent, false);
+});
+
+test("断点恢复时 HANDOFF.md 不合规：不打断原会话、不发送指令直接失败，不创建新会话", async t => {
+  const f = fixture(t, "write-handoff", "# 当前总目标与验收标准\n只有一节旧草稿。\n");
+  const stoppedIds = [];
+  const deps = makeNudgeDeps(f, "write-handoff", {
+    stopDesktopThread: async (tid) => { stoppedIds.push(tid); return { stopped: true, lastState: "idle" }; },
+    nudgeViaDesktopUi: async () => { throw new Error("断点恢复不合规时不应发送催写"); }
+  });
+  const result = await runDesktopHandoff({ ...f.request, resumeFromExistingHandoff: true, handoffHash: "stale-hash" }, deps);
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.threadId, "");
+  assert.match(result.error, /断点恢复时未找到合规的 HANDOFF\.md/);
+  assert.match(result.error, /未打断原会话/);
+  assert.equal(stoppedIds.length, 0, "HANDOFF 不合规时绝不先停止原会话");
+  assert.equal(fs.existsSync(f.requestLog), false);
 });
 
 test("桌面 App 占用原会话 active writer 时不再走外部 thread/resume，直接通过桌面原生输入框催写成功并交接", async t => {
@@ -615,38 +667,39 @@ test("Orca 默认模式（不传 nudgeFirst）：运行中先打断当前回合�
   assert.equal(launch[launch.indexOf("--surface") + 1], "terminal");
 });
 
-test("Orca 默认模式（nudgeFirst:false 显式指定）：纯直接打断用本地上下文新建终端代理，不催写", async t => {
+test("Orca 显式指定 nudgeFirst:false：兜底已禁用，不打断原终端、不发送任何指令直接失败", async t => {
   const f = orcaFixture(t);
   const terminalHandle = "term_66666666-6666-4666-8666-666666666666";
   const calls = [];
   const runOrcaCli = async (_exe, args) => {
     calls.push(args);
-    if (args[0] === "agent" && args[1] === "show") {
-      return { code: 0, json: { ok: true, result: { places: [{ kind: "terminal", state: "working", terminalHandle }] } } };
-    }
-    if (args[0] === "terminal" && args[1] === "send") {
-      return { code: 0, json: { ok: true, result: { stage: "interrupt_sent" } } };
-    }
-    if (args[0] === "agent" && args[1] === "launch") {
-      return {
-        code: 0,
-        json: { ok: true, result: { launch: { outcome: { kind: "terminal", handle: terminalHandle }, prompt: { outcome: "journaled" } } } }
-      };
-    }
     throw new Error("不应调用：" + args.join(" "));
   };
   const result = await runOrcaHandoff({ ...f.request, nudgeFirst: false, modality: "terminal", totalCalls: 105 }, { runOrcaCli });
   assert.equal(result.ok, false, JSON.stringify(result));
   assert.equal(result.threadId, "");
   assert.match(result.error, /已禁用插件兜底续接提示词/);
+  assert.match(result.error, /未打断原会话、未发送任何指令/);
 
-  const sends = calls.filter(args => args[0] === "terminal" && args[1] === "send");
-  assert.ok(sends.length >= 1, "至少向原终端发送一次中断");
-  assert.ok(sends.every(args => args.includes("--interrupt") && !args.includes("--text")), "只发送中断，绝不向运行中原终端输入文字");
-  assert.equal(calls.some(args => args[0] === "agent" && args[1] === "send"), false, "不走聊天催写");
-  assert.equal(calls.some(args => args[0] === "agent" && args[1] === "wait"), false, "不等待原会话完成");
+  assert.equal(calls.length, 0, "没有任何可发送的指令时，不调用任何 Orca 命令、不发 --interrupt 打断原会话");
   assert.equal(fs.readdirSync(f.project).filter(name => name.startsWith("HANDOFF-FALLBACK-")).length, 0, "不再生成兜底上下文或提示词");
-  assert.equal(calls.some(args => args[0] === "agent" && args[1] === "launch"), false, "禁止兜底提示词后不新建会话");
+});
+
+test("Orca 断点恢复时 HANDOFF.md 不合规：不打断原终端直接失败", async t => {
+  const f = orcaFixture(t);
+  fs.writeFileSync(path.join(f.project, "HANDOFF.md"), "# 当前总目标与验收标准\n只有一节的旧草稿。\n");
+  const terminalHandle = "term_66666666-6666-4666-8666-666666666667";
+  const calls = [];
+  const runOrcaCli = async (_exe, args) => {
+    calls.push(args);
+    return { code: 0, json: { ok: true, result: { places: [{ kind: "terminal", state: "working", terminalHandle }] } } };
+  };
+  const result = await runOrcaHandoff({ ...f.request, modality: "terminal", resumeFromExistingHandoff: true }, { runOrcaCli });
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.match(result.error, /断点恢复时未找到合规的 HANDOFF\.md/);
+  assert.match(result.error, /未打断原会话/);
+  assert.equal(calls.length, 0, "HANDOFF 不合规时不调用 ensureOriginalTerminalStopped 发 --interrupt");
+  assert.equal(result.nudgeSent, false);
 });
 
 test("Orca 请求在启动前校验请求 ID 与 Orca 会话 ID", t => {

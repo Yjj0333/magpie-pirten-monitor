@@ -4,7 +4,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { inspectHandoffFile, validateHandoffText } from "./handoff-file.mjs";
-import { stopDesktopThreadTurn, sendDesktopNudgePrompt, probeDesktopThreadIdle } from "./desktop-stop.mjs";
+import { stopDesktopThreadTurn, sendDesktopNudgePrompt, probeDesktopThreadIdle, preflightDesktopNudge } from "./desktop-stop.mjs";
 
 const CLIENT_NAME = "magpie-pirten-monitor";
 const DESKTOP_ORIGINATOR = "codex_work_desktop";
@@ -501,6 +501,10 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
     if (dependencies.spawnImpl) return { state: "running" };
     return probeDesktopThreadIdle();
   };
+  const preflightViaUi = dependencies.preflightDesktopNudge || ((tid) => {
+    if (dependencies.spawnImpl) return Promise.resolve({ ok: true, state: "test-skip-preflight" });
+    return preflightDesktopNudge(tid, { openThread: (t) => openCodexDesktopThread(t, spawnImpl) });
+  });
 
   let newThreadId = "";
   let nudgeTurnId = "";
@@ -531,17 +535,20 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
     throwIfCanceled();
     const baseline = inspectHandoffFile(handoffFile);
 
-    // 第零阶段：确保原会话当前没有正在运行的回合（UIA 原生停止按钮；本来就空闲则不点击任何按钮直接确认）。
-    // 若未能确认停止，绝不继续催写、绝不新建聊天，直接失败退出。
-    stage = "interrupt";
-    throwIfCanceled();
-    let uiaRes = null;
-    try { uiaRes = await stopViaUia(request.oldThreadId); } catch (e) { uiaRes = { stopped: false, reason: cleanError(e) }; }
-    if (!uiaRes?.stopped) {
-      throw new Error(`原会话未能通过桌面原生停止按钮确认停止（${uiaRes?.lastState || uiaRes?.reason || "未知状态"}），已拒绝新建聊天`);
-    }
-    throwIfCanceled();
-    writeStatus("starting", { originalStopped: true, lastState: uiaRes.lastState || "idle" });
+    // 停止原会话的副作用极大且不可撤销：只有在确认「后续确实有指令要发/要新建会话」时才允许执行。
+    const stopOriginalOrThrow = async () => {
+      // 第零阶段：确保原会话当前没有正在运行的回合（UIA 原生停止按钮；本来就空闲则不点击任何按钮直接确认）。
+      // 若未能确认停止，绝不继续催写、绝不新建聊天，直接失败退出。
+      stage = "interrupt";
+      throwIfCanceled();
+      let uiaRes = null;
+      try { uiaRes = await stopViaUia(request.oldThreadId); } catch (e) { uiaRes = { stopped: false, reason: cleanError(e) }; }
+      if (!uiaRes?.stopped) {
+        throw new Error(`原会话未能通过桌面原生停止按钮确认停止（${uiaRes?.lastState || uiaRes?.reason || "未知状态"}），已拒绝新建聊天`);
+      }
+      throwIfCanceled();
+      writeStatus("starting", { originalStopped: true, lastState: uiaRes.lastState || "idle" });
+    };
 
     // 第一阶段：优先向原会话真实发送 70/70/220K 催写提示词，等模型在原会话写好 5 节 HANDOFF.md 并停下。
     if (request.resumeFromExistingHandoff) {
@@ -549,18 +556,31 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
       const after = inspectHandoffFile(handoffFile);
       const check = after.readable ? validateHandoffText(after.text) : { ok: false };
       if (check.ok && (!request.handoffHash || after.hash === request.handoffHash)) {
+        // 复用已写好的 HANDOFF.md 的情况下才停止原会话并继续新建续接会话
+        await stopOriginalOrThrow();
         reusedExistingHandoff = true;
         contextFile = handoffFile;
         resumePrompt = request.prompt;
         writeStatus("handoff-validated", { handoffHash: after.hash, handoffMode: "reused-handoff", originalStopped: true });
       } else {
-        usedFallback = true;
-        const fallback = prepareLocalFallback(request, "断点恢复时未找到本次完整 HANDOFF.md，改用本地最新记录续接");
-        contextFile = fallback.contextFile;
-        resumePrompt = fallback.prompt;
-        writeStatus("handoff-validated", { handoffMode: "fallback", contextFile, originalStopped: true });
+        // 兜底续接提示词已禁用，且 HANDOFF.md 不合规：没有任何可续接内容。
+        // 在动原会话之前直接失败，绝不先停掉用户正在跑的对话。
+        throw new Error("断点恢复时未找到合规的 HANDOFF.md，已禁用插件兜底续接提示词，未自动新建会话（未打断原会话、未发送任何指令）");
       }
     } else if (request.nudgeFirst !== false) {
+      // 催写前置检查（只读）：确认桌面窗口/输入框可用且没有被用户草稿占用，再决定是否停止原会话。
+      // 草稿占用等发不出去的情况必须在这里失败退出，绝不先停掉用户的对话。
+      stage = "preflight";
+      throwIfCanceled();
+      let preflight = null;
+      try { preflight = await preflightViaUi(request.oldThreadId); }
+      catch (e) { preflight = { ok: false, code: "preflight-exception", reason: cleanError(e) }; }
+      if (!preflight?.ok) {
+        const hint = preflight?.code === "draft-occupied" ? "；清空原会话输入框草稿后可点「允许重试」" : "";
+        throw new Error(`催写前检查未通过（${preflight?.code || "preflight-failed"}），未打断原会话、未发送任何指令，也未创建新会话${preflight?.reason ? "：" + preflight.reason : ""}${hint}`);
+      }
+      await stopOriginalOrThrow();
+
       stage = "nudge";
       throwIfCanceled();
       writeStatus("starting", { stage: "nudge-sending", originalStopped: true });
@@ -665,12 +685,10 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
         writeStatus("starting", { stage: "handoff-fallback", handoffMode: "fallback", contextFile, nudgeError: lastReason, originalStopped: true });
       }
     } else {
-      // 显式关闭催写（仅限手动/配置指定）：第零阶段已确认原会话停止，直接使用最新本地记录续接
-      usedFallback = true;
-      const fallback = prepareLocalFallback(request, "已确认原会话停止，按配置直接以本地最新记录续接");
-      contextFile = fallback.contextFile;
-      resumePrompt = fallback.prompt;
-      writeStatus("starting", { stage: "local-fallback", handoffMode: "fallback", contextFile, originalStopped: true });
+      // 显式关闭催写（仅限手动/配置指定）或累计催写达到上限：
+      // 兜底续接提示词已禁用，没有任何可发送/可续接的内容 —— 绝不先停止原会话，直接明确失败。
+      stage = "preflight";
+      throw new Error("已禁用插件兜底续接提示词，未自动新建会话（本次未启用催写，未打断原会话、未发送任何指令；请手动处理该会话）");
     }
 
     // 第二阶段：此时原会话已停、交接上下文已就绪，才启动临时 app-server 创建新会话。
@@ -748,7 +766,8 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
       ok: true,
       oldThreadId: request.oldThreadId, threadId: newThreadId,
       turnId: resumeTurnId, status: finalStatus, turnStatus,
-      handoffMode: currentHandoffMode(), originalStopped: true, ...(nudgeFailureNote ? { nudgeError: nudgeFailureNote } : {})
+      handoffMode: currentHandoffMode(), originalStopped: true, nudgeSent: nudgeSent === true,
+      ...(nudgeFailureNote ? { nudgeError: nudgeFailureNote } : {})
     };
   } catch (error) {
     const canceled = error?.code === "AUTO_HANDOFF_CANCELED" || (!newThreadId && isHandoffCancelRequested(request));
@@ -1020,12 +1039,14 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
   let orcaRequestId = "";
   let stage = "init";
   let usedFallback = false;
+  let nudgeSent = false;
   let contextFile = "";
   let resumePrompt = request.prompt;
   const writeStatus = (status, extra = {}) => {
     atomicWriteJson(request.statusFile, {
       status, stage, backend: "orca", oldThreadId: request.oldThreadId,
       orcaSessionId: request.orcaSessionId, orcaModality: request.modality, orcaRequestId,
+      nudgeSent: nudgeSent === true,
       threadCreated: Boolean(newSessionId), threadId: newSessionId || "",
       at: now(), ...extra
     });
@@ -1067,39 +1088,25 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
     const baseline = inspectHandoffFile(handoffFile);
 
     if (request.nudgeFirst === false && !request.resumeFromExistingHandoff) {
-      // 仅显式关闭催写时：直接打断原会话并用本地最新会话记录续接。
-      stage = "interrupt";
-      try {
-        const show = await runCli(request.orcaPath, ["agent", "show", request.orcaSessionId, "--json"], { timeoutMs: 15_000 });
-        const places = Array.isArray(show.json?.result?.places) ? show.json.result.places : [];
-        const terminalPlace = places.find(item => item && item.kind === "terminal");
-        const terminalHandle = String(terminalPlace?.terminalHandle || "").trim();
-        if (request.modality === "terminal" && /^term_[A-Za-z0-9-]+$/i.test(terminalHandle)) {
-          for (let attempt = 0; attempt < 2; attempt += 1) {
-            await runCli(request.orcaPath, [
-              "terminal", "send", "--terminal", terminalHandle, "--interrupt", "--json"
-            ], { timeoutMs: 15_000 }).catch(() => null);
-            await new Promise(resolve => setTimeout(resolve, attempt === 0 ? 1200 : 0));
-            const afterShow = await runCli(request.orcaPath, ["agent", "show", request.orcaSessionId, "--json"], { timeoutMs: 15_000 }).catch(() => null);
-            const afterPlaces = Array.isArray(afterShow?.json?.result?.places) ? afterShow.json.result.places : [];
-            const afterPlace = afterPlaces.find(item => item && item.kind === "terminal");
-            if (!/^(?:working|running|busy|starting)$/i.test(String(afterPlace?.state || ""))) break;
-          }
-        }
-      } catch { /* 原会话可能已关闭或报错退出，继续走本地兜底 */ }
-      useLocalFallback("会话达到交接红线，已直接打断原会话并使用本地最新记录续接");
+      // 显式关闭催写：兜底续接提示词已禁用，没有任何可继续的内容。
+      // 绝不先发 --interrupt 打断用户正在跑的原会话，直接明确失败。
+      stage = "preflight";
+      throw new Error("已禁用插件兜底续接提示词，未自动新建会话（本次未启用催写，未打断原会话、未发送任何指令；请手动处理该会话）");
     } else if (request.resumeFromExistingHandoff) {
-      // 断点恢复：复用原会话已写好的 HANDOFF.md 新建续接；若原终端仍在跑，必须先打断，不能放任它继续写。
-      await ensureOriginalTerminalStopped();
+      // 断点恢复：必须先纯读校验 HANDOFF.md 合规，才允许停止原会话；不合规则不打断、不发指令直接失败。
       stage = "validate";
       const existing = inspectHandoffFile(handoffFile);
       const check = existing.readable ? validateHandoffText(existing.text) : { ok: false };
       if (check.ok) {
+        // 若原终端仍在跑，必须先打断，不能放任它继续写。
+        await ensureOriginalTerminalStopped();
+        stage = "validate";
         writeStatus("handoff-validated", { handoffMode: "nudged", handoffHash: existing.hash });
       } else if (check.reason === "sensitive-credentials") {
         throw new Error("已有 HANDOFF.md 疑似含敏感凭据");
       } else {
-        useLocalFallback("断点恢复时 HANDOFF.md 不完整，改用本地最新记录续接");
+        // 兜底续接提示词已禁用：未找到合规 HANDOFF.md 时不能先打断原会话再报错。
+        throw new Error("断点恢复时未找到合规的 HANDOFF.md，已禁用插件兜底续接提示词，未自动新建会话（未打断原会话、未发送任何指令）");
       }
     } else {
       try {
@@ -1148,6 +1155,7 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
           if (sendError) {
             throw new Error(`向 Orca 终端代理发送催写未确认完成：${sendError}`);
           }
+          nudgeSent = true;
           writeStatus("nudge-started", { orcaTerminalHandle: terminalHandle });
           await waitForOrcaTerminalTurn(
             runCli, request.orcaPath, request.orcaSessionId, terminalHandle,
@@ -1168,6 +1176,7 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
           if (sendError) throw new Error(`向 Orca 原会话发送催写失败：${sendError}`);
           orcaRequestId = findFirstString(send.json, ["requestId", "request_id"]) || "";
           if (!orcaRequestId) throw new Error("Orca 未返回发送请求 ID");
+          nudgeSent = true;
           writeStatus("nudge-started", { orcaRequestId });
           await waitForOrcaTurn(runCli, request.orcaPath, orcaRequestId, Date.now() + nudgeMaxTurnMs, () => isHandoffCancelRequested(request));
         }
@@ -1188,13 +1197,18 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
         writeStatus("handoff-validated", { handoffHash: after.hash });
       } catch (nudgeError) {
         if (nudgeError?.code === "AUTO_HANDOFF_CANCELED" || isHandoffCancelRequested(request)) {
-          await ensureOriginalTerminalStopped();
+          if (nudgeSent) await ensureOriginalTerminalStopped();
           throw nudgeError;
         }
         if (/敏感凭据/.test(String(nudgeError?.message || ""))) throw nudgeError;
-        // 催写超时/失败改走本地兜底前，必须先尽力打断仍在运行的原终端，绝不让原会话继续烧请求或新旧并发。
-        await ensureOriginalTerminalStopped();
-        useLocalFallback(`催写未完成（${cleanError(nudgeError)}），已打断原会话并改用本地最新记录续接`);
+        if (nudgeSent) {
+          // 催写已真实发进原会话，超时/未写好 HANDOFF：不能放任原终端继续烧请求，再如实失败。
+          await ensureOriginalTerminalStopped();
+          throw new Error(`催写已发进原会话但未完成交接（${cleanError(nudgeError)}），已禁用插件兜底续接提示词，未自动新建会话`);
+        }
+        // 催写本身没有发出去：绝不能先打断原会话再报错（避免“停了却什么都没发”）。
+        if (/已禁用插件兜底续接提示词/.test(String(nudgeError?.message || ""))) throw nudgeError;
+        throw new Error(`催写未能发送（${cleanError(nudgeError)}），已禁用插件兜底续接提示词，未自动新建会话（未打断原会话、未发送任何指令）`);
       }
     }
 
@@ -1235,18 +1249,21 @@ export async function runOrcaHandoff(rawRequest, dependencies = {}) {
     });
     return {
       ok: true, backend: "orca", oldThreadId: request.oldThreadId,
-      threadId: newSessionId, turnId: "", status: "started", handoffMode: usedFallback ? "fallback" : "nudged"
+      threadId: newSessionId, turnId: "", status: "started", handoffMode: usedFallback ? "fallback" : "nudged",
+      nudgeSent: nudgeSent === true
     };
   } catch (error) {
     const canceled = error?.code === "AUTO_HANDOFF_CANCELED" || (!newSessionId && isHandoffCancelRequested(request));
-    if (canceled) await ensureOriginalTerminalStopped();
+    // 只有确实发过催写（或已通过 HANDOFF 校验进入续接阶段）才需要确保原终端停止；否则不打断原会话。
+    if (canceled && (nudgeSent || request.resumeFromExistingHandoff)) await ensureOriginalTerminalStopped();
     writeStatus(canceled ? "canceled" : (newSessionId ? "uncertain" : "failed"), {
       error: canceled ? "用户已终止交接" : cleanError(error), ...(newSessionId ? { threadId: newSessionId } : {}),
       ...(canceled ? { canceled: true } : {})
     });
     return {
       ok: false, backend: "orca", oldThreadId: request.oldThreadId, threadId: newSessionId,
-      turnId: "", uncertain: Boolean(newSessionId), canceled, error: canceled ? "用户已终止交接" : cleanError(error)
+      turnId: "", uncertain: Boolean(newSessionId), canceled, error: canceled ? "用户已终止交接" : cleanError(error),
+      nudgeSent: nudgeSent === true
     };
   }
 }
