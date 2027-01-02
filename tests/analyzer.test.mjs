@@ -10,8 +10,14 @@ import {
   buildDashboardViewModel,
   normalizeOptions,
   sanitizeWindowTitle,
-  isHandoffContinuationPrompt
+  isHandoffContinuationPrompt,
+  isTaskUserPrompt,
+  stripCodexSyntheticEnvelopes,
+  extractQuestionReplyText
 } from "../src/analyzer.mjs";
+import { extractRolloutIdentity } from "../src/reconcile.mjs";
+import vm from "node:vm";
+import fs from "node:fs";
 import {
   HANDOFF_WRITE_PROMPT,
   HANDOFF_RESUME_PROMPT,
@@ -537,4 +543,51 @@ test("防废卷提醒与标题脱敏：未满 15 轮闲置超 15 分钟自动标
   assert.equal(vm.summary.rescueCount, 1);
   assert.equal(vm.activeSessions[0].status.needsFollowUp, true);
   assert.equal(vm.activeSessions[0].status.level, "rescue");
+});
+
+test("桌面端 ask-user 回答包装只显示 answer 正文；脏标点标题与裸 JSON 不再冒充任务名", () => {
+  const wrapper = "<send_user_message_question_reply>\n" + JSON.stringify([
+    { questionItemId: "[\"request_user_input_async\",\"call_x\",0]", question: "是否一并特批？", answer: "一并允许，只修这两处并重新验收" }
+  ]) + "\n</send_user_message_question_reply>\n";
+  assert.equal(extractQuestionReplyText(JSON.stringify([
+    { questionItemId: "[\"request_user_input_async\",\"call_x\",0]", question: "是否一并特批？", answer: "一并允许，只修这两处并重新验收" }
+  ])), "一并允许，只修这两处并重新验收");
+  assert.equal(stripCodexSyntheticEnvelopes(wrapper), "一并允许，只修这两处并重新验收");
+  assert.equal(isTaskUserPrompt(stripCodexSyntheticEnvelopes(wrapper)), true, "用户回答提问仍是真实人类指令");
+
+  const identity = extractRolloutIdentity([
+    { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "：`阅读 HANDOFF.md 继续执行`  \n" }] } },
+    { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: wrapper }] } }
+  ]);
+  assert.equal(identity.lastUserPrompt, "一并允许，只修这两处并重新验收");
+  assert.doesNotMatch(identity.lastUserPrompt, /send_user_message_question_reply/, "最近指令里不得残留原始包装标签");
+  assert.equal(identity.originPrompt, "一并允许，只修这两处并重新验收", "续接模板句不应挤占真实任务摘要");
+
+  assert.equal(isHandoffContinuationPrompt("：`阅读 HANDOFF.md 继续执行`  "), true);
+  assert.equal(isTaskUserPrompt("：`阅读 HANDOFF.md 继续执行`  "), false);
+  assert.equal(sanitizeWindowTitle("：`阅读 HANDOFF.md 继续执行`  "), "阅读 HANDOFF.md 继续执行");
+  assert.equal(isTaskUserPrompt("[{\"answer\":\"ok\"}]"), false, "裸 JSON 不是可读指令");
+  assert.equal(isTaskUserPrompt("<send_user_message_question_reply>[{\"answer\":\"ok\"}]</send_user_message_question_reply>"), false, "无中文回答的裸包装不算任务名");
+});
+
+test("候选卡片标题：优先取有区分度的来源，不把提到 HANDOFF.md 的任务名藏成‘未命名会话’", () => {
+  const sandboxWindow = { window: {} };
+  vm.runInNewContext(fs.readFileSync(new URL("../ui/shared-ui.js", import.meta.url), "utf8"), sandboxWindow);
+  const resolve = sandboxWindow.window.PirtenSharedUI.resolveHandoffCandidateTitle;
+  // 续聊里带任务目标的指令（句中有“请先阅读…HANDOFF.md”）仍是有效标题
+  const resumeWithGoal = resolve({
+    lastUserPrompt: "继续处理「Noval」项目：优先响应我最后提出的要求——请先阅读项目根目录的 HANDOFF.md，核对当前代码与进度后继续",
+    sessionTitle: "继续处理「Noval」项目：优先响应我最后提出的要求——继续…",
+    lastProgress: "已按要求覆盖写入项目根目录 HANDOFF.md"
+  }, "");
+  assert.notEqual(resumeWithGoal.displayTitle, "未命名会话");
+  assert.match(resumeWithGoal.displayTitle, /^继续处理「Noval」项目/);
+  // 最近指令是 ask-user 回答（上游已提取为纯 answer 文本）时直接显示该回答
+  assert.equal(resolve({ lastUserPrompt: "一并允许，只修这两处并重新验收", sessionTitle: "阅读 HANDOFF.md 继续执行" }, "").displayTitle, "一并允许，只修这两处并重新验收");
+  // 整句只是 HANDOFF 续接模板句时跳过，回退到会话标题 / 最后进展
+  const fallback = resolve({ lastUserPrompt: "请先阅读项目根目录的 HANDOFF.md，核对当前代码与进度后，直接从「下一步」继续完成剩余任务", sessionTitle: "阅读 HANDOFF.md 继续执行", lastProgress: "已按要求覆盖写入项目根目录 HANDOFF.md，当前停在第134章" }, "");
+  assert.match(fallback.displayTitle, /^已按要求覆盖写入项目根目录/);
+  // 全空才显示未命名会话；备注名始终最优先
+  assert.equal(resolve({ lastUserPrompt: "", sessionTitle: "", lastProgress: "" }, "").displayTitle, "未命名会话");
+  assert.equal(resolve({ lastUserPrompt: "继续处理项目", sessionTitle: "标题" }, "登录修复").displayTitle, "登录修复");
 });

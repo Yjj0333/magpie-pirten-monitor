@@ -170,8 +170,17 @@ function sanitizePirtenBody(body, mode = "redacted") {
       quote = "`";
       value = value.slice(1, -1);
     }
+    // Markdown inline code such as `pass=true`: the closing backtick is consumed by the generic assignment regex.
+    let suffix = "";
+    if (!quote && value && value.endsWith("`")) {
+      const trimmed = value.replace(/`+$/, "");
+      if (trimmed) {
+        suffix = value.slice(trimmed.length);
+        value = trimmed;
+      }
+    }
     if (shouldPreserveValue(value)) return match;
-    return prefix + quote + maskOrPreserve(value, kind) + quote;
+    return prefix + quote + maskOrPreserve(value, kind) + quote + suffix;
   }
   function parseCsvLine(line) {
     const cells = [];

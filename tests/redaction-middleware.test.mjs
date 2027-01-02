@@ -32,6 +32,10 @@ test("仅对 pirten 发前脱敏：清理凭据并保持原始请求不变", () 
 test("布尔与空值标记不当作密码，真实密码仍然脱敏", () => {
   assert.equal(previewPirtenRedaction({ input: "预检 pass=false，隔离目录整组 audit-upload 未通过。" }).total, 0);
   assert.equal(previewPirtenRedaction({ input: "password=false\npassword: null\npin=true" }).total, 0);
+  assert.equal(previewPirtenRedaction({ input: "- 第129至134章最终预检均为 `pass=true`、`warnings=[]`。" }).total, 0);
+  const inlineReal = previewPirtenRedaction({ input: "`password=real-secret-value`" });
+  assert.equal(inlineReal.total, 1);
+  assert.equal(inlineReal.counts.PASSWORD, 1);
   const real = previewPirtenRedaction({ input: "password=real-secret-value\n预检 pass=false，说明。" });
   assert.equal(real.total, 1);
   assert.equal(real.counts.PASSWORD, 1);

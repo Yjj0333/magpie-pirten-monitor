@@ -598,9 +598,34 @@ const SYNTHETIC_XML_BLOCKS = [
   /<turn_aborted\b[\s\S]*?<\/turn_aborted>/gi
 ];
 
+// 桌面端 ask-user 工具把用户的回答包在 <send_user_message_question_reply> 里（正文是 JSON 数组）。
+// 这是真实人类输入（必须计入用户轮次），但展示成标题/最近指令时只应取其中的 answer 文本，不能把整段 XML/JSON 糊到卡片上。
+const QUESTION_REPLY_BLOCK = /<send_user_message_question_reply\b[^>]*>([\s\S]*?)<\/send_user_message_question_reply>/gi;
+
+export function extractQuestionReplyText(inner = "") {
+  const raw = String(inner || "").trim();
+  if (!raw) return "";
+  try {
+    const parsed = JSON.parse(raw);
+    const list = Array.isArray(parsed) ? parsed : [parsed];
+    const answers = [];
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const answer = typeof item.answer === "string" ? item.answer.trim() : "";
+      if (answer) answers.push(answer);
+    }
+    if (answers.length) return answers.join("；");
+  } catch { /* 非 JSON 时退回去掉标签的原文 */ }
+  return raw;
+}
+
 export function stripCodexSyntheticEnvelopes(text = "") {
   if (typeof text !== "string" || !text) return "";
   let cleaned = text;
+  cleaned = cleaned.replace(QUESTION_REPLY_BLOCK, (_, inner) => {
+    const reply = extractQuestionReplyText(inner);
+    return reply ? ` ${reply} ` : " ";
+  });
   for (const pattern of SYNTHETIC_XML_BLOCKS) {
     cleaned = cleaned.replace(pattern, " ");
   }
@@ -871,9 +896,16 @@ export function sanitizeWindowTitle(rawPrompt = "", maxChars = 30) {
   if (typeof rawPrompt !== "string" || !rawPrompt.trim()) {
     return "未命名会话";
   }
-  let text = rawPrompt
-    .trim()
-    .replace(/^(?:\*\*|\*|__|`|#+\s*)+/, "")
+  let text = rawPrompt.trim().replace(/(?:\*\*|\*|__|`)+$/, "");
+  // 标题开头的 Markdown 强调符、反引号、全角冒号/引号等排版残留反复剥离，避免出现 "：`阅读 …`" 这类脏标题
+  for (let i = 0; i < 3; i++) {
+    const before = text;
+    text = text
+      .replace(/^(?:\*\*|\*|__|`|#+\s*)+/, "")
+      .replace(/^[\s:：,，。、;；·|]+/, "");
+    if (text === before) break;
+  }
+  text = text
     .replace(/(?:\*\*|\*|__|`)+$/, "")
     // 抹除 PEM 块
     .replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/g, "[私钥已脱敏]")
@@ -904,7 +936,7 @@ export function sanitizeWindowTitle(rawPrompt = "", maxChars = 30) {
 export function isHandoffContinuationPrompt(prompt = "") {
   if (typeof prompt !== "string" || !prompt.trim()) return false;
   const cleaned = typeof stripCodexSyntheticEnvelopes === "function" ? stripCodexSyntheticEnvelopes(prompt) : prompt;
-  const trimmed = String(cleaned || prompt).trim().replace(/^[*_`#\s]+/, "");
+  const trimmed = String(cleaned || prompt).trim().replace(/^[\s:：,，。、;；·|*_`#]+/, "");
   return (
     /^(?:请)?(?:先)?(?:完整)?(?:阅读|读一下|读取|查看|参考)[^\n。]{0,24}?HANDOFF\.md/i.test(trimmed) ||
     /^read\s+(?:the\s+)?`?HANDOFF\.md`?\b/i.test(trimmed) ||
@@ -923,6 +955,8 @@ export function isTaskUserPrompt(prompt = "") {
   if (isHandoffContinuationPrompt(trimmed)) return false;
   if (/^当前会话已达到建议交接条件/.test(trimmed) && trimmed.includes("HANDOFF.md")) return false;
   if (/^\/compact(?:\s|$)/i.test(trimmed)) return false;
+  // 裸 JSON / XML 包装残片不是可读的人话指令，不拿来做卡片标题或最近指令
+  if (/^[[{][\s\S]*[\]}]$/.test(trimmed)) return false;
   if (/^<[^>]+>[\s\S]*<\/[^>]+>$/.test(trimmed) && !/[一-龥]/.test(trimmed)) return false;
   return trimmed.length >= 2;
 }

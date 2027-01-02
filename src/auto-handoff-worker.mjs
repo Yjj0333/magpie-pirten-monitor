@@ -309,6 +309,28 @@ export function buildContinuationThreadName(oldThreadId, project, now = new Date
   return `续接·${proj}·${hm}·接${tail}`.slice(0, 60);
 }
 
+/**
+ * 从原会话标题里提炼续接会话名：剥掉 Markdown/前导标点后再判断是否只是 HANDOFF 续接模板句，
+ * 模板标题（如 "`阅读 HANDOFF.md 继续执行`"、"：`阅读 HANDOFF.md 继续执行`"）返回空串，交给 buildContinuationThreadName。
+ */
+export function continuationThreadNameFromTitle(sessionTitle = "") {
+  let cleaned = String(sessionTitle || "").trim();
+  for (let i = 0; i < 3; i++) {
+    const before = cleaned;
+    cleaned = cleaned
+      .replace(/^(?:\*\*|\*|__|`|#+\s*)+/, "")
+      .replace(/^[\s:：,，。、;；·|]+/, "")
+      .replace(/(?:\*\*|\*|__|`)+$/, "")
+      .trim();
+    if (cleaned === before) break;
+  }
+  if (!cleaned || cleaned === "未命名会话") return "";
+  if (/^(?:请)?(?:先)?(?:完整)?(?:阅读|读一下|读取|查看|参考)[^\n。]{0,24}?HANDOFF\.md/i.test(cleaned)) return "";
+  if (/^当前会话已达到建议交接条件/.test(cleaned)) return "";
+  if (/^请立即接手原会话未完成的任务/.test(cleaned)) return "";
+  return cleaned.slice(0, 30);
+}
+
 async function matchingProjectId(client, project, oldThreadId, dependencies = {}) {
   if (!project) return "";
   // 优先继承原会话自身的 projectId（若有）：保证桌面侧边栏项目归属与原会话一致
@@ -590,8 +612,7 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
     const finalStatus = turnStatus === "completed" ? "completed" : "turn-ended";
     if (!dependencies.spawnImpl && newThreadId) {
       try {
-        const customTitle = request.sessionTitle && !/^(阅读|请先阅读)/.test(request.sessionTitle.trim())
-          ? request.sessionTitle.trim().slice(0, 30) : "";
+        const customTitle = continuationThreadNameFromTitle(request.sessionTitle);
         const name = customTitle || buildContinuationThreadName(request.oldThreadId, request.project);
         await client.request("thread/name/set", { threadId: newThreadId, name }, 5000).catch(() => null);
       } catch { /* 命名失败不影响交接 */ }

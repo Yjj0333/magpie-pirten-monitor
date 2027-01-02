@@ -56,11 +56,24 @@ export function normalizeAutoHandoffBackends(raw = {}) {
   return [normalizeAutoHandoffBackend(raw.autoHandoffBackend)];
 }
 
+/** 桌面端 App 自己打开的会话（含它续聊时写入的新 turn_context）。 */
+export function isDesktopAppSession(profile) {
+  const origin = String(profile?.originator || "");
+  const sourceKind = String(profile?.source || "");
+  return origin === "codex_work_desktop" || origin === "Codex Desktop" ||
+    (sourceKind === "vscode" && origin !== "codex-tui");
+}
+
 export function selectAutoHandoffBackend(profile, configured = "desktop") {
   const backend = normalizeAutoHandoffBackend(configured);
   if (backend === "orca") return "orca";
-  // app-server 后台没有人工审批入口；保持原权限不变，需要交互时回退可见终端。
-  return backend === "desktop" && profile?.approval === "never" ? "desktop" : "terminal";
+  if (backend !== "desktop") return "terminal";
+  // v0.1.19 起桌面接口通过桌面 App 原生输入框（UIA）向原会话催写，审批由桌面 App 自己的弹窗处理；
+  // 桌面端会话在 App 里续聊后会被记成 on-request + workspace-write，不能再拿 approval=never 把它挡掉。
+  // 非桌面端会话不在桌面 App 里，仍需 never 才可被后台驱动，否则回退可见终端。
+  if (profile?.approval === "never") return "desktop";
+  if (profile?.approval === "on-request" && isDesktopAppSession(profile)) return "desktop";
+  return "terminal";
 }
 
 export function normalizeAutoHandoffProjects(value) {
@@ -447,7 +460,8 @@ export function buildCodexDesktopHandoffCommand(candidate, dependencies = {}) {
   if (!project || !codexPath || !workerPath || !rootDir) throw new Error("desktop-api-missing");
   const profileError = validateProfile(candidate.profile);
   if (profileError) throw new Error(profileError);
-  if (candidate.profile.approval !== "never") throw new Error("interactive-approval-requires-terminal");
+  // 原会话的审批策略不限制桌面接口：催写走桌面 App 原生输入框，on-request 由 App 自己弹窗确认。
+  // 但新会话由临时 app-server 无头创建、没有任何审批入口，必须固定以 approval=never 创建。
   const oldThreadId = String(candidate.clientSessionId || candidate.sessionId || "").trim();
   if (!UUID_RE.test(oldThreadId)) throw new Error("原会话 ID 无效，无法发送催写指令");
   const model = String(candidate.profile.model || `${candidate.provider}/${candidate.model || "gpt-6.3-astra"}`).trim();
@@ -465,7 +479,7 @@ export function buildCodexDesktopHandoffCommand(candidate, dependencies = {}) {
     model,
     modelProvider: "magpie",
     sandbox: candidate.profile.sandbox,
-    approval: candidate.profile.approval,
+    approval: "never",
     effort,
     nudgePrompt: HANDOFF_WRITE_MESSAGE,
     prompt: HANDOFF_RESUME_MESSAGE,
@@ -1006,24 +1020,22 @@ export function createAutoHandoffManager(config = {}) {
   }
 
   // 多选启动方式时按会话实际归属分配后端：在 Orca 中打开的会话归 Orca；
-  // 不在 Orca 的桌面端会话归 Codex 桌面接口（需 approval=never）；其余已勾选终端兜底归 Windows Terminal。
+  // 不在 Orca 的桌面端会话归 Codex 桌面接口（催写走桌面 App 原生 UI，任审批策略均可）；
+  // 其余已勾选终端兜底归 Windows Terminal。
   function resolveBackendForMultiSelect(match, candidate, deps, selectedBackends) {
     const threadId = candidate.clientSessionId || candidate.sessionId || "";
     const origin = String(match.profile?.originator || "");
-    const sourceKind = String(match.profile?.source || "");
     // 桌面端 App 会话（originator 为 codex_work_desktop 等，或 source=vscode 且非 CLI）：
-    // 勾选了桌面接口且权限满足时优先归桌面接口，不被 Orca 映射库里的历史/残留记录抢走。
-    const isDesktopOrigin = origin === "codex_work_desktop" || origin === "Codex Desktop" ||
-      (sourceKind === "vscode" && origin !== "codex-tui");
+    // 勾选了桌面接口时优先归桌面接口，不被 Orca 映射库里的历史/残留记录抢走。
+    // 桌面端会话在 App 里续聊后审批策略会变成 on-request，由桌面 App 自己的审批弹窗处理，不再要求 never。
+    const isDesktopOrigin = isDesktopAppSession(match.profile);
     if (isDesktopOrigin && selectedBackends.includes("desktop")) {
-      if (deps.codexPath && match.profile?.approval === "never") {
+      if (deps.codexPath) {
         return { backend: "desktop", orcaSessionId: "", orcaModality: "" };
       }
       return {
         backend: "desktop", orcaSessionId: "", orcaModality: "",
-        unassignedReason: deps.codexPath
-          ? `这是桌面端会话，但当前审批策略为 ${match.profile?.approval || "未知"}（桌面接口需要 never），请调整权限后重试`
-          : "这是桌面端会话，但未找到 Codex 可执行文件（codex.exe）"
+        unassignedReason: "这是桌面端会话，但未找到 Codex 可执行文件（codex.exe）"
       };
     }
     if (selectedBackends.includes("orca")) {
@@ -1044,11 +1056,8 @@ export function createAutoHandoffManager(config = {}) {
       return { backend: "terminal", orcaSessionId: "", orcaModality: "" };
     }
     // 已勾选后端均无法安全承接该会话：保留一个最有针对性的候选，交由下方给出明确原因而不是硬塞执行。
-    if (selectedBackends.includes("desktop") && (origin === "codex_work_desktop" || origin === "Codex Desktop")) {
-      return { backend: "desktop", orcaSessionId: "", orcaModality: "", unassignedReason: deps.codexPath ? `当前会话审批策略为 ${match.profile?.approval || "未知"}，桌面后台接口需要 never 且不支持人工确认` : "未找到 Codex 可执行文件（codex.exe）" };
-    }
     if (selectedBackends.includes("desktop") && match.profile?.approval !== "never") {
-      return { backend: "desktop", orcaSessionId: "", orcaModality: "", unassignedReason: `该会话不在已勾选的 Orca 中，且审批策略为 ${match.profile?.approval || "未知"}（桌面后台接口仅支持 never），也未勾选 Windows Terminal 兜底` };
+      return { backend: "desktop", orcaSessionId: "", orcaModality: "", unassignedReason: `该会话不是桌面端 App 会话（无法在桌面端打开催写），且审批策略为 ${match.profile?.approval || "未知"}，桌面后台接口无法代为确认人工审批，也未勾选 Windows Terminal 兜底` };
     }
     return { backend: selectedBackends[0], orcaSessionId: "", orcaModality: "", unassignedReason: "未匹配到可安全交接的已勾选启动方式（例如该会话不在 Orca 中打开）" };
   }

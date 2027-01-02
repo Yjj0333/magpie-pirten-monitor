@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { runDesktopHandoff, runOrcaHandoff, normalizeOrcaHandoffRequest, normalizeDesktopHandoffRequest, openCodexDesktopThread } from "../src/auto-handoff-worker.mjs";
+import { runDesktopHandoff, runOrcaHandoff, normalizeOrcaHandoffRequest, normalizeDesktopHandoffRequest, openCodexDesktopThread, continuationThreadNameFromTitle, buildContinuationThreadName } from "../src/auto-handoff-worker.mjs";
 import { HANDOFF_WRITE_MESSAGE, HANDOFF_RESUME_MESSAGE } from "../src/auto-handoff.mjs";
 
 const OLD_THREAD_ID = "11111111-1111-4111-8111-111111111111";
@@ -725,4 +725,15 @@ test("Orca 套娃防护：剔除上一代交接 prompt、优先响应用户最�
   assert.ok(contextText.includes("修复剩余两个 P0 问题并补齐回归测试"), "最初真实人类任务不被上一代交接 prompt 覆盖");
   assert.ok(!contextText.includes("HANDOFF-FALLBACK-prev.md"), "上一代交接 prompt 被从用户指令列表中剔除");
   assert.ok(contextText.includes("用户最新一条真实指令") && contextText.includes("$plan:plan"), "上下文摘要单列最新真实指令");
+});
+
+test("续接会话命名：只把真正有区分度的原会话标题带过去，脏标点的 HANDOFF 模板句走兜底名字", () => {
+  assert.equal(continuationThreadNameFromTitle("登录页重写与回调修复"), "登录页重写与回调修复");
+  assert.equal(continuationThreadNameFromTitle("：`阅读 HANDOFF.md 继续执行`  "), "");
+  assert.equal(continuationThreadNameFromTitle("阅读 HANDOFF.md 继续执行"), "");
+  assert.equal(continuationThreadNameFromTitle("未命名会话"), "");
+  assert.equal(continuationThreadNameFromTitle("当前会话已达到建议交接条件（70 轮 / 70 次调用预警线或 220K tokens 上下文阈值，满足任一即可）"), "");
+  assert.equal(continuationThreadNameFromTitle(""), "");
+  const fallback = buildContinuationThreadName(OLD_THREAD_ID, "F:\\Noval\\");
+  assert.match(fallback, /^续接·Noval·\d{2}:\d{2}·接1111$/);
 });

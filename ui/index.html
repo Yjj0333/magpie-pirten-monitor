@@ -92,7 +92,7 @@
               <label class="redact-provider-item"><input type="checkbox" data-handoff-backend="terminal" /><span>Windows Terminal 新标签页（兜底，不自动催写）</span></label>
             </div>
             <input type="hidden" id="optAutoHandoffBackend" value="desktop" />
-            <span class="session-meta">多选时按会话实际来源分配：在 Orca 里打开的会话走 Orca；不在 Orca 的桌面端会话（审批策略为 never）走 Codex 桌面接口；其余已勾选的独立终端会话走 Windows Terminal。至少勾选 1 项，改动自动保存。</span>
+            <span class="session-meta">多选时按会话实际来源分配：在 Orca 里打开的会话走 Orca；不在 Orca 的桌面端会话（含 on-request 审批，催写经桌面 App 原生输入框并由 App 自己确认）走 Codex 桌面接口；其余已勾选的独立终端会话走 Windows Terminal。至少勾选 1 项，改动自动保存。</span>
           </div>
           <label class="field-group">
             <span class="field-label">Codex 路径（可留空，自动识别 PATH、桌面版及 .codex 副本）</span>

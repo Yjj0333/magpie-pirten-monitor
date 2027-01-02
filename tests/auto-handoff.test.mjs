@@ -501,7 +501,7 @@ test("命令构建拒绝缺失权限上下文，且参数不经过 shell", t => 
     { codexPath: f.codexPath, wtPath: f.wtPath }), /unsupported-profile/);
 });
 
-test("桌面接口为默认后端，完整继承权限；交互审批自动回退终端", t => {
+test("桌面接口为默认后端，完整继承权限；非桌面端会话的交互审批回退终端，新建会话固定 approval=never", t => {
   const f = fixture(t);
   const base = { id: "candidate-1", project: f.project, provider: "pirten", model: "gpt-6.3-astra", clientSessionId: SESSION_ID, profile: {
     model: "pirten/gpt-6.3-astra", cwd: f.project, sandbox: "danger-full-access", approval: "never", effort: "ultra"
@@ -517,12 +517,42 @@ test("桌面接口为默认后端，完整继承权限；交互审批自动回�
   assert.equal(desktop.prompt, HANDOFF_RESUME_MESSAGE);
   assert.equal(desktop.args, undefined, "提示词不进入命令行");
   assert.equal(normalizeAutoHandoffBackend("invalid"), "desktop");
+  // 非桌面端会话（没有桌面 App 来源）需要人工审批时，单选桌面后端仍回退可见终端，不在后台硬驱动。
   const interactive = { ...base, profile: { ...base.profile, approval: "on-request" } };
   const fallback = buildAutoHandoffCommand(interactive, deps);
   assert.equal(fallback.backend, "terminal");
   assert.equal(fallback.executable, f.wtPath);
   assert.ok(fallback.args.includes("on-request"));
-  assert.throws(() => buildCodexDesktopHandoffCommand(interactive, deps), /interactive-approval-requires-terminal/);
+  // 桌面接口构建器不再拒绝 on-request：原会话走桌面 App 原生 UI 催写，但新会话由无头 app-server 创建，必须强制 never。
+  const forcedNever = buildCodexDesktopHandoffCommand(interactive, deps);
+  assert.equal(forcedNever.backend, "desktop");
+  assert.equal(forcedNever.approval, "never");
+  assert.equal(forcedNever.sandbox, "danger-full-access");
+});
+
+test("桌面端会话在 App 里续聊后变成 on-request 仍可走桌面接口自动交接（新会话固定 never）", async t => {
+  const f = fixture(t);
+  const day = path.join(f.codexHome, "sessions", "2027", "01", "01");
+  fs.writeFileSync(path.join(day, `rollout-test-${SESSION_ID}.jsonl`), [
+    JSON.stringify({ type: "session_meta", payload: { id: SESSION_ID, cwd: f.project, originator: "codex_work_desktop", source: "vscode" } }),
+    JSON.stringify({ type: "turn_context", payload: { cwd: f.project, model: "pirten/gpt-6.3-astra", sandbox_policy: { type: "workspace-write" }, approval_policy: "on-request", effort: "high" } })
+  ].join("\n"));
+  const calls = [];
+  const manager = managerFor(f, calls);
+  t.after(() => manager.dispose());
+  manager.configure(normalizeOptions({
+    ...f.options, autoHandoffMode: "auto", autoHandoffBackend: "desktop"
+  }), f.state);
+  await manager.drain();
+  const candidate = manager.getView().projects[0].candidate;
+  assert.equal(candidate.status, "launched", candidate.reason);
+  assert.equal(candidate.backend, "desktop");
+  assert.equal(calls.length, 1, "on-request 桌面端会话不应再被 blocked");
+  assert.equal(calls[0].backend, "desktop");
+  assert.equal(calls[0].oldThreadId, SESSION_ID);
+  assert.equal(calls[0].sandbox, "workspace-write");
+  assert.equal(calls[0].approval, "never", "临时 app-server 创建的新会话必须 approval=never，不能继承 on-request");
+  assert.equal(calls[0].nudgeFirst, true, "原会话催写由桌面 App 原生输入框完成，仍走两段式");
 });
 
 test("Orca 聊天后端：发现 CLI、校验 Codex→Orca 会话映射、构建命令且不进终端", t => {
@@ -1000,6 +1030,45 @@ test("启动方式多选：Orca 内会话与桌面端会话同时达到红线时
   assert.equal(deskCand.status, "ready", "桌面端会话即使 Orca 库有残留映射，勾选了桌面接口时也优先归 desktop 后端");
   assert.equal(deskCand.orcaSessionId || "", "", "桌面接口候选不携带 Orca sessionId");
   assert.equal(deskCand.profile.originator, "codex_work_desktop", "快照 profile 携带 originator 供前端展示来源");
+});
+
+test("启动方式多选：桌面端 on-request 会话仍优先归桌面接口并放行，不被 Orca 残留映射抢走", async t => {
+  const f = fixture(t);
+  const desktopThreadId = "01a2d998-1111-7222-8333-444444444444";
+  const rolloutDir = path.join(f.codexHome, "sessions", "2027", "01", "01");
+  fs.mkdirSync(rolloutDir, { recursive: true });
+  fs.writeFileSync(path.join(rolloutDir, `rollout-desk-onreq-${desktopThreadId}.jsonl`), [
+    JSON.stringify({ type: "session_meta", payload: { id: desktopThreadId, cwd: f.project, originator: "codex_work_desktop", source: "vscode" } }),
+    JSON.stringify({ type: "turn_context", payload: { cwd: f.project, model: "pirten/gpt-6.3-astra", sandbox_policy: { type: "workspace-write" }, approval_policy: "on-request", effort: "high" } })
+  ].join("\n") + "\n");
+  f.state.sessions[desktopThreadId] = {
+    ...f.session, id: desktopThreadId, clientSessionId: desktopThreadId, totalCalls: 85, strictTurns: 76, inputTokens: 193285, inFlightCount: 0
+  };
+  // 让夹具自带的旧会话保持未达线，只留下这一个 on-request 桌面端候选需要交接
+  f.session.totalCalls = 5;
+  f.session.strictTurns = 3;
+  f.session.inputTokens = 1000;
+  const calls = [];
+  const manager = createAutoHandoffManager({
+    rootDir: f.root, now: () => f.now + 5000, home: f.home, codexHome: f.codexHome,
+    env: { LOCALAPPDATA: f.localAppData, PATH: "" },
+    codexPath: f.codexPath,
+    orcaSessionLookup: () => ({ orcaSessionId: "55555555-5555-4555-8555-555555555555", modality: "terminal" }),
+    executor: async (command) => { calls.push(command); return { accepted: true, handoffMode: "nudged", threadId: "44444444-4444-4444-8444-444444444444" }; }
+  });
+  t.after(() => manager.dispose());
+  manager.configure(normalizeOptions({
+    ...f.options, autoHandoffMode: "auto", autoHandoffBackends: ["orca", "desktop"], autoHandoffBackend: "orca"
+  }), f.state);
+  await manager.drain();
+  const cand = manager.getView().projects[0].candidates.find(c => c.threadId === desktopThreadId);
+  assert.ok(cand, "应跟踪 on-request 桌面端会话");
+  assert.equal(cand.backend, "desktop");
+  assert.equal(cand.profile.approval, "on-request");
+  assert.equal(calls.length, 1, "on-request 桌面端会话应自动执行而不是 blocked");
+  assert.equal(calls[0].backend, "desktop");
+  assert.equal(calls[0].approval, "never");
+  assert.equal(calls[0].oldThreadId, desktopThreadId);
 });
 
 test("锁分支用锁内真实 backend 覆盖单值配置初值，已交接卡片显示桌面接口与新会话短号", async t => {

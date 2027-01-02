@@ -210,16 +210,18 @@ function managerFixture(t) {
   const project = path.join(root, "proj");
   const home = path.join(root, "home");
   const codexHome = path.join(home, ".codex");
+  const now = Date.now();
+  const today = new Date(now);
+  const dayDir = path.join(codexHome, "sessions", String(today.getFullYear()), String(today.getMonth() + 1).padStart(2, "0"), String(today.getDate()).padStart(2, "0"));
   fs.mkdirSync(project, { recursive: true });
-  fs.mkdirSync(path.join(codexHome, "sessions", "2027", "01", "01"), { recursive: true });
+  fs.mkdirSync(dayDir, { recursive: true });
   fs.writeFileSync(path.join(project, "HANDOFF.md"), HANDOFF);
-  fs.writeFileSync(path.join(codexHome, "sessions", "2027", "01", "01", `r-${OLD_ID}.jsonl`), [
+  fs.writeFileSync(path.join(dayDir, `r-${OLD_ID}.jsonl`), [
     JSON.stringify({ type: "session_meta", payload: { id: OLD_ID, cwd: project } }),
     JSON.stringify({ type: "turn_context", payload: { cwd: project, model: "pirten/gpt-6.3-astra", sandbox_policy: { type: "workspace-write" }, approval_policy: "never", effort: "high" } })
   ].join("\n"));
   const codexExe = path.join(root, "codex.exe");
   fs.writeFileSync(codexExe, "x");
-  const now = Date.now();
   const state = createInitialState(now);
   const req = recordGatewayRequest(state, { model: "pirten/gpt-6.3-astra", input: "任务" }, { session: OLD_ID, provider: "pirten" }, {}, now - 2000);
   recordGatewayResponse(state, { output: [{ type: "message", role: "assistant", content: "好" }] }, { session: OLD_ID, provider: "pirten", status: 200 }, {}, now - 1000, req.requestId);

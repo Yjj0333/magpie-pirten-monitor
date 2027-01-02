@@ -281,6 +281,33 @@ function evaluateSessionStatus(session, options = {}, now = Date.now()) {
 }
 
 
+  function resolveHandoffCandidateTitle(candidate, alias) {
+    const clean = (value) => String(value || "")
+      .replace(/^[\s:：,，。、;；·|`*]+/, "")
+      .replace(/[`*]+/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    // 只有整句就是 HANDOFF 续接模板句 / 催写模板句 / 兜底指令时才算“没有区分度”，
+    // 正文里恰好提到 HANDOFF.md 的任务描述仍是有效标题。
+    const generic = (text) =>
+      !text || text === "未命名会话" ||
+      /^(?:请)?(?:先)?(?:完整)?(?:阅读|读一下|读取|查看|参考)[^\n。]{0,24}?HANDOFF\.md/i.test(text) ||
+      /^当前会话已达到建议交接条件/.test(text) ||
+      /^请立即接手原会话未完成的任务/.test(text);
+    const sources = [
+      candidate && candidate.lastUserPrompt,
+      candidate && candidate.sessionTitle,
+      candidate && candidate.originPrompt,
+      candidate && candidate.lastProgress
+    ].map(clean);
+    const rawTitle = sources.find((text) => !generic(text)) || sources.find(Boolean) || "";
+    const remark = String(alias || "").replace(/[\r\n\t]+/g, " ").trim();
+    return {
+      rawTitle: rawTitle,
+      displayTitle: remark || (rawTitle ? (rawTitle.length > 32 ? rawTitle.slice(0, 32) + "…" : rawTitle) : "未命名会话")
+    };
+  }
+
   function projectViewModelWithOptions(rawVm, rawOpts) {
     const mergedOptions = Object.assign({}, rawVm && rawVm.options || {}, rawOpts || {});
     // 兼容旧版只保存 providerId 的配置：它优先于快照里的新多选字段，避免旧设置被默认 pirten 覆盖。
@@ -540,6 +567,7 @@ function evaluateSessionStatus(session, options = {}, now = Date.now()) {
     savePluginOptions: savePluginOptions,
     startSnapshotPolling: startSnapshotPolling,
     projectViewModelWithOptions: projectViewModelWithOptions,
+    resolveHandoffCandidateTitle: resolveHandoffCandidateTitle,
     copyTextSafe: copyTextSafe,
     formatRelativeTime: formatRelativeTime,
     formatTokens: formatTokens,

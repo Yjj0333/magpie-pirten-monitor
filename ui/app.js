@@ -1429,9 +1429,11 @@
         const main = document.createElement("div");
         main.className = "auto-handoff-candidate-main";
         const alias = String((candidate.threadId && aliasMap[candidate.threadId]) || aliasMap[candidate.id] || candidate.alias || "").replace(/[\r\n\t]+/g, " ").trim();
-        const rawTitle = String(candidate.lastUserPrompt || candidate.lastProgress || candidate.sessionTitle || "").replace(/[`*]+/g, "").replace(/\s+/g, " ").trim();
-        const genericTitle = !rawTitle || /阅读[^\n。]{0,20}HANDOFF\.md/i.test(rawTitle) || rawTitle === "未命名会话";
-        const displayTitle = alias || (genericTitle ? "未命名会话" : (rawTitle.length > 32 ? rawTitle.slice(0, 32) + "…" : rawTitle));
+        // 按“最近真实指令 → 会话标题 → 最初任务 → 最后进展”的顺序取第一个能区分会话的名字；
+        // 只在整句就是 HANDOFF 续接模板句时才跳过，不再因为句子中提到 HANDOFF.md 就藏成“未命名会话”。
+        const titleInfo = UI.resolveHandoffCandidateTitle(candidate, alias);
+        const rawTitle = titleInfo.rawTitle;
+        const displayTitle = titleInfo.displayTitle;
         const titleLine = document.createElement("div");
         titleLine.className = "auto-handoff-candidate-title";
         const titleName = document.createElement("strong");
