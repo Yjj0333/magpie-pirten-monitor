@@ -11,13 +11,36 @@ import { inspectHandoffFile, sensitiveCredentialCount, validateHandoffText } fro
 
 export const AUTO_HANDOFF_MODES = Object.freeze(["preview", "semi", "auto"]);
 export const AUTO_HANDOFF_BACKENDS = Object.freeze(["desktop", "orca", "terminal"]);
-export const HANDOFF_WRITE_MESSAGE = "当前会话已达到建议交接条件（70 轮 / 70 次调用预警线或 220K tokens 上下文阈值，满足任一即可）。请立即停止开启新的重构或扩展任务，将手头正在进行的最小改动收尾到可编译/可定位状态，并在项目根目录创建或覆盖写入 `HANDOFF.md`，必须完整包含以下 5 节（严禁写入任何真实 API Key、Token 或私钥）：\n\n" +
-  "1. **当前总目标与验收标准**（一句话说明最终要做成什么、怎么算通过）\n" +
-  "2. **已完成改动清单**（精确列出改过的文件路径、关键函数/符号与改动要点）\n" +
-  "3. **已运行验证与真实结果**（已执行的命令、通过项、当前仍存在的失败点与原样报错摘要）\n" +
-  "4. **未完成事项与下一步第一条指令**（按顺序写明新会话接手后立刻要做的 1~3 步）\n" +
-  "5. **关键约束与已排雷结论**（明确不能碰的边界、已经试过但行不通的方案）\n\n" +
-  "写完 `HANDOFF.md` 后请立即停下并告知我开新会话续接，不要再继续执行后续步骤。";
+export function formatHandoffThresholdTokens(value) {
+  const n = Math.max(1, Math.round(Number(value) || 220000));
+  return n >= 1000 ? Math.round(n / 1000) + "K" : String(n);
+}
+
+export function handoffThresholdInfo(options = {}) {
+  const opts = options && typeof options === "object" ? options : {};
+  const read = (value, fallback, minimum) => {
+    const n = Number(value);
+    return Number.isFinite(n) && n >= minimum ? Math.round(n) : fallback;
+  };
+  const turns = read(opts.warnTurns, 70, 1);
+  const calls = read(opts.warnCalls, 70, 1);
+  const tokens = read(opts.warnTokens, 220000, 1000);
+  const tokensLabel = formatHandoffThresholdTokens(tokens);
+  return { turns, calls, tokens, tokensLabel, triplet: `${turns}/${calls}/${tokensLabel}`, spaced: `${turns} 轮/${calls} 次/${tokensLabel}` };
+}
+
+export function buildHandoffWriteMessage(options = {}) {
+  const info = handoffThresholdInfo(options);
+  return "当前会话已达到建议交接条件（" + info.turns + " 轮 / " + info.calls + " 次调用预警线或 " + info.tokensLabel + " tokens 上下文阈值，满足任一即可）。请立即停止开启新的重构或扩展任务，将手头正在进行的最小改动收尾到可编译/可定位状态，并在项目根目录创建或覆盖写入 `HANDOFF.md`，必须完整包含以下 5 节（严禁写入任何真实 API Key、Token 或私钥）：\n\n" +
+    "1. **当前总目标与验收标准**（一句话说明最终要做成什么、怎么算通过）\n" +
+    "2. **已完成改动清单**（精确列出改过的文件路径、关键函数/符号与改动要点）\n" +
+    "3. **已运行验证与真实结果**（已执行的命令、通过项、当前仍存在的失败点与原样报错摘要）\n" +
+    "4. **未完成事项与下一步第一条指令**（按顺序写明新会话接手后立刻要做的 1~3 步）\n" +
+    "5. **关键约束与已排雷结论**（明确不能碰的边界、已经试过但行不通的方案）\n\n" +
+    "写完 `HANDOFF.md` 后请立即停下并告知我开新会话续接，不要再继续执行后续步骤。";
+}
+
+export const HANDOFF_WRITE_MESSAGE = buildHandoffWriteMessage();
 export const HANDOFF_RESUME_MESSAGE = "请先阅读项目根目录的 HANDOFF.md，核对当前代码与进度后，直接从「下一步」继续完成剩余任务。仅执行原任务授权范围内的工作，遇到需要用户确认的操作请停下说明。";
 const DEFAULT_WORKER_PATH = fileURLToPath(new URL("./auto-handoff-worker.mjs", import.meta.url));
 const MAX_PROFILE_BYTES = 256_000;
@@ -537,7 +560,7 @@ export function buildCodexDesktopHandoffCommand(candidate, dependencies = {}) {
     sandbox: candidate.profile.sandbox,
     approval: "never",
     effort,
-    nudgePrompt: HANDOFF_WRITE_MESSAGE,
+    nudgePrompt: buildHandoffWriteMessage(dependencies),
     prompt: HANDOFF_RESUME_MESSAGE,
     codexHome: dependencies.codexHome || "",
     sessionTitle: String(candidate.sessionTitle || ""),
@@ -574,7 +597,7 @@ export function buildOrcaHandoffCommand(candidate, dependencies = {}) {
     orcaSessionId,
     modality,
     orcaTargetSurface,
-    nudgePrompt: HANDOFF_WRITE_MESSAGE,
+    nudgePrompt: buildHandoffWriteMessage(dependencies),
     prompt: HANDOFF_RESUME_MESSAGE,
     codexHome: dependencies.codexHome || "",
     sessionTitle: String(candidate.sessionTitle || ""),
@@ -1102,6 +1125,9 @@ export function createAutoHandoffManager(config = {}) {
       orcaSessionLookup,
       backend: normalizeAutoHandoffBackend(options.autoHandoffBackend),
       maxCalls: Math.min(100, Math.max(1, Number(options.maxCalls) || 100)),
+      warnCalls: Math.min(100, Math.max(1, Number(options.warnCalls) || 70)),
+      warnTurns: Math.min(100, Math.max(1, Number(options.warnTurns) || 70)),
+      warnTokens: Math.min(250000, Math.max(1000, Number(options.warnTokens) || 220000)),
       rootDir,
       workerPath: DEFAULT_WORKER_PATH,
       nodePath: process.execPath,
@@ -1293,7 +1319,7 @@ export function createAutoHandoffManager(config = {}) {
           const base = previousLock.originalStopped === false
             ? "原会话停止状态未确认，新会话已创建（请核对原会话未在跑）"
             : (previousLock.handoffMode === "nudged"
-              ? "已在原会话发送 70/70/220K 催写并确认 HANDOFF.md 写好且停下后，通过桌面接口新建会话续接"
+              ? `已在原会话发送 ${handoffThresholdInfo(options).triplet} 催写并确认 HANDOFF.md 写好且停下后，通过桌面接口新建会话续接`
               : (previousLock.handoffMode === "reused-handoff"
                 ? "已确认原会话停止并复用 HANDOFF.md，通过桌面接口新建会话续接"
                 : "原会话已确认停止，已用最新本地上下文通过桌面接口新建会话续接"));
@@ -1635,7 +1661,7 @@ export function createAutoHandoffManager(config = {}) {
         : (command.nudgeFirst === false
           ? "正在确认原会话停止并尝试交接（插件不生成兜底续接提示词，未写出合规 HANDOFF.md 会直接报错）"
           : (command.backend === "desktop"
-            ? "正在通过桌面输入框向原会话真实发送 70/70/220K 催写，等待模型写好 HANDOFF.md 并停下后再新建会话"
+            ? `正在通过桌面输入框向原会话真实发送 ${handoffThresholdInfo(options).triplet} 催写，等待模型写好 HANDOFF.md 并停下后再新建会话`
             : "正在向原会话发送催写并等待生成 HANDOFF.md（未写出合规文件时不会用兜底续接提示词新建会话）")));
       notify();
       const onProgress = (stage) => {
@@ -1717,7 +1743,7 @@ export function createAutoHandoffManager(config = {}) {
             ? "已通过 Orca 先向原会话发送催写并校验新的 HANDOFF.md，再在 Orca 新建终端代理（CLI）会话发送续接任务"
             : "已通过 Orca 先向原会话发送催写并校验新的 HANDOFF.md，再在 Orca 新建聊天（Chat）会话发送续接任务") + newSuffix;
         } else {
-          candidate.reason = "已在原会话发送催写（70 轮/70 次/220K），确认写好 HANDOFF.md 并停下后新建桌面会话续接" + newSuffix + turnNote;
+          candidate.reason = `已在原会话发送催写（${handoffThresholdInfo(options).spaced}），确认写好 HANDOFF.md 并停下后新建桌面会话续接` + newSuffix + turnNote;
         }
       }
       const usedDirectLocal = command.nudgeFirst !== true || launchResult?.handoffMode === "fallback";
@@ -1888,7 +1914,8 @@ export function createAutoHandoffManager(config = {}) {
       codexPath: options.autoHandoffCodexPath || "",
       orcaPath: options.autoHandoffOrcaPath || "",
       orcaSurface: options.autoHandoffOrcaSurface || "auto",
-      warnCalls: Number(options.warnCalls) || 75,
+      warnCalls: Number(options.warnCalls) || 70,
+      warnTurns: Number(options.warnTurns) || 70,
       warnTokens: Number(options.warnTokens) || 220000,
       triggerCalls: options.autoHandoffTriggerCalls !== false,
       triggerTokens: options.autoHandoffTriggerTokens !== false,

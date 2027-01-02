@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Pirten 开发者计划监控台</title>
-    <link rel="stylesheet" href="./styles.css?v=20270103a" />
+    <link rel="stylesheet" href="./styles.css?v=20270103b" />
   </head>
   <body>
     <main class="page-shell">
@@ -122,7 +122,7 @@
         <div class="checkbox-row">
           <label>
             <input type="checkbox" id="optDesktopNotifications" />
-            开启 Windows 系统桌面弹窗提醒（56条目 / 67次调用 / 180K / 重要风险时触发）
+            <span id="desktopNotificationLabel">开启 Windows 系统桌面弹窗提醒（70条目 / 70次调用 / 220K / 重要风险时触发）</span>
           </label>
           <label>
             <input type="checkbox" id="optNotificationSound" />
@@ -183,7 +183,7 @@
 
       <section class="handoff-bar" aria-label="一键交接快捷指令">
         <div>
-          <span class="handoff-bar-label">70 轮/70 次安全交接工具条</span>
+          <span class="handoff-bar-label" id="handoffBarLabel">70 轮/70 次/220K 安全交接工具条</span>
           <span class="handoff-bar-sub">点击复制标准指令，直接粘贴回 Codex 窗口执行</span>
         </div>
         <div class="handoff-actions">
@@ -253,7 +253,7 @@
 
     <script src="_magpie/bridge.js"></script>
     <script src="./live-state.js"></script>
-    <script src="./shared-ui.js?v=20270103a"></script>
-    <script src="./app.js?v=20270103a"></script>
+    <script src="./shared-ui.js?v=20270103b"></script>
+    <script src="./app.js?v=20270103b"></script>
   </body>
 </html>

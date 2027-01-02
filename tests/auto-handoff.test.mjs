@@ -12,7 +12,7 @@ import {
   buildCodexDesktopHandoffCommand, buildOrcaHandoffCommand, buildAutoHandoffCommand,
   launchCodexDesktopHandoff, launchAutoHandoff,
   normalizeAutoHandoffMode, normalizeAutoHandoffBackend, isAutoRetryableHandoffFailure,
-  HANDOFF_RESUME_MESSAGE, HANDOFF_WRITE_MESSAGE
+  HANDOFF_RESUME_MESSAGE, HANDOFF_WRITE_MESSAGE, buildHandoffWriteMessage
 } from "../src/auto-handoff.mjs";
 import { createPirtenHooksRuntime } from "../pirten.hooks.mjs";
 
@@ -323,8 +323,8 @@ test("全自动对已达到预警的空闲会话自动发起两段式交接，�
   assert.equal(command.codexPath, f.codexPath);
   assert.equal(command.project, f.project);
   assert.equal(command.oldThreadId, SESSION_ID);
-  assert.equal(command.nudgePrompt, HANDOFF_WRITE_MESSAGE);
-  assert.match(command.nudgePrompt, /当前会话已达到建议交接条件/);
+  assert.equal(command.nudgePrompt, buildHandoffWriteMessage(f.options));
+  assert.match(command.nudgePrompt, /当前会话已达到建议交接条件（70 轮 \/ 67 次调用预警线或 220K tokens/);
   assert.match(command.nudgePrompt, /写完 `HANDOFF\.md` 后请立即停下/);
   assert.equal(command.prompt, HANDOFF_RESUME_MESSAGE);
   assert.equal(command.sandbox, "workspace-write");
@@ -441,7 +441,7 @@ test("从预演切到全自动时，空闲预警会话立即发起一次两段�
   await manager.drain();
   assert.equal(calls.length, 1, "切换全自动后应立即为该空闲预警会话发起两段式交接");
   assert.equal(calls[0].oldThreadId, SESSION_ID);
-  assert.equal(calls[0].nudgePrompt, HANDOFF_WRITE_MESSAGE);
+  assert.equal(calls[0].nudgePrompt, buildHandoffWriteMessage(f.options));
   assert.equal(calls[0].prompt, HANDOFF_RESUME_MESSAGE);
 });
 
@@ -1076,7 +1076,7 @@ test("两段式交接进度会实时反映在候选状态中，桌面端完成�
   const done = manager.getView().projects[0].candidate;
   assert.equal(done.status, "launched");
   assert.match(done.reason, /已在原会话发送催写.*新建桌面会话续接/);
-  assert.equal(calls[0].nudgePrompt, HANDOFF_WRITE_MESSAGE);
+  assert.equal(calls[0].nudgePrompt, buildHandoffWriteMessage(f.options));
   assert.equal(calls[0].prompt, HANDOFF_RESUME_MESSAGE);
   assert.equal(calls[0].nudgeFirst, true, "桌面端默认先向原会话真实发送 70/70/220K 催写并写好 HANDOFF.md 后再新建会话");
   assert.equal(calls[0].openDesktop, false, "默认不擅自打开新聊天窗口切换当前视图");
@@ -1604,4 +1604,11 @@ test("催写阶段失败/发送未确认/禁用兜底提示词绝不自动重试
   }
   assert.equal(calls, 1, "催写失败后冷却期再长也不得自动再次发送催写");
   assert.equal(JSON.parse(fs.readFileSync(locksFile, "utf8")).sessions[SESSION_ID].retryCount, 0);
+});
+
+test("自动催写原文跟随用户当前预警线，不再固定写死 70/70/220K", () => {
+  const prompt = buildHandoffWriteMessage({ warnTurns: 56, warnCalls: 67, warnTokens: 180000 });
+  assert.match(prompt, /56 轮 \/ 67 次调用预警线或 180K tokens/);
+  assert.notEqual(prompt, HANDOFF_WRITE_MESSAGE);
+  assert.match(HANDOFF_WRITE_MESSAGE, /70 轮 \/ 70 次调用预警线或 220K tokens/);
 });

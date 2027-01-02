@@ -491,6 +491,105 @@
     el("optPirtenRedaction").checked = opts.pirtenRedactionEnabled !== false;
     renderRedactProviderList(opts.redactProviders);
     setRedactProviderInputsDisabled(opts.pirtenRedactionEnabled === false);
+    refreshLiveHandoffThresholdUi();
+  }
+
+  // 安全交接工具条与复制指令使用的实时阈值：设置抽屉打开时跟随正在编辑的草稿（尚未点保存也同步），否则用已保存/快照配置。
+  function liveHandoffThresholdOptions(baseOptions) {
+    const base = baseOptions && Number(baseOptions.warnCalls) > 0
+      ? baseOptions
+      : UI.projectViewModelWithOptions(rawSnapshot, userOptions).options;
+    const out = {
+      warnCalls: base.warnCalls,
+      warnTurns: base.warnTurns,
+      warnTokens: base.warnTokens,
+      autoHandoffTriggerCalls: base.autoHandoffTriggerCalls !== false,
+      autoHandoffTriggerTokens: base.autoHandoffTriggerTokens !== false
+    };
+    const drawer = el("settingsDrawer");
+    if (!drawer || drawer.classList.contains("hidden")) return out;
+    const readInt = function (id, min) {
+      const node = el(id);
+      if (!node) return NaN;
+      const raw = String(node.value || "").trim();
+      if (raw === "") return NaN;
+      const n = Number(raw);
+      return Number.isFinite(n) && n >= min ? Math.round(n) : NaN;
+    };
+    const draftCalls = readInt("optWarnCalls", 1);
+    const draftTriggerCalls = readInt("optAutoHandoffTriggerWarnCalls", 1);
+    if (Number.isFinite(draftCalls)) out.warnCalls = draftCalls;
+    else if (Number.isFinite(draftTriggerCalls)) out.warnCalls = draftTriggerCalls;
+    const draftTurns = readInt("optWarnTurns", 1);
+    if (Number.isFinite(draftTurns)) out.warnTurns = draftTurns;
+    const draftTokens = readInt("optWarnTokens", 1000);
+    const draftTriggerTokensK = readInt("optAutoHandoffTriggerWarnTokensK", 1);
+    if (Number.isFinite(draftTokens)) out.warnTokens = draftTokens;
+    else if (Number.isFinite(draftTriggerTokensK)) out.warnTokens = draftTriggerTokensK * 1000;
+    const callsBox = el("optAutoHandoffTriggerCalls");
+    if (callsBox) out.autoHandoffTriggerCalls = callsBox.checked;
+    const tokensBox = el("optAutoHandoffTriggerTokens");
+    if (tokensBox) out.autoHandoffTriggerTokens = tokensBox.checked;
+    return out;
+  }
+
+  function liveAutoHandoffHelpText(mode, opts, confirming) {
+    if (confirming) {
+      return "再次点击“确认全自动”才会保存。桌面端会先打断并确认停止原会话再新建续接会话（不停住就不新建）；Orca 会话会先催写并校验 HANDOFF.md 再新建。";
+    }
+    const tokensLabel = UI.formatThresholdTokens(opts.warnTokens);
+    const thresholdText = opts.warnTurns + "/" + opts.warnCalls + "/" + tokensLabel;
+    const triggerParts = [];
+    if (opts.autoHandoffTriggerCalls !== false) triggerParts.push("请求次数 ≥ " + opts.warnCalls);
+    if (opts.autoHandoffTriggerTokens !== false) triggerParts.push("上下文 ≥ " + tokensLabel);
+    const triggerText = triggerParts.length ? triggerParts.join(" 或 ") : "未勾选任何触发条件（不会自动执行）";
+    if (mode === "preview") return "只检查和展示计划，绝不发送催写指令或创建新会话。";
+    if (mode === "semi") {
+      return "识别预警会话后，点击并二次确认：先向原会话发送 " + thresholdText + " 催写提示词，等它写好 HANDOFF.md 并停下后再创建新会话交接；同一旧会话最多一次。";
+    }
+    return "达到交接红线（" + triggerText + "）即自动执行：向原会话真实发送 " + thresholdText + " 催写提示词，确认模型写好 HANDOFF.md 并停下后才创建新会话续接；催写未真实发出绝不新建聊天。";
+  }
+
+  function refreshLiveHandoffThresholdUi() {
+    const opts = liveHandoffThresholdOptions();
+    const label = el("handoffBarLabel");
+    if (label) label.textContent = UI.buildHandoffBarLabel(opts);
+    const notificationLabel = el("desktopNotificationLabel");
+    if (notificationLabel) notificationLabel.textContent = UI.buildDesktopNotificationLabel(opts);
+    const help = el("autoHandoffModeHelp");
+    if (help && currentViewModel) {
+      const mode = (currentViewModel.options && currentViewModel.options.autoHandoffMode) || "preview";
+      help.textContent = liveAutoHandoffHelpText(mode, opts, pendingHandoffConfirmation === "mode:auto");
+    }
+  }
+
+  function syncHandoffThresholdPair(sourceId) {
+    const setVal = function (id, value) {
+      const node = el(id);
+      if (node && node.value !== String(value)) node.value = String(value);
+    };
+    const readNum = function (id) {
+      const node = el(id);
+      if (!node) return NaN;
+      const raw = String(node.value || "").trim();
+      if (raw === "") return NaN;
+      const n = Number(raw);
+      return Number.isFinite(n) ? n : NaN;
+    };
+    if (sourceId === "optWarnCalls") {
+      const n = readNum(sourceId);
+      if (Number.isFinite(n) && n >= 1) setVal("optAutoHandoffTriggerWarnCalls", Math.round(n));
+    } else if (sourceId === "optAutoHandoffTriggerWarnCalls") {
+      const n = readNum(sourceId);
+      if (Number.isFinite(n) && n >= 1) setVal("optWarnCalls", Math.round(n));
+    } else if (sourceId === "optWarnTokens") {
+      const n = readNum(sourceId);
+      if (Number.isFinite(n) && n >= 1000) setVal("optAutoHandoffTriggerWarnTokensK", Math.round(n / 1000));
+    } else if (sourceId === "optAutoHandoffTriggerWarnTokensK") {
+      const n = readNum(sourceId);
+      if (Number.isFinite(n) && n >= 1) setVal("optWarnTokens", Math.round(n * 1000));
+    }
+    refreshLiveHandoffThresholdUi();
   }
 
   function renderBanners(vm) {
@@ -699,7 +798,7 @@
       copyHoBtn.className = "btn btn-small btn-amber";
       copyHoBtn.textContent = "复制写 HANDOFF.md 指令";
       copyHoBtn.addEventListener("click", async function () {
-        const res = await UI.copyTextSafe(UI.TEMPLATES.writeHandoff);
+        const res = await UI.copyTextSafe(UI.buildHandoffWritePrompt(liveHandoffThresholdOptions()));
         showCopyFeedback("催写 5 小节 HANDOFF.md 收尾指令", res);
       });
       actions.appendChild(copyHoBtn);
@@ -1235,14 +1334,12 @@
       button.classList.toggle("needs-confirm", confirming);
       button.textContent = confirming ? "确认全自动" : modeLabels[buttonMode];
     });
-    const help = {
-      preview: "只检查和展示计划，绝不发送催写指令或创建新会话。",
-      semi: "识别预警会话后，点击并二次确认：先向原会话发送 70/70/220K 催写提示词，等它写好 HANDOFF.md 并停下后再创建新会话交接；同一旧会话最多一次。",
-      auto: "达到交接红线（请求次数或 220K 上下文）即自动执行：向原会话真实发送 70/70/220K 催写提示词，确认模型写好 HANDOFF.md 并停下后才创建新会话续接；催写未真实发出绝不新建聊天。"
-    };
-    el("autoHandoffModeHelp").textContent = pendingHandoffConfirmation === "mode:auto"
-      ? "再次点击“确认全自动”才会保存。桌面端会先打断并确认停止原会话再新建续接会话（不停住就不新建）；Orca 会话会先催写并校验 HANDOFF.md 再新建。"
-      : help[mode];
+    const thresholdOpts = liveHandoffThresholdOptions(vm.options);
+    const handoffBarLabel = el("handoffBarLabel");
+    if (handoffBarLabel) handoffBarLabel.textContent = UI.buildHandoffBarLabel(thresholdOpts);
+    const notificationLabel = el("desktopNotificationLabel");
+    if (notificationLabel) notificationLabel.textContent = UI.buildDesktopNotificationLabel(thresholdOpts);
+    el("autoHandoffModeHelp").textContent = liveAutoHandoffHelpText(mode, thresholdOpts, pendingHandoffConfirmation === "mode:auto");
 
     const deps = handoff.dependencies || {};
     const depsBox = el("autoHandoffDeps");
@@ -1677,7 +1774,7 @@
 
   function bindEvents() {
     el("btnCopyWriteHandoff").addEventListener("click", async function () {
-      const res = await UI.copyTextSafe(UI.TEMPLATES.writeHandoff);
+      const res = await UI.copyTextSafe(UI.buildHandoffWritePrompt(liveHandoffThresholdOptions()));
       showCopyFeedback("催写 5 小节 HANDOFF.md 收尾指令", res);
     });
 
@@ -1687,7 +1784,7 @@
     });
 
     el("btnCopyAgentsMd").addEventListener("click", async function () {
-      const res = await UI.copyTextSafe(UI.TEMPLATES.agentsMd);
+      const res = await UI.copyTextSafe(UI.buildAgentsMdTemplate(liveHandoffThresholdOptions()));
       showCopyFeedback("开发与交接规范", res);
     });
 
@@ -1807,6 +1904,17 @@
         handoffLocalNotice = ok ? "自动交接项目与启动配置已保存并重新检查。" : "启动配置保存失败。";
         renderAutoHandoff(currentViewModel);
       });
+    }
+    // 阈值输入与自动交接触发条件实时联动：工具条标题、复制指令和设置抽屉里的成对输入同步更新（不必等点保存）。
+    for (const thresholdInputId of ["optWarnCalls", "optWarnTurns", "optWarnTokens", "optAutoHandoffTriggerWarnCalls", "optAutoHandoffTriggerWarnTokensK"]) {
+      const input = el(thresholdInputId);
+      if (!input) continue;
+      input.addEventListener("input", function () { syncHandoffThresholdPair(thresholdInputId); });
+      input.addEventListener("change", function () { syncHandoffThresholdPair(thresholdInputId); });
+    }
+    for (const triggerCheckId of ["optAutoHandoffTriggerCalls", "optAutoHandoffTriggerTokens"]) {
+      const box = el(triggerCheckId);
+      if (box) box.addEventListener("change", function () { refreshLiveHandoffThresholdUi(); });
     }
 
     el("btnResetSettings").addEventListener("click", async function () {

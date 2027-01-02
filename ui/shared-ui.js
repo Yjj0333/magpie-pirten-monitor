@@ -4,30 +4,64 @@
  */
 
 (function () {
-  const HANDOFF_WRITE_PROMPT =
-    "当前会话已达到建议交接条件（70 轮 / 70 次调用预警线或 220K tokens 上下文阈值，满足任一即可）。请立即停止开启新的重构或扩展任务，将手头正在进行的最小改动收尾到可编译/可定位状态，并在项目根目录创建或覆盖写入 `HANDOFF.md`，必须完整包含以下 5 节（严禁写入任何真实 API Key、Token 或私钥）：\n\n" +
-    "1. **当前总目标与验收标准**（一句话说明最终要做成什么、怎么算通过）\n" +
-    "2. **已完成改动清单**（精确列出改过的文件路径、关键函数/符号与改动要点）\n" +
-    "3. **已运行验证与真实结果**（已执行的命令、通过项、当前仍存在的失败点与原样报错摘要）\n" +
-    "4. **未完成事项与下一步第一条指令**（按顺序写明新会话接手后立刻要做的 1~3 步）\n" +
-    "5. **关键约束与已排雷结论**（明确不能碰的边界、已经试过但行不通的方案）\n\n" +
-    "写完 `HANDOFF.md` 后请立即停下并告知我开新会话续接，不要再继续执行后续步骤。";
+  function readHandoffThresholdOptions(rawOpts) {
+    const opts = rawOpts && typeof rawOpts === "object" ? rawOpts : {};
+    const read = function (value, fallback) {
+      const n = Number(value);
+      return Number.isFinite(n) && n >= 1 ? Math.round(n) : fallback;
+    };
+    const warnTurns = read(opts.warnTurns, 70);
+    const warnCalls = read(opts.warnCalls, 70);
+    const warnTokens = read(opts.warnTokens, 220000);
+    return { warnTurns: warnTurns, warnCalls: warnCalls, warnTokens: warnTokens, tokensLabel: formatThresholdTokens(warnTokens) };
+  }
+
+  function formatThresholdTokens(value) {
+    const n = Math.max(1, Math.round(Number(value) || 0));
+    return n >= 1000 ? Math.round(n / 1000) + "K" : String(n);
+  }
+
+  function buildHandoffBarLabel(rawOpts) {
+    const v = readHandoffThresholdOptions(rawOpts);
+    return v.warnTurns + " 轮/" + v.warnCalls + " 次/" + v.tokensLabel + " 安全交接工具条";
+  }
+
+  function buildDesktopNotificationLabel(rawOpts) {
+    const v = readHandoffThresholdOptions(rawOpts);
+    return "开启 Windows 系统桌面弹窗提醒（" + v.warnTurns + "条目 / " + v.warnCalls + "次调用 / " + v.tokensLabel + " / 重要风险时触发）";
+  }
+
+  function buildHandoffWritePrompt(rawOpts) {
+    const v = readHandoffThresholdOptions(rawOpts);
+    return "当前会话已达到建议交接条件（" + v.warnTurns + " 轮 / " + v.warnCalls + " 次调用预警线或 " + v.tokensLabel + " tokens 上下文阈值，满足任一即可）。请立即停止开启新的重构或扩展任务，将手头正在进行的最小改动收尾到可编译/可定位状态，并在项目根目录创建或覆盖写入 `HANDOFF.md`，必须完整包含以下 5 节（严禁写入任何真实 API Key、Token 或私钥）：\n\n" +
+      "1. **当前总目标与验收标准**（一句话说明最终要做成什么、怎么算通过）\n" +
+      "2. **已完成改动清单**（精确列出改过的文件路径、关键函数/符号与改动要点）\n" +
+      "3. **已运行验证与真实结果**（已执行的命令、通过项、当前仍存在的失败点与原样报错摘要）\n" +
+      "4. **未完成事项与下一步第一条指令**（按顺序写明新会话接手后立刻要做的 1~3 步）\n" +
+      "5. **关键约束与已排雷结论**（明确不能碰的边界、已经试过但行不通的方案）\n\n" +
+      "写完 `HANDOFF.md` 后请立即停下并告知我开新会话续接，不要再继续执行后续步骤。";
+  }
 
   const HANDOFF_RESUME_PROMPT = "阅读 HANDOFF.md 继续执行";
 
-  const AGENTS_MD_TEMPLATE =
-    "# 高通过率与多 Agent 避坑规则 + 70 轮/70 次自动交接规则（Codex CLI / AGENTS.md）\n\n" +
-    "用 Codex CLI / 桌面版在 free.pirten.com 开发时，从分工到测试都遵守以下 6 条规则。长任务接近 70 轮 / 70 次调用交接预警线时，自动写好 `HANDOFF.md` 并提醒用户开新会话。\n\n" +
-    "## 高通过率与多 Agent 避坑硬规则（6 条）\n\n" +
-    "1. **在同一会话里完成开发和验证**。每个独立会话都要完成真实的端到端编程任务，从改代码到跑测试。至少 2 轮用户对话，助手回复和工具调用合计至少 15 轮（15 轮起达标，58–75 轮为榜单黄金加分区间）。单轮问答、只查一行或不用工具的短活并入主会话，不要单独开会话或刻意凑轮数。\n" +
-    "2. **多 Agent 不重复派发**。并行时，每个会话负责独立的模块或子任务，范围互不重叠。不要把同一道题或完全相同的提示词发到多个会话反复跑。重复任务不计入通过奖励。\n" +
-    "3. **不压缩上下文，不中途换模型**。关闭客户端的自动压缩，也不要手动压缩（`/compact`）。同一会话不要切到非本站模型继续开发。\n" +
-    "4. **用官方编程客户端接入**。选用 Codex CLI、Claude Code、OpenCode 或 Cline。支持 Responses 的客户端请用 `/v1/responses`。新版 Codex 用户请在 `~/.codex/config.toml` 顶层设置 `approvals_reviewer = \"user\"`，改由用户审批，停用本站未开放的自动审批模型 `codex-auto-review`。\n" +
-    "5. **保护密钥、凭据和私有代码**。提示词、命令行输出、日志、单元测试和交接文件中严禁出现真实 API Key、Token、PEM 私钥、个人敏感信息、公司私仓代码或公司和客户的保密资料。\n" +
-    "6. **提前交接，别误点撤回**。接近 70 轮 / 70 次调用预警线或上下文接近 220K tokens 时，按下方流程写好 `HANDOFF.md`，提醒用户开新会话，避开 100 轮 / 100 次调用上限。在「我的质量」页，撤回标有「不重复计奖」的合格会话不影响通过率。撤回其他已通过或待定的会话会记为未通过，拉低通过率。\n\n" +
-    "## 70 轮/70 次自动交接硬规则\n\n" +
-    "1. **触发交接时机（满足任一条件即执行）**：当前会话助手轮次达到 **70 轮**，或累计调用达到 **70 次**，或输入上下文接近 **220K tokens**。\n" +
-    "2. **交接动作**：将当前最小改动收尾，在项目根目录写入包含「当前总目标与验收标准、已完成改动清单、已运行验证与真实结果、未完成事项与下一步第一条指令、关键约束与已排雷结论」5 节的 `HANDOFF.md` 后停下，并提醒用户新开会话发送 `阅读 HANDOFF.md 继续执行`。\n";
+  function buildAgentsMdTemplate(rawOpts) {
+    const v = readHandoffThresholdOptions(rawOpts);
+    return "# 高通过率与多 Agent 避坑规则 + " + v.warnTurns + " 轮/" + v.warnCalls + " 次自动交接规则（Codex CLI / AGENTS.md）\n\n" +
+      "用 Codex CLI / 桌面版在 free.pirten.com 开发时，从分工到测试都遵守以下 6 条规则。长任务接近 " + v.warnTurns + " 轮 / " + v.warnCalls + " 次调用交接预警线时，自动写好 `HANDOFF.md` 并提醒用户开新会话。\n\n" +
+      "## 高通过率与多 Agent 避坑硬规则（6 条）\n\n" +
+      "1. **在同一会话里完成开发和验证**。每个独立会话都要完成真实的端到端编程任务，从改代码到跑测试。至少 2 轮用户对话，助手回复和工具调用合计至少 15 轮（15 轮起达标，58–75 轮为榜单黄金加分区间）。单轮问答、只查一行或不用工具的短活并入主会话，不要单独开会话或刻意凑轮数。\n" +
+      "2. **多 Agent 不重复派发**。并行时，每个会话负责独立的模块或子任务，范围互不重叠。不要把同一道题或完全相同的提示词发到多个会话反复跑。重复任务不计入通过奖励。\n" +
+      "3. **不压缩上下文，不中途换模型**。关闭客户端的自动压缩，也不要手动压缩（`/compact`）。同一会话不要切到非本站模型继续开发。\n" +
+      "4. **用官方编程客户端接入**。选用 Codex CLI、Claude Code、OpenCode 或 Cline。支持 Responses 的客户端请用 `/v1/responses`。新版 Codex 用户请在 `~/.codex/config.toml` 顶层设置 `approvals_reviewer = \"user\"`，改由用户审批，停用本站未开放的自动审批模型 `codex-auto-review`。\n" +
+      "5. **保护密钥、凭据和私有代码**。提示词、命令行输出、日志、单元测试和交接文件中严禁出现真实 API Key、Token、PEM 私钥、个人敏感信息、公司私仓代码或公司和客户的保密资料。\n" +
+      "6. **提前交接，别误点撤回**。接近 " + v.warnTurns + " 轮 / " + v.warnCalls + " 次调用预警线或上下文接近 " + v.tokensLabel + " tokens 时，按下方流程写好 `HANDOFF.md`，提醒用户开新会话，避开 100 轮 / 100 次调用上限。在「我的质量」页，撤回标有「不重复计奖」的合格会话不影响通过率。撤回其他已通过或待定的会话会记为未通过，拉低通过率。\n\n" +
+      "## " + v.warnTurns + " 轮/" + v.warnCalls + " 次自动交接硬规则\n\n" +
+      "1. **触发交接时机（满足任一条件即执行）**：当前会话助手轮次达到 **" + v.warnTurns + " 轮**，或累计调用达到 **" + v.warnCalls + " 次**，或输入上下文接近 **" + v.tokensLabel + " tokens**。\n" +
+      "2. **交接动作**：将当前最小改动收尾，在项目根目录写入包含「当前总目标与验收标准、已完成改动清单、已运行验证与真实结果、未完成事项与下一步第一条指令、关键约束与已排雷结论」5 节的 `HANDOFF.md` 后停下，并提醒用户新开会话发送 `阅读 HANDOFF.md 继续执行`。\n";
+  }
+
+  const HANDOFF_WRITE_PROMPT = buildHandoffWritePrompt();
+  const AGENTS_MD_TEMPLATE = buildAgentsMdTemplate();
 
   const DEFAULT_OPTS = {
     providerId: "pirten",
@@ -513,6 +547,12 @@ function evaluateSessionStatus(session, options = {}, now = Date.now()) {
       resumeHandoff: HANDOFF_RESUME_PROMPT,
       agentsMd: AGENTS_MD_TEMPLATE
     },
+    readHandoffThresholdOptions: readHandoffThresholdOptions,
+    formatThresholdTokens: formatThresholdTokens,
+    buildHandoffBarLabel: buildHandoffBarLabel,
+    buildDesktopNotificationLabel: buildDesktopNotificationLabel,
+    buildHandoffWritePrompt: buildHandoffWritePrompt,
+    buildAgentsMdTemplate: buildAgentsMdTemplate,
     DEFAULT_OPTS: DEFAULT_OPTS,
     initMagpieBridge: initMagpieBridge,
     savePluginOptions: savePluginOptions,

@@ -82,7 +82,8 @@
   }
 
   el("panelBtnCopyHandoff").addEventListener("click", async function () {
-    const res = await UI.copyTextSafe(UI.TEMPLATES.writeHandoff);
+    const opts = UI.projectViewModelWithOptions(rawSnapshot, userOptions).options;
+    const res = await UI.copyTextSafe(UI.buildHandoffWritePrompt(opts));
     const notice = el("panelCopyNotice");
     if (res.ok) {
       notice.textContent = "已复制「催写 5 小节 HANDOFF.md」收尾指令";

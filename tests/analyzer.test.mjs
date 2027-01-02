@@ -603,3 +603,21 @@ test("候选卡片标题：优先取有区分度的来源，不把提到 HANDOFF
   }, "");
   assert.equal(legacyJunk.displayTitle, "我先读取交接摘要和项目当前状态");
 });
+
+test("安全交接工具条、复制指令与桌面弹窗标签随预警线实时同步", () => {
+  const sandboxWindow = { window: {} };
+  vm.runInNewContext(fs.readFileSync(new URL("../ui/shared-ui.js", import.meta.url), "utf8"), sandboxWindow);
+  const UI = sandboxWindow.window.PirtenSharedUI;
+  assert.equal(UI.buildHandoffWritePrompt(), UI.TEMPLATES.writeHandoff);
+  assert.equal(UI.buildAgentsMdTemplate(), UI.TEMPLATES.agentsMd);
+  const custom = { warnTurns: 56, warnCalls: 67, warnTokens: 180000 };
+  assert.equal(UI.buildHandoffBarLabel(custom), "56 轮/67 次/180K 安全交接工具条");
+  assert.equal(UI.buildDesktopNotificationLabel(custom), "开启 Windows 系统桌面弹窗提醒（56条目 / 67次调用 / 180K / 重要风险时触发）");
+  assert.match(UI.buildHandoffWritePrompt(custom), /56 轮 \/ 67 次调用预警线或 180K tokens/);
+  assert.match(UI.buildAgentsMdTemplate(custom), /## 56 轮\/67 次自动交接硬规则/);
+  const html = fs.readFileSync(new URL("../ui/index.html", import.meta.url), "utf8");
+  const app = fs.readFileSync(new URL("../ui/app.js", import.meta.url), "utf8");
+  assert.match(html, /id="handoffBarLabel"/);
+  assert.match(html, /id="desktopNotificationLabel"/);
+  assert.match(app, /buildDesktopNotificationLabel/);
+});
