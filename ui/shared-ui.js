@@ -10,15 +10,17 @@
       const n = Number(value);
       return Number.isFinite(n) && n >= 1 ? Math.round(n) : fallback;
     };
-    const warnTurns = read(opts.warnTurns, 70);
-    const warnCalls = read(opts.warnCalls, 70);
-    const warnTokens = read(opts.warnTokens, 220000);
+    const warnTurns = read(opts.warnTurns, 85);
+    const warnCalls = read(opts.warnCalls, 85);
+    const warnTokens = read(opts.warnTokens, 212500);
     return { warnTurns: warnTurns, warnCalls: warnCalls, warnTokens: warnTokens, tokensLabel: formatThresholdTokens(warnTokens) };
   }
 
   function formatThresholdTokens(value) {
     const n = Math.max(1, Math.round(Number(value) || 0));
-    return n >= 1000 ? Math.round(n / 1000) + "K" : String(n);
+    if (n < 1000) return String(n);
+    const k = n / 1000;
+    return (Number.isInteger(k) ? String(k) : String(Number(k.toFixed(1)))) + "K";
   }
 
   function buildHandoffBarLabel(rawOpts) {
@@ -85,15 +87,15 @@
     providerId: "pirten",
     monitorProviders: ["pirten"],
     targetModel: "gpt-6.3-astra",
-    warnCalls: 70,
+    warnCalls: 85,
     dangerCalls: 95,
     maxCalls: 100,
-    warnTurns: 70,
+    warnTurns: 85,
     dangerTurns: 95,
     maxTurns: 100,
     minUserTurns: 2,
     minQualifyRounds: 15,
-    warnTokens: 220000,
+    warnTokens: 212500,
     dangerTokens: 240000,
     maxTokens: 250000,
     idleRescueMinutes: 15,
@@ -156,9 +158,10 @@
       const minimum = key.endsWith("Tokens") ? 1000 : 1;
       opts[key] = Number.isFinite(value) && value >= minimum ? value : DEFAULT_OPTS[key];
     }
-    // 与后台一致：旧默认预警线（78/75 次、78/56 轮）迁移到现行 70% 预警线（70 次/70 轮），硬上限为 100 轮 / 100 次。
-    if (opts.warnCalls === 78 || opts.warnCalls === 75) opts.warnCalls = DEFAULT_OPTS.warnCalls;
-    if (opts.warnTurns === 78 || opts.warnTurns === 56) opts.warnTurns = DEFAULT_OPTS.warnTurns;
+    // 与后台一致：旧默认预警线（70/78/75 次、70/78/56 轮、220K 上下文）迁移到新规 85% 预警线（85 次/85 轮/212.5K）。
+    if ([70, 78, 75].includes(Number(opts.warnCalls))) opts.warnCalls = DEFAULT_OPTS.warnCalls;
+    if ([70, 78, 56].includes(Number(opts.warnTurns))) opts.warnTurns = DEFAULT_OPTS.warnTurns;
+    if (Number(opts.warnTokens) === 220000) opts.warnTokens = DEFAULT_OPTS.warnTokens;
     if (opts.dangerTurns === 85 || opts.dangerTurns === 80) opts.dangerTurns = DEFAULT_OPTS.dangerTurns;
     opts.providerId = String(opts.providerId || "pirten").trim().toLowerCase() || "pirten";
     opts.monitorProviders = normalizeMonitorList(opts.monitorProviders, opts.providerId);

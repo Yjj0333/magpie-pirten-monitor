@@ -458,7 +458,7 @@
     if (el("optAutoHandoffTriggerCalls")) el("optAutoHandoffTriggerCalls").checked = opts.autoHandoffTriggerCalls !== false;
     if (el("optAutoHandoffTriggerTokens")) el("optAutoHandoffTriggerTokens").checked = opts.autoHandoffTriggerTokens !== false;
     if (el("optAutoHandoffTriggerWarnCalls") && document.activeElement !== el("optAutoHandoffTriggerWarnCalls")) el("optAutoHandoffTriggerWarnCalls").value = opts.warnCalls;
-    if (el("optAutoHandoffTriggerWarnTokensK") && document.activeElement !== el("optAutoHandoffTriggerWarnTokensK")) el("optAutoHandoffTriggerWarnTokensK").value = Math.round(opts.warnTokens / 1000);
+    if (el("optAutoHandoffTriggerWarnTokensK") && document.activeElement !== el("optAutoHandoffTriggerWarnTokensK")) el("optAutoHandoffTriggerWarnTokensK").value = Math.round(opts.warnTokens / 100) / 10;
     el("optMinQualifyRounds").value = opts.minQualifyRounds;
     el("optIdleRescueMinutes").value = opts.idleRescueMinutes;
     el("optDesktopNotifications").checked = opts.desktopNotifications !== false;
@@ -523,9 +523,11 @@
     const draftTurns = readInt("optWarnTurns", 1);
     if (Number.isFinite(draftTurns)) out.warnTurns = draftTurns;
     const draftTokens = readInt("optWarnTokens", 1000);
-    const draftTriggerTokensK = readInt("optAutoHandoffTriggerWarnTokensK", 1);
+    const tokenKBox = el("optAutoHandoffTriggerWarnTokensK");
+    const rawTriggerTokensK = tokenKBox ? String(tokenKBox.value || "").trim() : "";
+    const draftTriggerTokensK = rawTriggerTokensK === "" ? NaN : Number(rawTriggerTokensK);
     if (Number.isFinite(draftTokens)) out.warnTokens = draftTokens;
-    else if (Number.isFinite(draftTriggerTokensK)) out.warnTokens = draftTriggerTokensK * 1000;
+    else if (Number.isFinite(draftTriggerTokensK) && draftTriggerTokensK >= 1) out.warnTokens = Math.round(draftTriggerTokensK * 1000);
     const callsBox = el("optAutoHandoffTriggerCalls");
     if (callsBox) out.autoHandoffTriggerCalls = callsBox.checked;
     const tokensBox = el("optAutoHandoffTriggerTokens");
@@ -584,7 +586,7 @@
       if (Number.isFinite(n) && n >= 1) setVal("optWarnCalls", Math.round(n));
     } else if (sourceId === "optWarnTokens") {
       const n = readNum(sourceId);
-      if (Number.isFinite(n) && n >= 1000) setVal("optAutoHandoffTriggerWarnTokensK", Math.round(n / 1000));
+      if (Number.isFinite(n) && n >= 1000) setVal("optAutoHandoffTriggerWarnTokensK", Math.round(n / 100) / 10);
     } else if (sourceId === "optAutoHandoffTriggerWarnTokensK") {
       const n = readNum(sourceId);
       if (Number.isFinite(n) && n >= 1) setVal("optWarnTokens", Math.round(n * 1000));
@@ -740,7 +742,7 @@
         identityBar.appendChild(progSpan);
       }
       const ctxK = (Number(session.inputTokens || 0) / 1000).toFixed(1);
-      const ctxWarnK = Math.round(opts.warnTokens / 1000);
+      const ctxWarnK = Number((opts.warnTokens / 1000).toFixed(1));
       const ctxSpan = document.createElement("span");
       ctxSpan.className = "session-identity-part" + (Number(session.inputTokens || 0) >= opts.warnTokens ? " last-prompt" : "");
       ctxSpan.textContent = "上下文：" + ctxK + "K/" + ctxWarnK + "K" + (Number(session.inputTokens || 0) >= opts.warnTokens ? "（已达交接线）" : "") + " · 请求 " + session.totalCalls + "/" + opts.warnCalls;
@@ -1000,7 +1002,7 @@
     roundCell.appendChild(UI.buildMiniMeterSvg(session.countSource === "unverified" ? 0 : session.strictTurns, opts.warnTurns, roundLevel));
     metricsRow.appendChild(roundCell);
 
-    // 格子 C：输入上下文体积（默认 220K 交接线 / 240K 紧急参考 / 250K 硬上限）
+    // 格子 C：输入上下文体积（默认 212.5K 交接线 / 240K 紧急参考 / 250K 硬上限）
     const tokCell = document.createElement("div");
     tokCell.className = "metric-item";
     const tokLevel =
@@ -1286,8 +1288,8 @@
     const backends = collectHandoffBackends();
     const rawTokenK = Number(el("optAutoHandoffTriggerWarnTokensK")?.value);
     const rawCalls = Number(el("optAutoHandoffTriggerWarnCalls")?.value);
-    const warnTokens = rawTokenK >= 50 ? Math.round(rawTokenK * 1000) : (Number(el("optWarnTokens").value) || 220000);
-    const warnCalls = rawCalls >= 20 ? Math.round(rawCalls) : (Number(el("optWarnCalls").value) || 70);
+    const warnTokens = rawTokenK >= 50 ? Math.round(rawTokenK * 1000) : (Number(el("optWarnTokens").value) || 212500);
+    const warnCalls = rawCalls >= 20 ? Math.round(rawCalls) : (Number(el("optWarnCalls").value) || 85);
     el("optWarnTokens").value = warnTokens;
     el("optWarnCalls").value = warnCalls;
     return {
@@ -1810,9 +1812,9 @@
         ...monitorProviderSelectionPatch(),
         ...autoHandoffSettingsPatch(),
         targetModel: el("optTargetModel").value.trim() || "gpt-6.3-astra",
-        warnCalls: Number(el("optWarnCalls").value) || 70,
-        warnTurns: Number(el("optWarnTurns").value) || 70,
-        warnTokens: Number(el("optWarnTokens").value) || 220000,
+        warnCalls: Number(el("optWarnCalls").value) || 85,
+        warnTurns: Number(el("optWarnTurns").value) || 85,
+        warnTokens: Number(el("optWarnTokens").value) || 212500,
         minQualifyRounds: Number(el("optMinQualifyRounds").value) || 15,
         idleRescueMinutes: Number(el("optIdleRescueMinutes").value) || 15,
         desktopNotifications: el("optDesktopNotifications").checked,
@@ -1922,16 +1924,16 @@
         providerId: "pirten",
         monitorProviders: ["pirten"],
         targetModel: "gpt-6.3-astra",
-        warnCalls: 70,
+        warnCalls: 85,
         autoHandoffTriggerCalls: true,
         autoHandoffTriggerTokens: true,
         dangerCalls: 95,
         maxCalls: 100,
-        warnTurns: 70,
+        warnTurns: 85,
         dangerTurns: 95,
         minUserTurns: 2,
         minQualifyRounds: 15,
-        warnTokens: 220000,
+        warnTokens: 212500,
         dangerTokens: 240000,
         maxTokens: 250000,
         idleRescueMinutes: 15,

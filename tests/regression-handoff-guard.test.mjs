@@ -225,7 +225,7 @@ function managerFixture(t) {
   const state = createInitialState(now);
   const req = recordGatewayRequest(state, { model: "pirten/gpt-6.3-astra", input: "任务" }, { session: OLD_ID, provider: "pirten" }, {}, now - 2000);
   recordGatewayResponse(state, { output: [{ type: "message", role: "assistant", content: "好" }] }, { session: OLD_ID, provider: "pirten", status: 200 }, {}, now - 1000, req.requestId);
-  state.sessions[OLD_ID].totalCalls = 72;
+  state.sessions[OLD_ID].totalCalls = 86;
   state.sessions[OLD_ID].countSource = "client_history";
   state.sessions[OLD_ID].title = "任务会话";
   return { root, project, home, codexHome, codexExe, now, state };
@@ -248,7 +248,7 @@ test("多实例并存防并发：两个 manager 实例同时 tick 同一达线�
   t.after(() => { m1.dispose(); m2.dispose(); });
   const opts = normalizeOptions({
     autoHandoffMode: "auto", autoHandoffBackend: "desktop", autoHandoffProjects: [f.project],
-    autoHandoffCodexPath: f.codexExe, monitorProviders: ["pirten"], warnCalls: 70
+    autoHandoffCodexPath: f.codexExe, monitorProviders: ["pirten"], warnCalls: 85
   });
   m1.configure(opts, f.state);
   m2.configure(opts, f.state);
@@ -284,7 +284,7 @@ test("催写次数封顶：累计真实催写 nudgeAttempts >= 2 的失败不再
   t.after(() => manager.dispose());
   const opts = normalizeOptions({
     autoHandoffMode: "auto", autoHandoffBackend: "desktop", autoHandoffProjects: [f.project],
-    autoHandoffCodexPath: f.codexExe, monitorProviders: ["pirten"], warnCalls: 70
+    autoHandoffCodexPath: f.codexExe, monitorProviders: ["pirten"], warnCalls: 85
   });
   manager.configure(opts, f.state);
   await manager.drain();
@@ -331,7 +331,7 @@ test("旧版失败锁兼容：v0.1.28 把未发出的失败也预加了次数，
   t.after(() => manager.dispose());
   const opts = normalizeOptions({
     autoHandoffMode: "auto", autoHandoffBackend: "desktop", autoHandoffProjects: [f.project],
-    autoHandoffCodexPath: f.codexExe, monitorProviders: ["pirten"], warnCalls: 70
+    autoHandoffCodexPath: f.codexExe, monitorProviders: ["pirten"], warnCalls: 85
   });
   manager.configure(opts, f.state);
   await manager.drain();
@@ -373,7 +373,7 @@ test("催写次数只统计真正发进原会话的催写：预检失败不扣�
   t.after(() => manager.dispose());
   const opts = normalizeOptions({
     autoHandoffMode: "auto", autoHandoffBackend: "desktop", autoHandoffProjects: [f.project],
-    autoHandoffCodexPath: f.codexExe, monitorProviders: ["pirten"], warnCalls: 70
+    autoHandoffCodexPath: f.codexExe, monitorProviders: ["pirten"], warnCalls: 85
   });
   const readLock = () => JSON.parse(fs.readFileSync(path.join(f.root, "data", "auto-handoff-locks.json"), "utf8")).sessions[OLD_ID];
   const resetAndDrain = async (id, step) => {
@@ -449,7 +449,7 @@ test("催写已发出但交接 worker 被重启杀掉：等待窗口内不重复
   t.after(() => manager.dispose());
   const opts = normalizeOptions({
     autoHandoffMode: "auto", autoHandoffBackend: "desktop", autoHandoffProjects: [f.project],
-    autoHandoffCodexPath: f.codexExe, monitorProviders: ["pirten"], warnCalls: 70
+    autoHandoffCodexPath: f.codexExe, monitorProviders: ["pirten"], warnCalls: 85
   });
   manager.configure(opts, f.state);
   await manager.drain();
@@ -514,7 +514,7 @@ test("等待窗口到期仍没有合规 HANDOFF.md：按 2 次封顶失败且不
   t.after(() => manager.dispose());
   manager.configure(normalizeOptions({
     autoHandoffMode: "auto", autoHandoffBackend: "desktop", autoHandoffProjects: [f.project],
-    autoHandoffCodexPath: f.codexExe, monitorProviders: ["pirten"], warnCalls: 70
+    autoHandoffCodexPath: f.codexExe, monitorProviders: ["pirten"], warnCalls: 85
   }), f.state);
   await manager.drain();
   assert.equal(calls.length, 0);
@@ -560,7 +560,7 @@ test("手动允许重试：失败后原会话补写出合规 HANDOFF.md，即使
   t.after(() => manager.dispose());
   const opts = normalizeOptions({
     autoHandoffMode: "auto", autoHandoffBackend: "desktop", autoHandoffProjects: [f.project],
-    autoHandoffCodexPath: f.codexExe, monitorProviders: ["pirten"], warnCalls: 70
+    autoHandoffCodexPath: f.codexExe, monitorProviders: ["pirten"], warnCalls: 85
   });
   manager.configure(opts, f.state);
   await manager.drain();
@@ -580,9 +580,9 @@ test("手动允许重试：失败后原会话补写出合规 HANDOFF.md，即使
   assert.equal(lock.nudgeAttempts, 2, "复用现有 HANDOFF 不得增加催写次数");
 });
 
-test("前端 normalizeUiOptions 与后端同步：上限放开到 100，旧默认 75/56 迁移到 70", async () => {
+test("前端 normalizeUiOptions 与后端同步：上限 100，默认 85 轮/85 次/212.5K，旧默认自动迁移", async () => {
   const code = fs.readFileSync(new URL("../ui/shared-ui.js", import.meta.url), "utf8");
-  assert.match(code, /warnCalls: 70/);
+  assert.match(code, /warnCalls: 85/);
   assert.match(code, /maxCalls: 100/);
   assert.doesNotMatch(code, /Math\.min\(opts\.maxCalls, 95\)/);
   assert.doesNotMatch(code, /Math\.min\(opts\.warnTurns, 80\)/);

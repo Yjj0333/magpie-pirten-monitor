@@ -208,11 +208,11 @@ test("网关日志可以确认并移除误收的其他提供商历史", () => {
   assert.deepEqual(result.removed.map(item => item.id), ["misclassified"]);
 });
 
-test("超过 100 次硬上限的高预警值会被钳制，上下文紧急线自动高于预警线避免吞掉 220K 交接预警", () => {
+test("超过 100 次硬上限的高预警值会被钳制，上下文紧急线自动高于预警线避免吞掉 212.5K 交接预警", () => {
   const options = normalizeOptions({ warnCalls: 120, dangerCalls: 95, warnTokens: 220000, dangerTokens: 200000 });
   assert.equal(options.warnCalls, 100);
   assert.equal(options.dangerCalls, 100);
-  assert.equal(options.dangerTokens, 240000);
+  assert.equal(options.dangerTokens, 232500);
   const state = createInitialState();
   request(state, "main");
   state.sessions.main.totalCalls = 88;
@@ -221,15 +221,15 @@ test("超过 100 次硬上限的高预警值会被钳制，上下文紧急线自
   state.sessions.main.totalCalls = 10;
   state.sessions.main.inputTokens = 220000;
   const warnRaw = buildDashboardViewModel(state, options);
-  assert.equal(warnRaw.activeSessions[0].status.isWarnHandoff, true, "220K 到线亮交接预警");
+  assert.equal(warnRaw.activeSessions[0].status.isWarnHandoff, true, "212.5K 到线亮交接预警");
   assert.equal(warnRaw.activeSessions[0].status.isDangerLimit, false, "220K 不应被重叠的 dangerTokens 直接顶成红色危险态");
   const projected = uiModel(raw, { warnCalls: 120, dangerCalls: 95, warnTokens: 220000, dangerTokens: 200000 });
   assert.equal(projected.options.dangerCalls, 100);
   assert.equal(projected.activeSessions[0].status.isDangerLimit, false);
 
   const legacyProjection = uiModel(raw, { warnCalls: 78, warnTurns: 78, dangerTurns: 85, maxCalls: 100 });
-  assert.equal(legacyProjection.options.warnCalls, 70);
-  assert.equal(legacyProjection.options.warnTurns, 70);
+  assert.equal(legacyProjection.options.warnCalls, 85);
+  assert.equal(legacyProjection.options.warnTurns, 85);
   assert.equal(legacyProjection.options.dangerTurns, 95);
   assert.equal(legacyProjection.options.maxCalls, 100);
 });

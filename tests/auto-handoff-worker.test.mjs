@@ -120,7 +120,7 @@ function makeNudgeDeps(f, scenario, overrides = {}) {
   const handoffPath = path.join(f.project, "HANDOFF.md");
   const nudgeViaDesktopUi = overrides.nudgeViaDesktopUi || (async (tid, prompt) => {
     assert.equal(tid, OLD_THREAD_ID, "催写必须发往原会话 threadId");
-    assert.equal(prompt, HANDOFF_WRITE_MESSAGE, "催写原文必须为 70/70/220K 版本 HANDOFF_WRITE_MESSAGE");
+    assert.equal(prompt, HANDOFF_WRITE_MESSAGE, "催写原文必须为默认 85/85/212.5K 版本 HANDOFF_WRITE_MESSAGE");
     if (["fail-nudge", "draft-occupied", "send-unconfirmed"].includes(scenario)) {
       return { ok: false, code: scenario, reason: "模拟催写未确认发送进原会话" };
     }
@@ -145,7 +145,7 @@ function makeNudgeDeps(f, scenario, overrides = {}) {
   };
 }
 
-test("桌面两段式真催写：先通过桌面原生输入框向原会话发送 70/70/220K 催写，写好 HANDOFF.md 停下后才新建会话续接", async t => {
+test("桌面两段式真催写：先通过桌面原生输入框向原会话发送 85/85/212.5K 催写，写好 HANDOFF.md 停下后才新建会话续接", async t => {
   const f = fixture(t);
   let opened = "";
   const events = [];
@@ -658,7 +658,7 @@ test("Orca 默认模式（不传 nudgeFirst）：运行中先打断当前回合�
   assert.ok(sends[0].includes("--interrupt") && !sends[0].includes("--text"), "先发中断停止旧回合，不发文字");
   assert.ok(sends[1].includes("--text") && !sends[1].includes("--interrupt"));
   const sentText = sends[1][sends[1].indexOf("--text") + 1];
-  assert.ok(sentText.startsWith("当前会话已达到建议交接条件（70 轮 / 70 次调用预警线或 220K tokens 上下文阈值，满足任一即可）"), "催写原文完整发给 CLI");
+  assert.ok(sentText.startsWith("当前会话已达到建议交接条件（85 轮 / 85 次调用预警线或 212.5K tokens 上下文阈值，满足任一即可）"), "催写原文完整发给 CLI");
   assert.ok(sentText.includes("1. **当前总目标与验收标准**") && sentText.includes("写完 `HANDOFF.md` 后请立即停下并告知我开新会话续接"));
 
   const launch = calls.find(args => args[0] === "agent" && args[1] === "launch");
@@ -918,7 +918,7 @@ test("续接会话命名：只把真正有区分度的原会话标题带过去�
   assert.equal(continuationThreadNameFromTitle("：`阅读 HANDOFF.md 继续执行`  "), "");
   assert.equal(continuationThreadNameFromTitle("阅读 HANDOFF.md 继续执行"), "");
   assert.equal(continuationThreadNameFromTitle("未命名会话"), "");
-  assert.equal(continuationThreadNameFromTitle("当前会话已达到建议交接条件（70 轮 / 70 次调用预警线或 220K tokens 上下文阈值，满足任一即可）"), "");
+  assert.equal(continuationThreadNameFromTitle("当前会话已达到建议交接条件（85 轮 / 85 次调用预警线或 212.5K tokens 上下文阈值，满足任一即可）"), "");
   assert.equal(continuationThreadNameFromTitle(""), "");
   const fallback = buildContinuationThreadName(OLD_THREAD_ID, "F:\\Noval\\");
   assert.match(fallback, /^续接·Noval·\d{2}:\d{2}·接1111$/);

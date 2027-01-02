@@ -55,7 +55,7 @@ function fixture(t) {
   ].join("\n"));
   const options = normalizeOptions({
     autoHandoffMode: "preview", autoHandoffProjects: [project], autoHandoffCodexPath: codexPath,
-    monitorProviders: ["pirten"], warnCalls: 67, warnTurns: 56
+    monitorProviders: ["pirten"], warnCalls: 67, warnTurns: 58
   });
   return { root, project, home, codexHome, localAppData, codexPath, wtPath, now, state, session, options };
 }
@@ -324,7 +324,7 @@ test("全自动对已达到预警的空闲会话自动发起两段式交接，�
   assert.equal(command.project, f.project);
   assert.equal(command.oldThreadId, SESSION_ID);
   assert.equal(command.nudgePrompt, buildHandoffWriteMessage(f.options));
-  assert.match(command.nudgePrompt, /当前会话已达到建议交接条件（70 轮 \/ 67 次调用预警线或 220K tokens/);
+  assert.match(command.nudgePrompt, /当前会话已达到建议交接条件（58 轮 \/ 67 次调用预警线或 212\.5K tokens/);
   assert.match(command.nudgePrompt, /写完 `HANDOFF\.md` 后请立即停下/);
   assert.equal(command.prompt, HANDOFF_RESUME_MESSAGE);
   assert.equal(command.sandbox, "workspace-write");
@@ -1136,8 +1136,9 @@ test("面板仅有一组三档控件，默认预演且危险动作需要二次�
   assert.equal(pkg.main, "./server.js");
   assert.equal(pkg.magpie.options.autoHandoffMode, "preview");
   assert.equal(pkg.magpie.options.autoHandoffBackend, "desktop");
-  assert.equal(pkg.magpie.options.warnCalls, 70);
-  assert.equal(pkg.magpie.options.warnTurns, 70);
+  assert.equal(pkg.magpie.options.warnCalls, 85);
+  assert.equal(pkg.magpie.options.warnTurns, 85);
+  assert.equal(pkg.magpie.options.warnTokens, 212500);
   assert.equal(pkg.magpie.options.maxCalls, 100);
 });
 
@@ -1157,17 +1158,17 @@ test("仅工具条目达预警但请求尝试很少时不判红不打断（防�
   assert.equal(calls.length, 0, "请求尝试只有 1 次时即使工具条目 61 也绝不打断");
   assert.equal(manager.getView().projects[0].candidate.status, "waiting");
 
-  f.session.inputTokens = 219000;
+  f.session.inputTokens = 211000;
   f.session.tokenSource = "estimated";
   f.session.inFlightCount = 0;
   manager.tick(f.state);
   await manager.drain();
-  assert.equal(calls.length, 0, "上下文 219K 未达 220K 红线不触发自动打断");
+  assert.equal(calls.length, 0, "上下文 211K 未达 212.5K 红线不触发自动打断");
 
-  f.session.inputTokens = 220000;
+  f.session.inputTokens = 212500;
   manager.tick(f.state);
   await manager.drain();
-  assert.equal(calls.length, 1, "上下文达到 220K 即达红线必须立即触发交接");
+  assert.equal(calls.length, 1, "上下文达到 212.5K 即达红线必须立即触发交接");
 
   const g = fixture(t);
   g.session.totalCalls = 55;
@@ -1606,9 +1607,9 @@ test("催写阶段失败/发送未确认/禁用兜底提示词绝不自动重试
   assert.equal(JSON.parse(fs.readFileSync(locksFile, "utf8")).sessions[SESSION_ID].retryCount, 0);
 });
 
-test("自动催写原文跟随用户当前预警线，不再固定写死 70/70/220K", () => {
+test("自动催写原文跟随用户当前预警线，不再固定写死默认阈值", () => {
   const prompt = buildHandoffWriteMessage({ warnTurns: 56, warnCalls: 67, warnTokens: 180000 });
   assert.match(prompt, /56 轮 \/ 67 次调用预警线或 180K tokens/);
   assert.notEqual(prompt, HANDOFF_WRITE_MESSAGE);
-  assert.match(HANDOFF_WRITE_MESSAGE, /70 轮 \/ 70 次调用预警线或 220K tokens/);
+  assert.match(HANDOFF_WRITE_MESSAGE, /85 轮 \/ 85 次调用预警线或 212\.5K tokens/);
 });

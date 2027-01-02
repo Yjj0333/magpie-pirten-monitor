@@ -12,8 +12,10 @@ import { inspectHandoffFile, sensitiveCredentialCount, validateHandoffText } fro
 export const AUTO_HANDOFF_MODES = Object.freeze(["preview", "semi", "auto"]);
 export const AUTO_HANDOFF_BACKENDS = Object.freeze(["desktop", "orca", "terminal"]);
 export function formatHandoffThresholdTokens(value) {
-  const n = Math.max(1, Math.round(Number(value) || 220000));
-  return n >= 1000 ? Math.round(n / 1000) + "K" : String(n);
+  const n = Math.max(1, Math.round(Number(value) || 212500));
+  if (n < 1000) return String(n);
+  const k = n / 1000;
+  return (Number.isInteger(k) ? String(k) : String(Number(k.toFixed(1)))) + "K";
 }
 
 export function handoffThresholdInfo(options = {}) {
@@ -22,9 +24,9 @@ export function handoffThresholdInfo(options = {}) {
     const n = Number(value);
     return Number.isFinite(n) && n >= minimum ? Math.round(n) : fallback;
   };
-  const turns = read(opts.warnTurns, 70, 1);
-  const calls = read(opts.warnCalls, 70, 1);
-  const tokens = read(opts.warnTokens, 220000, 1000);
+  const turns = read(opts.warnTurns, 85, 1);
+  const calls = read(opts.warnCalls, 85, 1);
+  const tokens = read(opts.warnTokens, 212500, 1000);
   const tokensLabel = formatHandoffThresholdTokens(tokens);
   return { turns, calls, tokens, tokensLabel, triplet: `${turns}/${calls}/${tokensLabel}`, spaced: `${turns} 轮/${calls} 次/${tokensLabel}` };
 }
@@ -1125,9 +1127,9 @@ export function createAutoHandoffManager(config = {}) {
       orcaSessionLookup,
       backend: normalizeAutoHandoffBackend(options.autoHandoffBackend),
       maxCalls: Math.min(100, Math.max(1, Number(options.maxCalls) || 100)),
-      warnCalls: Math.min(100, Math.max(1, Number(options.warnCalls) || 70)),
-      warnTurns: Math.min(100, Math.max(1, Number(options.warnTurns) || 70)),
-      warnTokens: Math.min(250000, Math.max(1000, Number(options.warnTokens) || 220000)),
+      warnCalls: Math.min(100, Math.max(1, Number(options.warnCalls) || 85)),
+      warnTurns: Math.min(100, Math.max(1, Number(options.warnTurns) || 85)),
+      warnTokens: Math.min(250000, Math.max(1000, Number(options.warnTokens) || 212500)),
       rootDir,
       workerPath: DEFAULT_WORKER_PATH,
       nodePath: process.execPath,
@@ -1177,10 +1179,10 @@ export function createAutoHandoffManager(config = {}) {
     if (!match) return false;
     const s = match.session || match;
     const totalCalls = Number(s.totalCalls || 0);
-    const warnCalls = Math.max(1, Number(opts.warnCalls || 75));
+    const warnCalls = Math.max(1, Number(opts.warnCalls || 85));
     const inputTokens = Number(s.inputTokens || 0);
-    const warnTokens = Number(opts.warnTokens || 220000);
-    // 自动交接只按两项硬指标触发（可在设置中分别开关）：真实请求尝试次数（默认 75）或上下文占用（默认 220K，达到就必须交接）。
+    const warnTokens = Number(opts.warnTokens || 212500);
+    // 自动交接只按两项硬指标触发（可在设置中分别开关）：真实请求尝试次数（默认 85）或上下文占用（默认 212.5K，达到就必须交接）。
     // strictTurns（助手+工具条目数）绝不单独触发打断新建。
     const triggerCalls = opts.autoHandoffTriggerCalls !== false;
     const triggerTokens = opts.autoHandoffTriggerTokens !== false;
@@ -1364,7 +1366,7 @@ export function createAutoHandoffManager(config = {}) {
         const turnsNote = candidate.strictTurns >= options.warnTurns
           ? `；工具条目虽到 ${candidate.strictTurns}，但请求次数/真实上下文未达线，不自动打断`
           : "";
-        candidate.reason = `尚未达到交接预警线（当前请求尝试 ${candidate.totalCalls}/${options.warnCalls} 次、上下文约 ${tokensK}K/${Math.round(options.warnTokens / 1000)}K${turnsNote}）`;
+        candidate.reason = `尚未达到交接预警线（当前请求尝试 ${candidate.totalCalls}/${options.warnCalls} 次、上下文约 ${tokensK}K/${formatHandoffThresholdTokens(options.warnTokens)}${turnsNote}）`;
       }
       return;
     }
@@ -1606,7 +1608,7 @@ export function createAutoHandoffManager(config = {}) {
       }
       candidate.profile = match.profile;
       const command = buildAutoHandoffCommand(candidate, dependencies());
-      // 默认两段式真催写：桌面端通过原生输入框把 70/70/220K 催写原文发进原会话，Orca 通过 Orca CLI 发进原终端/聊天；
+      // 默认两段式真催写：桌面端通过原生输入框把当前预警线对应的催写原文发进原会话，Orca 通过 Orca CLI 发进原终端/聊天；
       // 等模型写好 5 节 HANDOFF.md 并停下后再创建新会话。催写未真实发送成功绝不新建聊天，也绝不先停掉原会话。
       command.nudgeFirst = options.autoHandoffNudgeFirst === false ? false : true;
       command.openDesktop = options.autoHandoffOpenDesktop === true;
@@ -1914,9 +1916,9 @@ export function createAutoHandoffManager(config = {}) {
       codexPath: options.autoHandoffCodexPath || "",
       orcaPath: options.autoHandoffOrcaPath || "",
       orcaSurface: options.autoHandoffOrcaSurface || "auto",
-      warnCalls: Number(options.warnCalls) || 70,
-      warnTurns: Number(options.warnTurns) || 70,
-      warnTokens: Number(options.warnTokens) || 220000,
+      warnCalls: Number(options.warnCalls) || 85,
+      warnTurns: Number(options.warnTurns) || 85,
+      warnTokens: Number(options.warnTokens) || 212500,
       triggerCalls: options.autoHandoffTriggerCalls !== false,
       triggerTokens: options.autoHandoffTriggerTokens !== false,
       disabledSessions: normalizeAutoHandoffDisabledSessions(options.autoHandoffDisabledSessions).sort().join(",")

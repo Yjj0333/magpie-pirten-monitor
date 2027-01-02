@@ -4,16 +4,16 @@
  * 设计准则：
  * 1. 100% 旁路只读：只读取请求/响应结构提取统计量，绝不修改原对象，绝不落盘原始代码或密钥。
  * 2. 本地进度：用户消息与已完成模型回合分别统计，不替代服务端质量判定。
- * 3. 上限从紧：交接预警按「总调用次数(含503重试/中断/子代理) ≥ 78」、「助手+工具明细轮次 ≥ 78」、「输入上下文 ≥ 180K」三线谁先撞线谁先报警。
+ * 3. 上限从紧：交接预警按「总调用次数(含503重试/中断/子代理) ≥ 85」、「助手+工具明细轮次 ≥ 85」、「输入上下文 ≥ 212.5K」三线谁先撞线谁先报警。
  */
 
 import crypto from "node:crypto";
 import { previewPirtenRedaction, normalizeRedactProviders } from "../pirten.redaction.middleware.mjs";
 
 export const SESSION_LIMITS = Object.freeze({
-  warnCalls: 70,
+  warnCalls: 85,
   maxCalls: 100,
-  warnTurns: 70,
+  warnTurns: 85,
   maxTurns: 100
 });
 
@@ -29,7 +29,7 @@ export const DEFAULT_OPTIONS = Object.freeze({
   maxTurns: SESSION_LIMITS.maxTurns,
   minUserTurns: 2,
   minQualifyRounds: 15,
-  warnTokens: 220000,
+  warnTokens: 212500,
   dangerTokens: 240000,
   maxTokens: 250000,
   idleRescueMinutes: 15,
@@ -107,16 +107,16 @@ export function normalizeOptions(raw = {}) {
     providerId: String(raw.providerId ?? DEFAULT_OPTIONS.providerId).trim().toLowerCase() || "pirten",
     monitorProviders: normalizeMonitorProviders(raw.monitorProviders, raw.providerId ?? DEFAULT_OPTIONS.providerId),
     targetModel: String(raw.targetModel ?? DEFAULT_OPTIONS.targetModel).trim().toLowerCase() || "gpt-6.3-astra",
-    // 迁移旧公告默认预警线（78/75 次、78/56 轮）到现行 70% 预警线（70 次/70 轮）；其它自定义阈值保持原样。
-    warnCalls: (Number(raw.warnCalls) === 78 || Number(raw.warnCalls) === 75) ? DEFAULT_OPTIONS.warnCalls : num(raw.warnCalls, DEFAULT_OPTIONS.warnCalls),
+    // 迁移旧公告默认预警线（70/78/75 次、70/78/56 轮、220K 上下文）到新规 85% 预警线（85 次/85 轮/212.5K）；其它自定义阈值保持原样。
+    warnCalls: [70, 78, 75].includes(Number(raw.warnCalls)) ? DEFAULT_OPTIONS.warnCalls : num(raw.warnCalls, DEFAULT_OPTIONS.warnCalls),
     dangerCalls: num(raw.dangerCalls, DEFAULT_OPTIONS.dangerCalls),
     maxCalls: num(raw.maxCalls, DEFAULT_OPTIONS.maxCalls),
-    warnTurns: (Number(raw.warnTurns) === 78 || Number(raw.warnTurns) === 56) ? DEFAULT_OPTIONS.warnTurns : num(raw.warnTurns, DEFAULT_OPTIONS.warnTurns),
+    warnTurns: [70, 78, 56].includes(Number(raw.warnTurns)) ? DEFAULT_OPTIONS.warnTurns : num(raw.warnTurns, DEFAULT_OPTIONS.warnTurns),
     dangerTurns: (Number(raw.dangerTurns) === 85 || Number(raw.dangerTurns) === 80) ? DEFAULT_OPTIONS.dangerTurns : num(raw.dangerTurns, DEFAULT_OPTIONS.dangerTurns),
     maxTurns: num(raw.maxTurns, DEFAULT_OPTIONS.maxTurns),
     minUserTurns: num(raw.minUserTurns, DEFAULT_OPTIONS.minUserTurns),
     minQualifyRounds: num(raw.minQualifyRounds, DEFAULT_OPTIONS.minQualifyRounds),
-    warnTokens: num(raw.warnTokens, DEFAULT_OPTIONS.warnTokens, 1000),
+    warnTokens: Number(raw.warnTokens) === 220000 ? DEFAULT_OPTIONS.warnTokens : num(raw.warnTokens, DEFAULT_OPTIONS.warnTokens, 1000),
     dangerTokens: num(raw.dangerTokens, DEFAULT_OPTIONS.dangerTokens, 1000),
     maxTokens: num(raw.maxTokens, DEFAULT_OPTIONS.maxTokens, 1000),
     idleRescueMinutes: num(raw.idleRescueMinutes, DEFAULT_OPTIONS.idleRescueMinutes, 1),
@@ -1281,7 +1281,7 @@ export function recordGatewayRequest(state, body = {}, ctx = {}, rawOptions = {}
     historyToolCalls: parsed.isIncremental ? session.toolCallCount : parsed.toolCallItems
   };
 
-  // 9. 检查是否触发 56 轮 / 67 次建议交接预警或 80 轮 / 88 次紧急红线通知
+  // 9. 检查是否触发配置的交接预警或紧急红线通知
   collectThresholdNotifications(session, opts, now, notifications);
 
   return {

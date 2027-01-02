@@ -12,7 +12,7 @@ const CLIENT_VERSION = "1.0.0";
 const REQUEST_TIMEOUT_MS = 45_000;
 const VALID_SANDBOXES = new Set(["read-only", "workspace-write", "danger-full-access"]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const HANDOFF_WRITE_PROMPT = "当前会话已达到建议交接条件（70 轮 / 70 次调用预警线或 220K tokens 上下文阈值，满足任一即可）。请立即停止开启新的重构或扩展任务，将手头正在进行的最小改动收尾到可编译/可定位状态，并在项目根目录创建或覆盖写入 `HANDOFF.md`，必须完整包含以下 5 节（严禁写入任何真实 API Key、Token 或私钥）：\n\n" +
+const HANDOFF_WRITE_PROMPT = "当前会话已达到建议交接条件（85 轮 / 85 次调用预警线或 212.5K tokens 上下文阈值，满足任一即可）。请立即停止开启新的重构或扩展任务，将手头正在进行的最小改动收尾到可编译/可定位状态，并在项目根目录创建或覆盖写入 `HANDOFF.md`，必须完整包含以下 5 节（严禁写入任何真实 API Key、Token 或私钥）：\n\n" +
   "1. **当前总目标与验收标准**（一句话说明最终要做成什么、怎么算通过）\n" +
   "2. **已完成改动清单**（精确列出改过的文件路径、关键函数/符号与改动要点）\n" +
   "3. **已运行验证与真实结果**（已执行的命令、通过项、当前仍存在的失败点与原样报错摘要）\n" +
@@ -26,7 +26,7 @@ const MAX_HANDOFF_TURN_MS = 8 * 60_000;
 // 只要模型仍在持续进展就允许继续等待，但总时长不超过 8 分钟，且催写增量请求数受预算封顶。
 const MAX_NUDGE_IDLE_MS = 180_000;
 const MAX_NUDGE_ACTIVE_MS = 8 * 60_000;
-// 催写期间允许新增的最大模型请求次数：防止模型收到催写后继续干杂活，把已到预警线（70 次）的会话一路烧到 100 次硬上限。
+// 催写期间允许新增的最大模型请求次数：防止模型收到催写后继续干杂活，把已到预警线（默认 85 次）的会话一路烧到 100 次硬上限。
 // 默认在 12 次以内按「100 次硬上限 - 当前已用次数 - 2 次余量」动态收紧。
 const MAX_NUDGE_REQUESTS = 12;
 
@@ -620,7 +620,7 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
     if (dependencies.spawnImpl) return Promise.resolve({ stopped: true, lastState: "test-skip-uia", attempts: 0 });
     return stopDesktopThreadTurn(tid, { openThread: (t) => openCodexDesktopThread(t, spawnImpl) });
   });
-  // 线上通过桌面 App 原生输入框把 70/70/220K 催写原文真实发送到原会话（用户在原会话聊天里可见）；
+  // 线上通过桌面 App 原生输入框把当前预警线对应的催写原文真实发送到原会话（用户在原会话聊天里可见）；
   // 单测必须显式注入 nudgeViaDesktopUi mock，绝不触碰真实桌面 App。
   const sendNudgeViaUi = dependencies.nudgeViaDesktopUi || ((tid, prompt) => {
     if (dependencies.spawnImpl) {
@@ -683,7 +683,7 @@ export async function runDesktopHandoff(rawRequest, dependencies = {}) {
       writeStatus("starting", { originalStopped: true, lastState: uiaRes.lastState || "idle" });
     };
 
-    // 第一阶段：优先向原会话真实发送 70/70/220K 催写提示词，等模型在原会话写好 5 节 HANDOFF.md 并停下。
+    // 第一阶段：优先向原会话真实发送当前预警线对应的催写提示词，等模型在原会话写好 5 节 HANDOFF.md 并停下。
     if (request.resumeFromExistingHandoff) {
       stage = "resume-check";
       const after = inspectHandoffFile(handoffFile);

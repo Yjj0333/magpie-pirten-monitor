@@ -32,30 +32,35 @@ test("交接模板库包含官方要求的 5 小节 HANDOFF.md 结构与标准�
   assert.match(HANDOFF_WRITE_PROMPT, /未完成事项与下一步第一条指令/);
   assert.match(HANDOFF_WRITE_PROMPT, /关键约束与已排雷结论/);
   assert.match(AGENTS_MD_TEMPLATE, /approvals_reviewer = "user"/);
-  assert.match(HANDOFF_WRITE_PROMPT, /70 轮 \/ 70 次调用预警线或 220K tokens/);
+  assert.match(HANDOFF_WRITE_PROMPT, /85 轮 \/ 85 次调用预警线或 212\.5K tokens/);
   assert.match(AGENTS_MD_TEMPLATE, /会话自动交接硬规则/);
   assert.match(AGENTS_MD_TEMPLATE, /单次失败即停止/);
   assert.match(AGENTS_MD_TEMPLATE, /GPT 100 次调用/);
 });
 
-test("新公告阈值：70 轮 / 70 次预警，100 轮 / 100 次硬上限，旧默认配置自动迁移", () => {
+test("新规阈值：85 轮 / 85 次 / 212.5K 预警，100 轮 / 100 次硬上限，旧默认配置自动迁移", () => {
   const defaults = normalizeOptions({});
-  assert.equal(defaults.warnCalls, 70);
+  assert.equal(defaults.warnCalls, 85);
   assert.equal(defaults.maxCalls, 100);
-  assert.equal(defaults.warnTurns, 70);
+  assert.equal(defaults.warnTurns, 85);
+  assert.equal(defaults.warnTokens, 212500);
   assert.equal(defaults.dangerTurns, 95);
   assert.equal(defaults.minQualifyRounds, 15);
   assert.equal(defaults.maxTokens, 250000);
 
   const legacy = normalizeOptions({ warnCalls: 78, warnTurns: 78, dangerTurns: 85, maxCalls: 100 });
-  assert.equal(legacy.warnCalls, 70);
-  assert.equal(legacy.warnTurns, 70);
+  assert.equal(legacy.warnCalls, 85);
+  assert.equal(legacy.warnTurns, 85);
   assert.equal(legacy.dangerTurns, 95);
   assert.equal(legacy.maxCalls, 100);
   const legacy2 = normalizeOptions({ warnCalls: 75, warnTurns: 56, dangerTurns: 80 });
-  assert.equal(legacy2.warnCalls, 70);
-  assert.equal(legacy2.warnTurns, 70);
+  assert.equal(legacy2.warnCalls, 85);
+  assert.equal(legacy2.warnTurns, 85);
   assert.equal(legacy2.dangerTurns, 95);
+  const legacy3 = normalizeOptions({ warnCalls: 70, warnTurns: 70, warnTokens: 220000 });
+  assert.equal(legacy3.warnCalls, 85);
+  assert.equal(legacy3.warnTurns, 85);
+  assert.equal(legacy3.warnTokens, 212500);
 
   const custom = normalizeOptions({ warnCalls: 55, warnTurns: 54, dangerTurns: 70, maxCalls: 90 });
   assert.equal(custom.warnCalls, 55);
@@ -64,7 +69,7 @@ test("新公告阈值：70 轮 / 70 次预警，100 轮 / 100 次硬上限，旧
   assert.equal(custom.maxCalls, 90);
 });
 
-test("仅第 70 次调用或 220K 上下文触发交接预警，工具条目多仅参考不亮交接黄灯/红灯", () => {
+test("仅第 85 次调用或 212.5K 上下文触发交接预警，工具条目多仅参考不亮交接黄灯/红灯", () => {
   const state = createInitialState(1000);
   recordGatewayRequest(state, { model: "pirten/gpt-6.3-astra", input: "验证新交接阈值" }, { session: "new-limits" }, {}, 1000);
   const session = state.sessions["new-limits"];
@@ -86,19 +91,19 @@ test("仅第 70 次调用或 220K 上下文触发交接预警，工具条目多�
   assert.equal(status.isDangerLimit, false, "工具条目多也不触发硬上限红标");
 
   session.strictTurns = 10;
-  session.totalCalls = 69;
+  session.totalCalls = 84;
   status = evaluateSessionStatus(session, {}, 2000);
   assert.equal(status.isWarnHandoff, false);
-  session.totalCalls = 70;
+  session.totalCalls = 85;
   status = evaluateSessionStatus(session, {}, 2000);
   assert.equal(status.isWarnHandoff, true);
-  assert.match(status.handoffReasons.join("；"), /请求尝试 70\/100/);
+  assert.match(status.handoffReasons.join("；"), /请求尝试 85\/100/);
 
   session.totalCalls = 20;
-  session.inputTokens = 220000;
+  session.inputTokens = 212500;
   status = evaluateSessionStatus(session, {}, 2000);
-  assert.equal(status.isWarnHandoff, true, "上下文 220K 必须亮交接预警");
-  assert.match(status.handoffReasons.join("；"), /上下文 220K/);
+  assert.equal(status.isWarnHandoff, true, "上下文 212.5K 必须亮交接预警");
+  assert.match(status.handoffReasons.join("；"), /上下文 213K/);
 
   session.inputTokens = 240000;
   status = evaluateSessionStatus(session, {}, 2000);
@@ -122,7 +127,7 @@ test("带环境信封或历史遗留的本地兜底续接会话豁免重复题�
   assert.equal(card.isHandoffContinuation, true);
   assert.equal(card.alerts.length, 0, "快照中不应再出现续接窗口的重复题目黄条");
   assert.equal(card.status.hasRisk, false, "清理误报后不应再显示存在风险提醒");
-  assert.equal(card.status.isWarnHandoff, false, "196K 上下文且 56 次请求未达 220K/75 次红线，不应亮交接黄灯");
+  assert.equal(card.status.isWarnHandoff, false, "196K 上下文且 56 次请求未达 212.5K/85 次红线，不应亮交接黄灯");
 });
 
 test("剥离 Codex 自动注入的 environment_context 与 AGENTS.md 块，不虚增真人用户轮数", () => {
