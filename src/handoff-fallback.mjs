@@ -3,6 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import { previewPirtenRedaction } from "../pirten.redaction.middleware.mjs";
 import { inspectHandoffFile, sensitiveCredentialCount } from "./handoff-file.mjs";
+import { extractQuestionReplyText } from "./analyzer.mjs";
 
 export const UPSTREAM_HARD_LIMIT_CALLS = 100;
 const HARD_LIMIT_BUFFER = 2;
@@ -37,8 +38,17 @@ function isPluginHandoffPrompt(value) {
   return false;
 }
 
+// 桌面端 ask-user 工具把用户回答包在 <send_user_message_question_reply> 的 JSON 里；
+// 兜底续接提示词引用“用户最新一条真实指令”时必须解包成 answer 文本，否则会把原始 XML/JSON 写进新会话首句。
+function stripQuestionReplyEnvelopes(value) {
+  return String(value || "").replace(/<send_user_message_question_reply\b[^>]*>([\s\S]*?)<\/send_user_message_question_reply>/gi, (_, inner) => {
+    const reply = extractQuestionReplyText(inner);
+    return reply ? ` ${reply} ` : " ";
+  });
+}
+
 function stripSystemWrappers(text) {
-  let value = String(text || "");
+  let value = stripQuestionReplyEnvelopes(text);
   const blocks = [
     "environment_context", "user_instructions", "current_time_reminder", "command_sessions",
     "skills_instructions", "permissions_instructions", "collaboration_mode", "developer_instructions",

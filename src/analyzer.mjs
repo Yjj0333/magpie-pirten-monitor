@@ -941,7 +941,10 @@ export function isHandoffContinuationPrompt(prompt = "") {
     /^(?:请)?(?:先)?(?:完整)?(?:阅读|读一下|读取|查看|参考)[^\n。]{0,24}?HANDOFF\.md/i.test(trimmed) ||
     /^read\s+(?:the\s+)?`?HANDOFF\.md`?\b/i.test(trimmed) ||
     /^`?HANDOFF\.md`?\s*继续/.test(trimmed) ||
-    /^请立即接手原会话未完成的任务/.test(trimmed)
+    /^请立即接手原会话未完成的任务/.test(trimmed) ||
+    // 插件兜底续接（handoff-fallback）自动生成的首句模板，不是真人输入的任务指令
+    /^继续处理「[^」\n]{1,80}」项目：优先响应我最后提出的要求——/.test(trimmed) ||
+    /^继续推进「[^」\n]{1,80}」项目的(?:既定任务（|既定任务\(|尚未完成的工作（|尚未完成的工作\()/.test(trimmed)
   );
 }
 

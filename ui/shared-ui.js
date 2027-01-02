@@ -293,7 +293,9 @@ function evaluateSessionStatus(session, options = {}, now = Date.now()) {
       !text || text === "未命名会话" ||
       /^(?:请)?(?:先)?(?:完整)?(?:阅读|读一下|读取|查看|参考)[^\n。]{0,24}?HANDOFF\.md/i.test(text) ||
       /^当前会话已达到建议交接条件/.test(text) ||
-      /^请立即接手原会话未完成的任务/.test(text);
+      /^请立即接手原会话未完成的任务/.test(text) ||
+      // 旧版兜底续接首句曾把桌面端 ask-user 原始 JSON/XML 包装拼进标题，这类脏文本不作为标题显示
+      /send_user_message_question_reply|questionItemId|request_user_input_async/.test(text);
     const sources = [
       candidate && candidate.lastUserPrompt,
       candidate && candidate.sessionTitle,

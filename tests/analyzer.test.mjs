@@ -568,6 +568,11 @@ test("桌面端 ask-user 回答包装只显示 answer 正文；脏标点标题�
   assert.equal(sanitizeWindowTitle("：`阅读 HANDOFF.md 继续执行`  "), "阅读 HANDOFF.md 继续执行");
   assert.equal(isTaskUserPrompt("[{\"answer\":\"ok\"}]"), false, "裸 JSON 不是可读指令");
   assert.equal(isTaskUserPrompt("<send_user_message_question_reply>[{\"answer\":\"ok\"}]</send_user_message_question_reply>"), false, "无中文回答的裸包装不算任务名");
+
+  const fallbackPrompt = "继续处理「Noval」项目：优先响应我最后提出的要求——<send_user_message_question_reply> [{\"questionItemId\":\"x（原会话已中断：已确认原会话停止，按配置直接以本地最新记录续接）";
+  assert.equal(isHandoffContinuationPrompt(fallbackPrompt), true, "插件兜底续接模板不是真人任务指令");
+  assert.equal(isTaskUserPrompt(fallbackPrompt), false);
+  assert.equal(isTaskUserPrompt("继续处理「Noval」项目：优先响应我最后提出的要求——一并允许，只修这两处并重新验收（原会话已中断：原会话已中断）"), false);
 });
 
 test("候选卡片标题：优先取有区分度的来源，不把提到 HANDOFF.md 的任务名藏成‘未命名会话’", () => {
@@ -590,4 +595,11 @@ test("候选卡片标题：优先取有区分度的来源，不把提到 HANDOFF
   // 全空才显示未命名会话；备注名始终最优先
   assert.equal(resolve({ lastUserPrompt: "", sessionTitle: "", lastProgress: "" }, "").displayTitle, "未命名会话");
   assert.equal(resolve({ lastUserPrompt: "继续处理项目", sessionTitle: "标题" }, "登录修复").displayTitle, "登录修复");
+  // 旧版兜底续接把 ask-user 原始 JSON 写进首句时，候选标题跳过脏文本改用最后进展
+  const legacyJunk = resolve({
+    lastUserPrompt: "继续处理「Noval」项目：优先响应我最后提出的要求—— [{\"questionItemId\":\"[\\\"request_user_input_async\\\",\\\"call_b3f3b58b\\\",0]\",\"question\":\"是否特批？\"",
+    sessionTitle: "继续处理「Noval」项目：优先响应我最后提出的要求—— [{\"questionItemId\":\"x",
+    lastProgress: "我先读取交接摘要和项目当前状态"
+  }, "");
+  assert.equal(legacyJunk.displayTitle, "我先读取交接摘要和项目当前状态");
 });
